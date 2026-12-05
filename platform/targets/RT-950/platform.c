@@ -255,6 +255,56 @@ void rt950_ramSet224(void)
     NVIC_SystemReset();                             /* the option bytes load at reset */
 }
 
+/*
+ * First start on a radio still in its 96 KB mode (a new one). The image no
+ * longer fits in 96 KB (.data and .bss go past 0x20018000, the decoders run
+ * from the RAM): nothing of the C runtime may be used there. Called first of
+ * all by Reset_Handler, on the main stack at the bottom of the RAM, with the
+ * internal oscillator the chip starts on: it uses its own stack only, writes
+ * EOPB0 as rt950_ramSet224() does (same rule for the access protection) and
+ * restarts. If the write does not hold, it stops there rather than trying
+ * again at every start: the radio is then put back in UPDATE mode (two lower
+ * side keys at power-on) to be given another firmware.
+ */
+void rt950_ramEarly(void)
+{
+    if(rt950_ram224()) return;
+
+    bool     fapOn = (FLS_USD & 2u) != 0;
+    uint8_t  val[16];
+    uint16_t keep = 0;
+    for(uint8_t i = 1; i < 16; i++)
+    {
+        uint16_t w = USDW(i);
+        if((i != USD_EOPB0) && usdValid(w) && (w != 0x00FFu))
+        {
+            val[i] = (uint8_t) w;
+            keep  |= (uint16_t) (1u << i);
+        }
+    }
+
+    __disable_irq();
+    FLS_UNLOCK = 0x45670123u; FLS_UNLOCK = 0xCDEF89ABu;
+    FLS_USDUNL = 0x45670123u; FLS_USDUNL = 0xCDEF89ABu;
+    for(uint32_t t = 0; (t < 1000000u) && !(FLS_CTRL & (1u << 9)); t++) ;
+    bool ok = (FLS_CTRL & (1u << 9)) != 0;
+    if(ok)
+    {
+        FLS_CTRL |= (1u << 5);                      /* USDERS */
+        FLS_CTRL |= (1u << 6);                      /* ERSTR  */
+        ok = flsWait();
+        FLS_CTRL &= ~(1u << 5);
+        if(!fapOn) ok = usdProgram(0, 0xA5) && ok;
+        for(uint8_t i = 1; i < 16; i++)
+            if(keep & (1u << i)) ok = usdProgram(i, val[i]) && ok;
+        ok = usdProgram(USD_EOPB0, 0xFE) && ok;
+    }
+    if(!ok) while(1) ;
+    for(volatile uint32_t i = 0; i < 200000u; i++) ;
+    NVIC_SystemReset();                             /* the option bytes load at reset */
+    while(1) ;
+}
+
 void platform_init()
 {
     rd55_consoleLine("RT950: P0");

@@ -5,9 +5,9 @@ décodeurs) sur le **Radtel RT-950 Pro**, avec ses **trois VFO** et un affichage
 redessiné à la résolution de sa dalle. Il suit le dépôt Sarsat_RD-55 (remote
 `rd55`) : les évolutions du RD-55 se récupèrent par `git pull rd55 master`.
 
-> **Avant de flasher un autre poste que celui du développement, lire
-> « Mémoire : mode 224 Ko » ci-dessous.** Cette version ne démarre que sur un
-> poste déjà passé dans ce mode.
+> **Poste neuf** : le firmware fait passer la puce en mode 224 Ko de RAM à son
+> premier démarrage, puis redémarre. Cette bascule automatique **n'a pas encore
+> été essayée** sur un poste d'usine ; voir « Mémoire : mode 224 Ko ».
 
 ## Matériel
 
@@ -76,9 +76,16 @@ premiers Ko de la flash sont rapides : le code critique y est regroupé (bloc
 et les décodeurs qui travaillent échantillon par échantillon sont copiés et
 exécutés en RAM.
 
-**Conséquence : cette version ne démarre que sur un poste déjà en mode 224 Ko.**
-Un poste d'usine (96 Ko) doit d'abord recevoir une version antérieure à
-l'exécution des décodeurs en RAM, qui fait la bascule au premier démarrage.
+L'image ne tient plus dans 96 Ko. Sur un poste encore dans ce mode (un poste
+neuf), la toute première chose faite au démarrage (`rt950_ramEarly`, appelée
+par `Reset_Handler` avant toute utilisation de la RAM) est d'écrire EOPB0 puis
+de redémarrer : le poste redémarre donc une fois de lui-même après le premier
+flash. Si l'écriture ne tient pas, il s'arrête là sans réessayer ; on le
+remet alors en mode UPDATE pour lui donner un autre firmware.
+
+**Cette bascule au démarrage n'a pas encore été essayée sur un poste en
+96 Ko** : le poste de développement avait été basculé par une version
+antérieure, depuis le firmware en fonctionnement.
 
 Le firmware d'usine continue de fonctionner sur un poste en mode 224 Ko.
 

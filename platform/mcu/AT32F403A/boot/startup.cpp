@@ -68,8 +68,14 @@ void program_startup()
  * Reset handler, called by hardware immediately after reset
  */
 void Reset_Handler() __attribute__((__interrupt__, noreturn));
+extern "C" void rt950_ramEarly(void);
+
 void Reset_Handler()
 {
+    /* a radio still in its 96 KB mode: switched to 224 KB, then restarted
+     * (platform.c); returns at once on a radio already switched */
+    rt950_ramEarly();
+
     /*
      * Initialize process stack and switch to it.
      * This is required for booting Miosix, a small portion of the top of the
@@ -81,9 +87,8 @@ void Reset_Handler()
      * end of the RAM in the default 96 KB mode of the chip, so that a radio
      * not yet in the 224 KB mode could start and switch itself; with the
      * decoders now run from the RAM, .data and .bss go past that address:
-     * THIS IMAGE ONLY STARTS ON A RADIO ALREADY IN THE 224 KB MODE (the
-     * user's is, 2026-12-05). A radio in the 96 KB mode must first be
-     * given a build from before this change. */
+     * a radio still in the 96 KB mode is switched by rt950_ramEarly()
+     * above, before anything touches the RAM past that address. */
     asm volatile("ldr r0,  =0x20038000         \n\t"
                  "msr psp, r0                  \n\t"
                  "movw r0, #2                  \n\n" //Privileged, process stack
