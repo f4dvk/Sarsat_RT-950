@@ -1,0 +1,182 @@
+/***************************************************************************
+ *   Radtel RT-950 Pro: the three VFO panel under the RD-55 screen.        *
+ *                                                                         *
+ *   SPDX-License-Identifier: GPL-3.0-or-later                             *
+ ***************************************************************************/
+
+#ifndef DISPLAY_RT950_H
+#define DISPLAY_RT950_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* What the main screen shows of one VFO */
+typedef struct
+{
+    uint32_t rxHz;          /* receive frequency                          */
+    int32_t  txOffHz;       /* transmit - receive, 0 simplex              */
+    uint8_t  mode;          /* 0 FM, 1 AM, 2 DISC, 3 decoder (YSF...)     */
+    uint8_t  mr;            /* 1 on a memory channel                      */
+    uint16_t chan;          /* memory channel number, from 1              */
+    uint8_t  wide;          /* 1: 25 kHz, 0: 12.5 kHz                     */
+    uint8_t  aprs;          /* 1: the VFO chosen for APRS (second receiver) */
+    char     pwr;           /* power: 'L', 'M', 'H'                       */
+    char     name[12];      /* channel name, "" in VFO                    */
+}
+rt950Vfo_t;
+
+typedef struct
+{
+    bool       popup;       /* the APRS station sheet, full screen
+                             * (rt950_popSet), over the main screen       */
+    bool       native;      /* the main screen: drawn by the display driver
+                             * at the panel resolution; else the 160 x 128
+                             * framebuffer of the user interface, enlarged */
+    uint8_t    active;      /* VFO in use, 0..2                           */
+    uint8_t    status;      /* 0 standby, 1 receiving, 2 transmitting     */
+    bool       spectrum;    /* audio spectrum on: in the VFO in use       */
+    int16_t    rssi;        /* dBm                                        */
+    uint16_t   vbat;        /* mV                                         */
+    uint8_t    charge;      /* %                                          */
+    bool       dual;        /* the second receiver is running             */
+    uint32_t   stepHz;      /* tuning step of the VFO in use              */
+    uint8_t    sql;         /* squelch level                              */
+    rt950Vfo_t vfo[3];      /* A, B, C                                    */
+}
+rt950Panel_t;
+
+/*
+ * Tiles of the menus. The user interface notes each tile it draws on its
+ * 160 x 128 screen (ui_theme.c); the display driver draws them again at the
+ * panel resolution: the icon with each dot doubled (24 x 24 -> 48 x 48, no
+ * interpolation), the texts in a larger font.
+ */
+typedef struct
+{
+    uint8_t  used, sel;
+    const uint32_t *a, *b;          /* the two layers of the icon, 24 rows  */
+    uint16_t ca, cb;                /* their colours, RGB565                */
+    uint16_t cl, cv;                /* label and value colours              */
+    uint16_t cp, cf;                /* frame and fill of the selected tile  */
+    char     label[12], value[12];
+}
+rt950Tile_t;
+
+extern rt950Tile_t rt950_tiles[6];
+
+/* The SARSAT screen, drawn full screen at the panel resolution from the
+ * decoder report; what the user interface adds to it */
+typedef struct
+{
+    uint8_t  view;          /* 0 decoded text, 1 audio level              */
+    uint8_t  flash;         /* a beacon just came in                      */
+    uint8_t  fin;           /* frequency entry: digits below              */
+    uint8_t  ndig;
+    uint8_t  dig[6];
+    uint8_t  gain;          /* "Gain dec", 0..15                          */
+    uint32_t rxHz;
+}
+rt950Sar_t;
+
+void rt950_sarSet(const rt950Sar_t *s);
+
+/* Power-on screen at the panel resolution: shown from rt950_splashSet()
+ * until rt950_splashEnd() */
+void rt950_splashSet(const char *name, const char *model, const char *version);
+void rt950_splashEnd(void);
+
+/* The station sheet shown when an APRS frame comes in (the pop-up of the
+ * RD-55), drawn full screen at the panel resolution */
+#define RT950_POP_LINES 7
+typedef struct
+{
+    char     call[12];      /* callsign                                   */
+    char     kind[12];      /* frame type: POS, MSG...                    */
+    uint16_t count;         /* times received                             */
+    int16_t  rssi;          /* dBm, 0 unknown                             */
+    uint8_t  hasGeo;        /* bearing and distance below are set         */
+    uint16_t brg;           /* degrees                                    */
+    uint32_t dist_m;
+    uint8_t  nlines;
+    char     line[RT950_POP_LINES][26];
+    uint16_t color[RT950_POP_LINES];    /* RGB565                         */
+    uint8_t  left;          /* time left, 0..16                           */
+}
+rt950Pop_t;
+
+/* the sheet, to be filled in place */
+rt950Pop_t *rt950_popBuf(void);
+
+/*
+ * The decoder screens (APRS, POCSAG, sondes, ISM, Marine, ACARS) and the
+ * history, drawn full screen at the panel resolution. The user interface
+ * fills the description at each frame (rt950_decBuf, cleared first) and sets
+ * rt950_fbMode to 4. What moves all the time is in "live": it has its own
+ * drawing, the screen is not drawn again for it.
+ */
+#define RT950_DEC_LINES 8
+#define RT950_DEC_ROWS  10
+typedef struct
+{
+    uint8_t  view;          /* 0 message, 1 card and older entries, 2 card
+                             * alone, 3 audio level, 4 list of the history */
+    uint8_t  flash;         /* a frame just came in                        */
+    uint8_t  header;        /* frequency, level and status under the title */
+    uint8_t  sweep;         /* view 0: listening, marker and input level   */
+    uint16_t accent;        /* colour of the mode, RGB565                  */
+    uint16_t msgColor;
+    char     title[12];
+    char     freq[16];
+    char     msg[24];       /* view 0                                      */
+    /* the card */
+    uint8_t  nlines;
+    uint8_t  warn;          /* alert title                                 */
+    uint8_t  icon;          /* APRS symbol: 22 x 22 of the framebuffer...  */
+    uint8_t  iconX, iconY;  /* ...from this corner                         */
+    uint8_t  hasGeo;
+    uint16_t count;
+    uint16_t brg;
+    uint32_t dist_m;
+    uint16_t color[RT950_DEC_LINES];
+    uint8_t  fmt[RT950_DEC_LINES];      /* 0 as it is, 1 labels in grey,
+                                         * 2 the same, a position (lat, lon) */
+    char     line[RT950_DEC_LINES][26];
+    /* the rows under the card, or the history */
+    uint8_t  nrows;
+    uint8_t  selRow;        /* 0xFF: none                                  */
+    uint16_t tagColor[RT950_DEC_ROWS];
+    char     tag[RT950_DEC_ROWS][8];
+    char     row[RT950_DEC_ROWS][26];
+    uint8_t  gain;          /* view 3: "Gain dec"                          */
+    /* drawn on their own */
+    char     status[32];
+    char     hintL[40], hintR[16];
+    struct
+    {
+        int16_t  rssi;      /* dBm                                         */
+        uint8_t  carrier;
+        uint8_t  clip;      /* %                                           */
+        uint16_t rms, peak, dc;
+    }
+    live;
+}
+rt950Dec_t;
+
+rt950Dec_t *rt950_decBuf(void);
+
+/* Called by the user interface with its copy of the state (ui_saveState);
+ * drawn at the next display_render(). */
+void rt950_panelSet(const rt950Panel_t *p);
+
+/* The last one set, for the copy of the screen sent to the phone */
+void rt950_panelGet(rt950Panel_t *p);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* DISPLAY_RT950_H */

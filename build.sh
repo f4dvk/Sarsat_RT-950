@@ -6,6 +6,8 @@
 #   ./build.sh dm1701     -> DM-1701 only
 #   ./build.sh rd55       -> Baofeng RD-55 Pro: release/sarsat_rd55.dat (flash with the
 #                            bootloader tool of the RD-55_Pro repository)
+#   ./build.sh rt950      -> Radtel RT-950 Pro: release/sarsat_rt950.BTF (radio's own
+#                            bootloader, programming cable)
 #   ./build.sh rt3s       -> Retevis RT3S / MD-UV380: release/sarsat_rt3s(_wrapped).bin
 #   ./build.sh linux      -> build_linux/openrtx_linux (SDL emulator)
 #   ./build.sh test       -> host test of the SARSAT engine on a WAV: WAV=file ./build.sh test
@@ -51,6 +53,17 @@ case "${1:-firmware}" in
     cp build_cm3/openrtx_rd55_bin release/sarsat_rd55.bin
     python3 tools/rd55_dat.py release/sarsat_rd55.bin release/sarsat_rd55.dat
     ls -l release/sarsat_rd55.*
+    ;;
+  rt950)
+    # Radtel RT-950 Pro: the RD-55 firmware on the AT32F403A, Cortex-M3 build,
+    # packaged as a .BTF update file for the radio's own bootloader
+    # (tools/rt950_btf.py; cable updater: see README_RT950.md)
+    [ -d build_cm3 ] || $DOCKER meson setup --cross-file cross_cm3.txt build_cm3
+    $DOCKER meson compile -C build_cm3 openrtx_rt950_bin
+    mkdir -p release
+    cp build_cm3/openrtx_rt950_bin release/sarsat_rt950.bin
+    python3 tools/rt950_btf.py release/sarsat_rt950.bin release/sarsat_rt950.BTF
+    ls -l release/sarsat_rt950.*
     ;;
   rt3s)
     # Retevis RT3S / TYT MD-UV380: same firmware, MD-UV3x0 target

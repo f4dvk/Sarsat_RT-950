@@ -1,0 +1,251 @@
+/*
+ * SPDX-FileCopyrightText: Copyright 2020-2026 OpenRTX Contributors
+ *
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ */
+
+/*
+ * This linker script puts:
+ * - read only data and code (.text, .rodata, .eh_*) in flash
+ * - stacks, heap and sections .data and .bss in the internal ram
+ * - the external ram (if available) is not used.
+ */
+
+/*
+ * The main stack is used for interrupt handling by the kernel.
+ *
+ * *** Readme ***
+ * This linker script places the main stack (used by the kernel for interrupts)
+ * at the bottom of the ram, instead of the top. This is done for two reasons:
+ *
+ * - as an optimization for microcontrollers with little ram memory. In fact
+ *   the implementation of malloc from newlib requests memory to the OS in 4KB
+ *   block (except the first block that can be smaller). This is probably done
+ *   for compatibility with OSes with an MMU and paged memory. To see why this
+ *   is bad, consider a microcontroller with 8KB of ram: when malloc finishes
+ *   up the first 4KB it will call _sbrk_r asking for a 4KB block, but this will
+ *   fail because the top part of the ram is used by the main stack. As a
+ *   result, the top part of the memory will not be used by malloc, even if
+ *   available (and it is nearly *half* the ram on an 8KB mcu). By placing the
+ *   main stack at the bottom of the ram, the upper 4KB block will be entirely
+ *   free and available as heap space.
+ *
+ * - In case of main stack overflow the cpu will fault because access to memory
+ *   before the beginning of the ram faults. Instead with the default stack
+ *   placement the main stack will silently collide with the heap.
+ * Note: if increasing the main stack size also increase the ORIGIN value in
+ * the MEMORY definitions below accordingly.
+ */
+_main_stack_size = 0x00000200;                     /* main stack = 512Bytes */
+_main_stack_top  = 0x20000000 + _main_stack_size;
+ASSERT(_main_stack_size   % 8 == 0, "MAIN stack size error");
+
+/* End of the RAM in the 224 KB mode of the chip (option byte EOPB0, set by
+ * the firmware itself at its first start, platform.c rt950_ramSet224). In
+ * the default 96 KB mode the heap stops at 0x20018000 (_sbrk_r) and the
+ * temporary start-up stack sits there too (startup.cpp): everything linked
+ * here must fit below 0x20018000 for that first start. */
+_heap_end = 0x20038000;
+
+/* identify the Entry Point  */
+ENTRY(_Z13Reset_Handlerv)
+
+/* specify the memory areas  */
+MEMORY
+{
+    /* after the 12 KB bootloader of the RT-950 Pro, up to the end of the
+     * 1 MB flash */
+    flash(rx) : ORIGIN = 0x08003000, LENGTH = 1012K
+    ram(wx)   : ORIGIN = 0x20000200, LENGTH = 224K - 0x200
+}
+
+/* now define the output sections  */
+SECTIONS
+{
+    . = 0;
+
+    /* .text section: code goes to flash */
+    .text :
+    {
+        /* Startup code must go at address 0 */
+        KEEP(*(.isr_vector))
+
+        /* Model signatures of the RT-950 Pro bootloader, at the offsets of
+         * the stock firmware: 0x3E0 (checked during a cable update) and
+         * 0x7E0 (checked at 0x080037E0 before the application starts) */
+        . = ORIGIN(flash) + 0x3E0;
+        KEEP(*(.model_sig))
+        . = ORIGIN(flash) + 0x7E0;
+        KEEP(*(.boot_model_sig))
+
+        /*
+         * Hot code first. In the 224 KB RAM mode of the AT32F403A only the
+         * first 128 KB of the flash (up to 0x08020000) are read without
+         * wait states; the rest is several times slower (the radio felt
+         * slow once the mode was on, 2026-12-05). The kernel, the interrupt
+         * handlers, the display driver with its fonts, the graphics, the
+         * receive loop and the decoders that run all the time go there;
+         * menus, rare decoders and tables follow. Check with the map file
+         * that _hot_end stays below 0x08020000 when adding to this list.
+         */
+        *miosix-kernel*(.text .text.*)
+        *mcu_AT32F403A*(.text .text.*)
+        *adc_stream_RT950*(.text .text.*)
+        *dac_stream_RT950*(.text .text.*)
+        *keyboard_RT950*(.text .text.*)
+        *radio_RT950*(.text .text.* .rodata .rodata.*)
+        *gpio_air32f103*(.text .text.*)
+        *targets_RT-950_platform*(.text .text.*)
+        *ST7789V_RT950*(.text .text.*)
+        *core_graphics*(.text .text.* .rodata .rodata.*)
+        *core_afspec*(.text .text.* .rodata .rodata.*)
+        *rtx_rtx.cpp*(.text .text.*)
+        *OpMode_FM*(.text .text.*)
+        *DECODERS_aprs_rx*(.text .text.* .rodata .rodata.*)
+        *DECODERS_dec_aprs*(.text .text.*)
+        /* SARSAT: every sample goes through the slicer, in double precision
+         * software arithmetic (libgcc): left in the slow area, the decoder
+         * stopped decoding once the 224 KB mode was on (2026-12-05) */
+        *protocols_SARSAT_audio_slicer*(.text .text.*)
+        *protocols_SARSAT_sarsat_decoder*(.text .text.*)
+        *SARSAT_dec406*(.text .text.*)
+        *SARSAT_sarsat_engine*(.text .text.*)
+        *DECODERS_dec_sarsat*(.text .text.*)
+        *OpMode_Decoder*(.text .text.*)
+        *libgcc.a:*(.text .text.*)
+        *core_threads*(.text .text.*)
+        *core_input*(.text .text.*)
+        *lib_a-memcpy*(.text .text.*)
+        *lib_a-memset*(.text .text.*)
+        _hot_end = .;
+
+        /* the decoders that run from the RAM are left out here, see .data */
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars*) .text)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars*) .text.*)
+        *(.gnu.linkonce.t.*)
+        /* these sections for thumb interwork? */
+        *(.glue_7)
+        *(.glue_7t)
+        /* these sections for C++? */
+        *(.gcc_except_table)
+        *(.gcc_except_table.*)
+        *(.ARM.extab*)
+        *(.gnu.linkonce.armextab.*)
+
+        . = ALIGN(4);
+        /* .rodata: constant data */
+        *(.rodata)
+        *(.rodata.*)
+        *(.gnu.linkonce.r.*)
+
+        /* C++ Static constructors/destructors (eabi) */
+        . = ALIGN(4);
+        KEEP(*(.init))
+
+        . = ALIGN(4);
+        __miosix_init_array_start = .;
+        KEEP (*(SORT(.miosix_init_array.*)))
+        KEEP (*(.miosix_init_array))
+        __miosix_init_array_end = .;
+
+        . = ALIGN(4);
+        __preinit_array_start = .;
+        KEEP (*(.preinit_array))
+        __preinit_array_end = .;
+
+        . = ALIGN(4);
+        __init_array_start = .;
+        KEEP (*(SORT(.init_array.*)))
+        KEEP (*(.init_array))
+        __init_array_end = .;
+
+        . = ALIGN(4);
+        KEEP(*(.fini))
+
+        . = ALIGN(4);
+        __fini_array_start = .;
+        KEEP (*(.fini_array))
+        KEEP (*(SORT(.fini_array.*)))
+        __fini_array_end = .;
+
+        /* C++ Static constructors/destructors (elf)  */
+        . = ALIGN(4);
+        _ctor_start = .;
+        KEEP (*crtbegin.o(.ctors))
+        KEEP (*(EXCLUDE_FILE (*crtend.o) .ctors))
+        KEEP (*(SORT(.ctors.*)))
+        KEEP (*crtend.o(.ctors))
+       _ctor_end = .;
+
+        . = ALIGN(4);
+        KEEP (*crtbegin.o(.dtors))
+        KEEP (*(EXCLUDE_FILE (*crtend.o) .dtors))
+        KEEP (*(SORT(.dtors.*)))
+        KEEP (*crtend.o(.dtors))
+    } > flash
+
+    /* .ARM.exidx is sorted, so has to go in its own output section.  */
+    __exidx_start = .;
+    .ARM.exidx :
+    {
+        *(.ARM.exidx* .gnu.linkonce.armexidx.*)
+    } > flash
+    __exidx_end = .;
+
+	/* .data section: global variables go to ram, but also store a copy to
+       flash to initialize them */
+    .data : ALIGN(8)
+    {
+        _data = .;
+        *(.data)
+        *(.data.*)
+        /*
+         * Code run from the RAM. The fast part of the flash is full (hot
+         * block above) and what is left of it is slow in the 224 KB mode:
+         * the SSTV decoder, which works on every sample, made the whole
+         * radio lag (user, 2026-12-05). The RAM has no wait state and the
+         * 224 KB mode leaves room: the decoders that work sample by sample
+         * are copied there with .data at start-up. The linker adds the long
+         * branches between the flash and the RAM.
+         */
+        . = ALIGN(4);
+        _ramcode = .;
+        *DECODERS_sstv_decoder*(.text .text.*)
+        *DECODERS_dec_sstv*(.text .text.*)
+        *DECODERS_cordic*(.text .text.*)
+        *DECODERS_half_band_filter2*(.text .text.*)
+        *DECODERS_pocsag*(.text .text.*)
+        *DECODERS_flex*(.text .text.*)
+        *DECODERS_dec_pocsag*(.text .text.*)
+        *DECODERS_sonde_*(.text .text.*)
+        *DECODERS_dec_sonde*(.text .text.*)
+        *DECODERS_dec_ism*(.text .text.*)
+        *DECODERS_ookpulse*(.text .text.*)
+        *DECODERS_fskburst*(.text .text.*)
+        *DECODERS_ais*(.text .text.*)
+        *DECODERS_dsc*(.text .text.*)
+        *DECODERS_dec_marine*(.text .text.*)
+        *DECODERS_dec_acars*(.text .text.*)
+        . = ALIGN(4);
+        _eramcode = .;
+        *(.gnu.linkonce.d.*)
+        . = ALIGN(8);
+        _edata = .;
+    } > ram AT > flash
+
+    _etext = LOADADDR(.data);
+
+    /* .bss section: uninitialized global variables go to ram */
+    _bss_start = .;
+    .bss :
+    {
+        *(.bss)
+        *(.bss.*)
+        *(.gnu.linkonce.b.*)
+        . = ALIGN(8);
+    } > ram
+    _bss_end = .;
+
+    _end = .;
+    PROVIDE(end = .);
+}

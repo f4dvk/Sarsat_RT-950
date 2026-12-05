@@ -99,6 +99,21 @@ void __attribute__((noinline)) HardFault_impl()
     #ifdef WITH_ERRLOG
     IRQerrorLog("\r\n***Unexpected HardFault @ ");
     printUnsignedInt(getProgramCounter());
+    #ifdef PLATFORM_RT950
+    {
+        // RT-950 bring-up: the thread stack frame, and why
+        unsigned int *p = (unsigned int *) __get_PSP();
+        IRQerrorLog("MSP "); printUnsignedInt(__get_MSP());
+        IRQerrorLog("PSP "); printUnsignedInt((unsigned int) p);
+        IRQerrorLog("PSP frame pc "); printUnsignedInt(p[6]);
+        IRQerrorLog("PSP frame lr "); printUnsignedInt(p[5]);
+        IRQerrorLog("CFSR "); printUnsignedInt(SCB->CFSR);
+        IRQerrorLog("HFSR "); printUnsignedInt(SCB->HFSR);
+        IRQerrorLog("BFAR "); printUnsignedInt(SCB->BFAR);
+        IRQerrorLog("MMFAR "); printUnsignedInt(SCB->MMFAR);
+        IRQerrorLog("CFGR "); printUnsignedInt(*(volatile unsigned int *) 0x40021004);
+    }
+    #endif
     #ifndef _ARCH_CORTEXM0
     unsigned int hfsr=SCB->HFSR;
     if(hfsr & 0x40000000) //SCB_HFSR_FORCED

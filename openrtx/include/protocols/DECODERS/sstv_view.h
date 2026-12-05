@@ -19,7 +19,10 @@ extern "C" {
 
 /* Pixel of the picture kept for the screen: RGB565, or RGB332 on the RD-55
  * (1 byte per pixel framebuffer, 20 KB instead of 40 KB for the picture) */
-#ifdef PLATFORM_RD55
+/* RT-950: RGB565, its panel shows 65536 colours and its 224 KB of RAM hold
+ * the 40 KB (the 256 colours showed as flat patches, user 2026-12-05) */
+#if defined(PLATFORM_RD55) && !defined(PLATFORM_RT950)
+#define SSTV_PIX_332 1
 typedef uint8_t  sstv_pix_t;
 #else
 typedef uint16_t sstv_pix_t;

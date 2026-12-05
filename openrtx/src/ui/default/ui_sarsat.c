@@ -21,6 +21,9 @@
 #include "rtx/rtx.h"
 #include "rtx/sarsat_rx.h"
 #include "core/utils.h"
+#ifdef PLATFORM_RT950
+#include "drivers/display/display_RT950.h"
+#endif
 
 /* Header flash duration after a new decode, ms */
 #define SARSAT_FLASH_MS   1000
@@ -268,6 +271,24 @@ void _ui_drawSarsat(ui_state_t *ui_state)
             ui_state->sarsat_view = 0;
     }
     bool flash = (now < ui_state->sarsat_flash_until);
+
+    #ifdef PLATFORM_RT950
+    {
+        /* RT-950: this screen is drawn by the display driver, full screen */
+        extern volatile uint8_t rt950_fbMode;
+        rt950Sar_t sr;
+        memset(&sr, 0, sizeof(sr));
+        sr.view  = ui_state->sarsat_view;
+        sr.flash = flash ? 1 : 0;
+        sr.fin   = ui_state->dec_fin ? 1 : 0;
+        sr.ndig  = ui_state->v6_ndigits;
+        memcpy(sr.dig, ui_state->v6_digits, sizeof(sr.dig));
+        sr.gain  = last_state.settings.sarsat_gain;
+        sr.rxHz  = last_state.channel.rx_frequency;
+        rt950_sarSet(&sr);
+        rt950_fbMode = 3;
+    }
+    #endif
 
     gfx_clearScreen();
 

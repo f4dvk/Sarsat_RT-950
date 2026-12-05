@@ -306,10 +306,21 @@ rssi_t rtx_getRssiPeak()
     return (best == RSSI_NONE) ? rssi : (rssi_t) best;
 }
 
+#ifdef PLATFORM_RT950
+extern "C" int16_t radio_rt950SecondRssi(void);
+#endif
+
 /* level stored with each decoded frame (protocols/DECODERS/declog.c) */
 extern "C" int16_t declog_rssiNow(void)
 {
     if(rtxStatus.opStatus != RX) return 0;
+    #ifdef PLATFORM_RT950
+    {
+        /* a frame heard by the second receiver carries its level */
+        int16_t r2 = radio_rt950SecondRssi();
+        if(r2 != 0) return r2;
+    }
+    #endif
     return (int16_t) rtx_getRssiPeak();
 }
 

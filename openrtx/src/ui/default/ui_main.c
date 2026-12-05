@@ -296,10 +296,16 @@ static void drawTop(const char *tab, bool locked)
     }
 }
 
-/* VFO tab: "VFO A" / "VFO B" (v6 A/B, ui_v6.c v6_vfoSwap) */
+/* VFO tab: "VFO A" / "VFO B" (v6 A/B, ui_v6.c v6_vfoSwap); RT-950: A, B, C */
 static const char *vfoTab(void)
 {
+    #ifdef PLATFORM_RT950
+    static char tab[6] = "VFO A";
+    tab[4] = (char) ('A' + ((last_state.settings.vfo_sel <= 2) ? last_state.settings.vfo_sel : 0));
+    return tab;
+    #else
     return last_state.settings.vfo_sel ? "VFO B" : "VFO A";
+    #endif
 }
 
 void _ui_drawMainTop(ui_state_t * ui_state)
@@ -779,7 +785,13 @@ static void drawSignal(void)
     if(lit >= peak)            { peak = lit; peakT = now; }
     else if(now - peakT > 300) { peak--;     peakT = now; }
 
+    #ifdef PLATFORM_RT950
+    /* RT-950: the audio spectrum is in the row of the VFO in use, in the
+     * panel under this screen; the S-meter stays here */
+    if(false)
+    #else
     if((last_state.settings.afspec_off == 0) && (last_state.channel.mode == OPMODE_FM))
+    #endif
     {
         drawThinBar(lit, peak);
         drawSpectrum();
@@ -1057,6 +1069,54 @@ static void drawAprsPopup(ui_state_t *ui)
     aa_textR(AA_TINY, (int16_t) (x + w - 6), (int16_t) (y + h - 3), c_label, "MENU LIST");
 }
 
+#ifdef PLATFORM_RT950
+#include "drivers/display/display_RT950.h"
+
+/* RT-950: the content of the APRS pop-up, for the full screen sheet of the
+ * display driver; false when no pop-up is due */
+bool ui_rt950Pop(ui_state_t *ui, rt950Pop_t *o)
+{
+    long long now = getTick();
+    if((ui->aprs_pop_until == 0) || (now >= ui->aprs_pop_until)) return false;
+    if(isTransmitting()) return false;
+
+    declog_entry_t e;
+    uint32_t total = 0;
+    if((declog_kind() != DEC_APRS) || !declog_getTop(&e, &total)) return false;
+
+    memset(o, 0, sizeof(*o));
+    char t[DECLOG_CHARS + 4];
+    snprintf(t, sizeof(t), "%s", (e.nlines > 0) ? e.line[0] : "APRS");
+    char *sp = strchr(t, ' ');
+    if(sp != NULL)
+    {
+        *sp = '\0';
+        const char *k = sp + 1;
+        while(*k == ' ') k++;
+        snprintf(o->kind, sizeof(o->kind), "%s", k);
+    }
+    snprintf(o->call, sizeof(o->call), "%s", t);
+    o->count  = e.count;
+    o->rssi   = e.rssi;
+    o->hasGeo = e.hasGeo;
+    o->brg    = e.brg;
+    o->dist_m = e.dist_m;
+    for(uint8_t i = 1; (i < e.nlines) && (o->nlines < RT950_POP_LINES); i++)
+    {
+        color_t c = popColor(e.color[i] & 0x7F);
+        snprintf(o->line[o->nlines], sizeof(o->line[0]), "%s", e.line[i]);
+        o->color[o->nlines] = (uint16_t) (((c.r >> 3) << 11) | ((c.g >> 2) << 5) | (c.b >> 3));
+        o->nlines++;
+    }
+    uint8_t idx = (last_state.settings.aprs_popup < APRS_POP_N) ? last_state.settings.aprs_popup : 0;
+    long long full = 1000LL * (aprsPopTimes[idx] ? aprsPopTimes[idx] : 10);
+    long long left = ui->aprs_pop_until - now;
+    if(left > full) left = full;
+    o->left = (uint8_t) ((16 * left + full - 1) / full);
+    return true;
+}
+#endif
+
 /* ------------------------------------------------------------------------
  * Screens
  * --------------------------------------------------------------------- */
@@ -1098,7 +1158,11 @@ static void drawMain(ui_state_t *ui, bool memMode)
     if(memMode)
     {
         /* the VFO this memory channel belongs to, then the channel */
+        #ifdef PLATFORM_RT950
+        snprintf(tab, sizeof(tab), "%c M%u", 'A' + ((last_state.settings.vfo_sel <= 2) ? last_state.settings.vfo_sel : 0),
+        #else
         snprintf(tab, sizeof(tab), "%c M%u", last_state.settings.vfo_sel ? 'B' : 'A',
+        #endif
                  last_state.channel_index + 1);
         snprintf(label, sizeof(label), "%.16s", last_state.channel.name);
     }
@@ -1110,7 +1174,12 @@ static void drawMain(ui_state_t *ui, bool memMode)
     drawTop(tab, ui->input_locked);
     drawState(NULL, c_white);
     drawFreqBox(label, memMode ? c_amber : bandColor());
+    #ifdef PLATFORM_RT950
+    /* the three VFOs are in the panel under this screen (display_RT950.c) */
+    if(false)
+    #else
     if(!memMode)
+    #endif
     {
         /* the other VFO, left of "MHz": its letter, then its frequency (and
          * DMR), or its memory channel when it was left in MR */

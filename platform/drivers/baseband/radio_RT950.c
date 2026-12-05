@@ -1,0 +1,1111 @@
+/***************************************************************************
+ *   Radio driver for the Radtel RT-950 Pro: two BK4829 transceivers.      *
+ *                                                                         *
+ *   The BK4829 answers to the BK4819 register set (it reads 0x4829 from   *
+ *   register 0). Chip A works the VHF band (below 280 MHz), chip B the    *
+ *   UHF band and the HF segment (below 70 MHz, through the antenna relay  *
+ *   PC4); one RF path is enabled at a time (pinmap.h). The bus, the       *
+ *   start-up register table and the paths come from nicAI950, a firmware  *
+ *   that received and transmitted on this radio (radio.c, registers       *
+ *   captured from the stock firmware).                                    *
+ *                                                                         *
+ *   Reception follows the RD-55 driver (same register set): audio filters *
+ *   per decoder, raw discriminator for the FSK decoders, AM with the AM   *
+ *   fix, squelch on the glitch count, look at the APRS channel. The       *
+ *   received audio reaches the MCU on PA2 (adc_stream_RT950.cpp), the     *
+ *   input of the stock APRS demodulator.                                  *
+ *                                                                         *
+ *   Transmission: see radio_enableTx (RT950_TX_ENABLE, hwconfig.h).       *
+ *                                                                         *
+ *   SPDX-License-Identifier: GPL-3.0-or-later                             *
+ ***************************************************************************/
+
+#include <interfaces/radio.h>
+#include <interfaces/delays.h>
+#include <peripherals/gpio.h>
+#include <hwconfig.h>
+#include <pthread.h>
+#include "core/settings.h"
+#include "core/dcs.h"
+#include "rtx/decoders.h"
+
+#define DEC_AF_BASE 0xB230      /* register 0x48 of the decoders: Gain2 = 35 */
+
+#define CHIP_A  0               /* VHF            */
+#define CHIP_B  1               /* UHF and HF     */
+
+#define VHF_TOP 280000000u      /* chip A below   */
+#define HF_TOP   70000000u      /* relay below    */
+
+static const rtxStatus_t *config;
+static enum opstatus      radioStatus = OFF;
+static bool               ready       = false;
+static bool               chipOk[2]   = { false, false };
+static uint8_t            cur         = CHIP_A;     /* chip in use */
+static int8_t             pathOn      = -1;         /* 0 VHF, 1 UHF, 2 HF, -1 none */
+static enum opmode        opMode      = OPMODE_FM;
+static uint16_t           gainIdle    = 0x03BE;
+static uint16_t           fmReg3D     = 0;
+static uint16_t           fmReg73     = 0;
+static pthread_mutex_t    busMutex    = PTHREAD_MUTEX_INITIALIZER;
+
+/* ------------------------------------------------------------------------
+ * Three-wire bus, shared by both chips
+ * --------------------------------------------------------------------- */
+
+/*
+ * Read alignment of each chip: the data line of the radio settles slowly,
+ * nicAI950 samples it before the first falling clock edge and after each
+ * one, and finds on register 0 (0x4829) which sixteen of the seventeen
+ * samples hold the value.
+ */
+enum { ALIGN_UNKNOWN = 0, ALIGN_BEFORE, ALIGN_AFTER };
+static uint8_t align[2] = { ALIGN_UNKNOWN, ALIGN_UNKNOWN };
+
+static inline void csLow(uint8_t chip)
+{
+    if(chip == CHIP_A) gpio_clearPin(BK_CS_A);
+    else               gpio_clearPin(BK_CS_B);
+}
+
+static inline void csHigh(uint8_t chip)
+{
+    if(chip == CHIP_A) gpio_setPin(BK_CS_A);
+    else               gpio_setPin(BK_CS_B);
+}
+
+/* MSB first; the data changes with the clock low, the chip takes it on the
+ * rising edge; the clock stays high after the last bit */
+static void shiftOut(uint32_t value, uint8_t bits)
+{
+    for(uint32_t m = 1u << (bits - 1); m != 0; m >>= 1)
+    {
+        gpio_clearPin(BK_CLK);
+        if(value & m) gpio_setPin(BK_DAT);
+        else          gpio_clearPin(BK_DAT);
+        delayUs(1);
+        gpio_setPin(BK_CLK);
+        delayUs(1);
+    }
+}
+
+static void bkWrite(uint8_t chip, uint8_t reg, uint16_t value)
+{
+    pthread_mutex_lock(&busMutex);
+    gpio_clearPin(BK_CLK);
+    csLow(chip);
+    shiftOut(((uint32_t) reg << 16) | value, 24);
+    gpio_clearPin(BK_CLK);
+    csHigh(chip);
+    delayUs(1);
+    pthread_mutex_unlock(&busMutex);
+}
+
+static uint32_t bkSamples(uint8_t chip, uint8_t reg)
+{
+    const unsigned half = 5;
+
+    pthread_mutex_lock(&busMutex);
+    gpio_clearPin(BK_CLK);
+    csLow(chip);
+    delayUs(1);
+    shiftOut(0x80u | reg, 8);
+    gpio_setMode(BK_DAT, INPUT_PULL_UP);
+    delayUs(half);
+    uint32_t s = gpio_readPin(BK_DAT);
+    for(uint8_t i = 0; i < 16; i++)
+    {
+        gpio_clearPin(BK_CLK);
+        delayUs((i == 0) ? 2 * half : half);
+        s = (s << 1) | gpio_readPin(BK_DAT);
+        if(i != 15)
+        {
+            gpio_setPin(BK_CLK);
+            delayUs(half);
+        }
+    }
+    csHigh(chip);
+    delayUs(half);
+    gpio_setMode(BK_DAT, OUTPUT);
+    pthread_mutex_unlock(&busMutex);
+
+    return s;
+}
+
+static void bkFindAlign(uint8_t chip)
+{
+    uint32_t s = bkSamples(chip, 0x00);
+    align[chip] = ALIGN_UNKNOWN;
+    if((uint16_t) s == 0x4829u)       align[chip] = ALIGN_AFTER;
+    else if((s >> 1) == 0x4829u)      align[chip] = ALIGN_BEFORE;
+}
+
+static uint16_t bkRead(uint8_t chip, uint8_t reg)
+{
+    if(align[chip] == ALIGN_UNKNOWN) return 0xFFFF;
+    uint32_t s = bkSamples(chip, reg);
+    return (uint16_t) ((align[chip] == ALIGN_BEFORE) ? (s >> 1) : s);
+}
+
+/* the chip in use */
+static void     writeReg(uint8_t reg, uint16_t value) { bkWrite(cur, reg, value); }
+static uint16_t readReg(uint8_t reg)                  { return bkRead(cur, reg); }
+
+/* ------------------------------------------------------------------------
+ * Chips and RF paths
+ * --------------------------------------------------------------------- */
+
+static void pathsOff(void)
+{
+    gpio_clearPin(RF_VHF_RX);
+    gpio_clearPin(RF_VHF_TX);
+    gpio_clearPin(RF_UHF_RX);
+    gpio_clearPin(RF_UHF_TX);
+    gpio_clearPin(RF_HF_RX);
+    gpio_clearPin(RF_HF_TX);
+    pathOn = -1;
+}
+
+static bool     relayHf      = false;
+static long long relayChange = 0;
+
+/* The relay is given 150 ms between two changes and 20 ms to settle */
+static void setRelay(bool hf)
+{
+    if(relayHf == hf) return;
+    long long el = getTick() - relayChange;
+    if(el < 150) delayMs((unsigned) (150 - el));
+    if(hf) gpio_setPin(RF_HF_RELAY);
+    else   gpio_clearPin(RF_HF_RELAY);
+    relayHf     = hf;
+    relayChange = getTick();
+    delayMs(20);
+}
+
+static uint8_t chipFor(freq_t f) { return (f < VHF_TOP) ? CHIP_A : CHIP_B; }
+static int8_t  pathFor(freq_t f) { return (f < HF_TOP) ? 2 : ((f < VHF_TOP) ? 0 : 1); }
+
+/*
+ * Second receiver. Each band has its own chip: while the VFO in use listens
+ * on one, the other can stay on the VFO chosen for APRS (Modes -> AprsVFO),
+ * when the two are on different bands (VHF / UHF). The audio outputs of the
+ * two chips are summed on the MCU input and on the speaker (measured
+ * 2026-12-05), so they take turns: the APRS chip is heard by the decoder
+ * while the squelch of the VFO in use is closed, and muted while it is open.
+ */
+static volatile freq_t secWant = 0;     /* asked by the UI thread, 0 = none   */
+static freq_t          secHz   = 0;     /* applied: frequency of the 2nd chip */
+static bool            secOn   = false; /* the second chip is receiving       */
+static bool            afOpen  = false; /* speaker on: squelch of the VFO open */
+
+static freq_t calFreq(freq_t f);
+
+/* the second receiver can run next to a reception on mainHz */
+static bool secPossible(freq_t sec, freq_t mainHz)
+{
+    if((sec == 0) || (mainHz == 0)) return false;
+    if((pathFor(sec) == 2) || (pathFor(mainHz) == 2)) return false;    /* HF relay */
+    if(chipFor(sec) == chipFor(mainHz)) return false;
+    return chipOk[chipFor(sec)];
+}
+
+/* UI thread: the frequency wanted (0 = none); true when it can run next to
+ * mainHz. Applied by the rtx thread (radio_getRssi, radio_enableRx). */
+bool radio_rt950SecondRx(freq_t hz, freq_t mainHz)
+{
+    bool ok = secPossible(hz, mainHz);
+    secWant = ok ? hz : 0;
+    return ok;
+}
+
+bool radio_rt950SecondRxOn(void)
+{
+    return secOn;
+}
+
+/* Level on the second receiver: the highest reading of the last ~1.5 s
+ * (48 calls of radio_getRssi()), the level of a frame just decoded. 0 when
+ * the decoder is not listening to it. */
+static int16_t secPeak    = 0;
+static uint8_t secPeakAge = 0;
+
+int16_t radio_rt950SecondRssi(void)
+{
+    if(!secOn || afOpen) return 0;
+    return secPeak;
+}
+
+/* Receive path for the frequency, the chip that goes with it in use; the
+ * other chip asleep with its audio output muted */
+static void selectRx(freq_t f)
+{
+    uint8_t chip = chipFor(f);
+    int8_t  path = pathFor(f);
+
+    if(chip != cur)
+    {
+        bkWrite(cur, 0x47, 0x6042);
+        bkWrite(cur, 0x30, 0x0000);
+        cur = chip;
+    }
+
+    if(path != pathOn)
+    {
+        pathsOff();
+        setRelay(path == 2);
+        if(path == 0)      gpio_setPin(RF_VHF_RX);
+        else if(path == 1) gpio_setPin(RF_UHF_RX);
+        else               gpio_setPin(RF_HF_RX);
+        pathOn = path;
+    }
+}
+
+/* Second receiver on or off, after the main one is set (cur, pathOn) */
+static void secApply(freq_t mainHz)
+{
+    freq_t  want  = secWant;
+    uint8_t other = (cur == CHIP_A) ? CHIP_B : CHIP_A;
+
+    if(!secPossible(want, mainHz))
+    {
+        if(secOn)
+        {
+            bkWrite(other, 0x47, 0x6042);
+            bkWrite(other, 0x30, 0x0000);
+            if(pathOn != 0) gpio_clearPin(RF_VHF_RX);
+            if(pathOn != 1) gpio_clearPin(RF_UHF_RX);
+        }
+        secOn = false;
+        secHz = 0;
+        return;
+    }
+
+    /* FM, wide filter, flat audio for the decoder (no 300 Hz high-pass, no
+     * de-emphasis), same audio level as the decoders of the main chip */
+    uint32_t f = calFreq(want) / 10;
+    bkWrite(other, 0x13, gainIdle);
+    bkWrite(other, 0x78, 0x0000);
+    bkWrite(other, 0x4F, 0x2A29);
+    bkWrite(other, 0x24, 0x87FF);
+    bkWrite(other, 0x31, 0x0000);
+    bkWrite(other, 0x39, (uint16_t) (f >> 16));
+    bkWrite(other, 0x38, (uint16_t) f);
+    bkWrite(other, 0x43, 0x3028);
+    bkWrite(other, 0x3D, fmReg3D);
+    bkWrite(other, 0x73, fmReg73);
+    bkWrite(other, 0x2B, 0x0500);
+    bkWrite(other, 0x48, DEC_AF_BASE | (config->sarsatGain & 0x0F));   /* "Gain dec" */
+    bkWrite(other, 0x51, 0x0000);
+    bkWrite(other, 0x52, 0x0292);
+    bkWrite(other, 0x37, 0x9F1F);
+    bkWrite(other, 0x30, 0x0000);
+    bkWrite(other, 0x30, 0xBFF1);
+    bkWrite(other, 0x47, afOpen ? 0x6042 : 0x6142);
+    if(pathFor(want) == 0) gpio_setPin(RF_VHF_RX);
+    else                   gpio_setPin(RF_UHF_RX);
+    if(!secOn || (secHz != want)) secPeak = 0;
+    secOn = true;
+    secHz = want;
+}
+
+/* ------------------------------------------------------------------------
+ * Frequency
+ * --------------------------------------------------------------------- */
+
+/* Reference crystal error, in 0.1 ppm, applied to every frequency. */
+static freq_t calFreq(freq_t f)
+{
+    int64_t d = ((int64_t) f * config->freqCal) / 10000000;
+    return (freq_t) ((int64_t) f + d);
+}
+
+static void setFrequency(freq_t freq)
+{
+    uint32_t f = calFreq(freq) / 10;        // register unit: 10 Hz
+    writeReg(0x39, f >> 16);
+    writeReg(0x38, f & 0xFFFF);
+}
+
+/* ------------------------------------------------------------------------
+ * Start-up
+ * --------------------------------------------------------------------- */
+
+/* Register table of the stock firmware, as captured by nicAI950 (repeated
+ * writes and their order kept) */
+static const uint16_t startup[][2] =
+{
+    {0x00, 0x8000}, {0x00, 0x0000}, {0x37, 0x9D1F}, {0x13, 0x03DF},
+    {0x12, 0x03DB}, {0x11, 0x033A}, {0x10, 0x0318}, {0x14, 0x0210},
+    {0x49, 0x2AB2}, {0x7B, 0x73DC}, {0x1C, 0x07C0}, {0x1D, 0xE555},
+    {0x1E, 0x4C58}, {0x1F, 0x865A}, {0x3E, 0x94C6}, {0x3F, 0x07FE},
+    {0x25, 0xC1BA}, {0x3A, 0x9A7C}, {0x19, 0x1041}, {0x28, 0x0B40},
+    {0x29, 0xAA00}, {0x2A, 0x6600}, {0x2C, 0x0022}, {0x2F, 0x9890},
+    {0x53, 0x2028}, {0x7E, 0x303E}, {0x46, 0x6050}, {0x4A, 0x5430},
+    {0x48, 0xB3BF}, {0x49, 0x2AB2}, {0x4A, 0x5430}, {0x4D, 0xA004},
+    {0x4E, 0x3815}, {0x4F, 0x3F3B}, {0x77, 0xCCEF}, {0x7E, 0x303E},
+    {0x40, 0x34D2}, {0x7D, 0xE912}, {0x48, 0xB3FF}, {0x09, 0x006F},
+    {0x09, 0x106B}, {0x09, 0x2067}, {0x09, 0x3062}, {0x09, 0x4050},
+    {0x09, 0x5047}, {0x09, 0x603A}, {0x09, 0x702C}, {0x09, 0x8041},
+    {0x09, 0x9037}, {0x09, 0xA025}, {0x09, 0xB017}, {0x09, 0xC0E4},
+    {0x09, 0xD0CB}, {0x09, 0xE0B5}, {0x09, 0xF09F}, {0x74, 0xDF22},
+    {0x44, 0x91C1}, {0x45, 0x3040}, {0x75, 0xE61C}, {0x54, 0x91C1},
+    {0x55, 0x3040}, {0x47, 0x6042}, {0x48, 0xB2BF}, {0x30, 0x0000}
+};
+
+/*
+ * Bring-up measurement (2026-12-05): does the audio of each BK4829 reach the
+ * MCU input PA2, alone and together? Each chip receives noise on its band
+ * with the squelch open; the level on PA2 (ADC1 channel 2) is read with the
+ * AF output of the chips on or muted.
+ */
+uint16_t rt950_adc(uint8_t channel);
+
+static void audTune(uint8_t chip, uint32_t hz)
+{
+    uint32_t f = hz / 10;
+    bkWrite(chip, 0x37, 0x9F1F);
+    bkWrite(chip, 0x39, (uint16_t) (f >> 16));
+    bkWrite(chip, 0x38, (uint16_t) f);
+    bkWrite(chip, 0x43, 0x3028);
+    bkWrite(chip, 0x2B, 0x0000);
+    bkWrite(chip, 0x48, 0xB3BA);
+    bkWrite(chip, 0x30, 0x0000);
+    bkWrite(chip, 0x30, 0xBFF1);
+}
+
+static void audMeasure(const char *what)
+{
+    delayMs(150);
+    uint32_t sum = 0, n = 1500;
+    uint16_t mn = 4095, mx = 0;
+    for(uint32_t i = 0; i < n; i++)
+    {
+        uint16_t v = rt950_adc(2);
+        sum += v;
+        if(v < mn) mn = v;
+        if(v > mx) mx = v;
+    }
+    rt950_log("RT950 audio: %-22s mean %4lu  min %4u  max %4u  p-p %4u",
+              what, (unsigned long) (sum / n), mn, mx, (unsigned) (mx - mn));
+}
+
+static void audioPathTest(void)
+{
+    gpio_setPin(RF_VHF_RX);
+    gpio_setPin(RF_UHF_RX);
+    audTune(CHIP_A, 144800000u);
+    audTune(CHIP_B, 433500000u);
+
+    for(uint8_t mute = 0; mute < 2; mute++)
+    {
+        if(mute) gpio_setPin(AUDIO_MUTE); else gpio_clearPin(AUDIO_MUTE);
+        rt950_log("RT950 audio: PE1 (mute) = %u", mute);
+        bkWrite(CHIP_A, 0x47, 0x6042); bkWrite(CHIP_B, 0x47, 0x6042);
+        audMeasure("A muted, B muted");
+        bkWrite(CHIP_A, 0x47, 0x6142);
+        audMeasure("A on,    B muted");
+        bkWrite(CHIP_A, 0x47, 0x6042); bkWrite(CHIP_B, 0x47, 0x6142);
+        audMeasure("A muted, B on");
+        bkWrite(CHIP_A, 0x47, 0x6142);
+        audMeasure("A on,    B on");
+    }
+
+    for(uint8_t chip = CHIP_A; chip <= CHIP_B; chip++)
+    {
+        bkWrite(chip, 0x47, 0x6042);
+        bkWrite(chip, 0x30, 0x0000);
+    }
+    gpio_clearPin(RF_VHF_RX);
+    gpio_clearPin(RF_UHF_RX);
+    gpio_setPin(AUDIO_MUTE);
+}
+
+void radio_init(const rtxStatus_t *rtxState)
+{
+    config = rtxState;
+
+    /* bus idle: both chips deselected, clock low, data driven */
+    gpio_setPin(BK_CS_A);
+    gpio_setMode(BK_CS_A, OUTPUT);
+    gpio_setPin(BK_CS_B);
+    gpio_setMode(BK_CS_B, OUTPUT);
+    gpio_clearPin(BK_CLK);
+    gpio_setMode(BK_CLK, OUTPUT);
+    gpio_setPin(BK_DAT);
+    gpio_setMode(BK_DAT, OUTPUT);
+
+    pathsOff();
+    gpio_clearPin(RF_HF_RELAY);
+    relayHf     = false;
+    relayChange = getTick();
+
+    for(uint8_t chip = CHIP_A; chip <= CHIP_B; chip++)
+    {
+        for(size_t i = 0; i < sizeof(startup) / sizeof(startup[0]); i++)
+            bkWrite(chip, (uint8_t) startup[i][0], startup[i][1]);
+        bkFindAlign(chip);
+        chipOk[chip] = (align[chip] != ALIGN_UNKNOWN);
+
+        /* audio output muted, its gain raised for the ADC of the decoders
+         * as on the RD-55 */
+        bkWrite(chip, 0x48, 0xB3BA);
+        bkWrite(chip, 0x47, 0x6042);
+    }
+
+    cur         = CHIP_A;
+    radioStatus = OFF;
+    ready       = chipOk[CHIP_A] || chipOk[CHIP_B];
+
+    /*
+     * Front-end gain (register 0x13) and the FM values of 0x3D and 0x73,
+     * kept to come back from the ISM scan at 868 MHz and from AM.
+     */
+    uint8_t ref = chipOk[CHIP_A] ? CHIP_A : CHIP_B;
+    if(ready)
+    {
+        gainIdle = bkRead(ref, 0x13);
+        fmReg3D  = bkRead(ref, 0x3D);
+        fmReg73  = bkRead(ref, 0x73);
+    }
+
+    /* received audio path open to the MCU (PE1 low), speaker off */
+    gpio_clearPin(AUDIO_AMP_PWR);
+    gpio_setPin(AUDIO_MUTE);
+
+    /* audioPathTest(): result of 2026-12-05 -- the AF outputs of BOTH chips
+     * reach PA2, summed (3100 counts p-p of noise each, 6 muted); PE1 has no
+     * effect on that path. */
+    (void) audioPathTest;
+
+    rt950_log("RT950: BK4829 A %s (align %u), B %s (align %u), gain 0x%04X",
+              chipOk[CHIP_A] ? "ok" : "NO ANSWER", (unsigned) align[CHIP_A],
+              chipOk[CHIP_B] ? "ok" : "NO ANSWER", (unsigned) align[CHIP_B],
+              (unsigned) gainIdle);
+}
+
+void radio_terminate()
+{
+    radio_disableRtx();
+    radio_disableAfOutput();
+    for(uint8_t chip = CHIP_A; chip <= CHIP_B; chip++)
+        bkWrite(chip, 0x30, 0x0000);
+    ready = false;
+}
+
+/* ------------------------------------------------------------------------
+ * AM fix (same algorithm as the RD-55 and the C62, see radio_RD55.c)
+ * --------------------------------------------------------------------- */
+
+static const struct { uint16_t reg; int8_t dB; } amFixGain[] = {
+    {0x03BE,  -7},                                  /* original setting */
+    {0x0000, -93}, {0x0008, -91}, {0x0010, -88}, {0x0001, -87},
+    {0x0009, -85}, {0x0011, -82}, {0x0002, -81}, {0x000A, -79},
+    {0x0012, -76}, {0x0003, -75}, {0x000B, -73}, {0x0013, -70},
+    {0x0004, -69}, {0x000C, -67}, {0x000D, -64}, {0x001C, -61},
+    {0x001D, -58}, {0x001E, -55}, {0x001F, -52}, {0x003E, -50},
+    {0x003F, -47}, {0x005E, -45}, {0x005F, -42}, {0x007E, -40},
+    {0x007F, -37}, {0x009F, -34}, {0x00BF, -32}, {0x00DF, -30},
+    {0x00FF, -28}, {0x01DF, -26}, {0x01FF, -24}, {0x02BF, -23},
+    {0x02DF, -21}, {0x02FF, -19}, {0x035E, -17}, {0x035F, -14},
+    {0x037E, -12}, {0x037F,  -9}, {0x038F,  -6}, {0x03BF,  -4},
+    {0x03DF,  -2}, {0x03FF,   0},
+};
+#define AMFIX_N ((uint8_t)(sizeof(amFixGain) / sizeof(amFixGain[0])))
+#define AMFIX_DESIRED_RSSI ((int16_t)((-89 + 160) * 2))
+#define AMFIX_HOLD_MS 300
+
+static uint8_t   amFixIdx      = 0;
+static int16_t   amFixPrevRssi = 0;
+static long long amFixHoldEnd  = 0;
+
+static void amFixReset(void)
+{
+    if(amFixIdx != 0) writeReg(0x13, gainIdle);
+    amFixIdx      = 0;
+    amFixPrevRssi = 0;
+    amFixHoldEnd  = 0;
+}
+
+static int16_t amFixGainDiff(void)
+{
+    return (int16_t)(amFixGain[0].dB - amFixGain[amFixIdx].dB);
+}
+
+static void amFixStep(void)
+{
+    int16_t raw  = (int16_t)(readReg(0x67) & 0x01FF);
+    int16_t rssi = (amFixPrevRssi > 0) ? (int16_t)((amFixPrevRssi + raw) / 2)
+                                       : raw;
+    amFixPrevRssi = raw;
+
+    long long now = getTick();
+    int16_t diff_dB = (int16_t)((rssi - AMFIX_DESIRED_RSSI) / 2);
+
+    if(diff_dB > 0)
+    {
+        unsigned int index = amFixIdx;
+        if(diff_dB >= 10)
+        {
+            int16_t desired = (int16_t)(amFixGain[index].dB - diff_dB + 8);
+            while(index > 1)
+                if(amFixGain[--index].dB <= desired) break;
+        }
+        else if(index > 1) index--;
+        if(index < 1) index = 1;
+        if(amFixIdx != index)
+        {
+            amFixIdx     = (uint8_t) index;
+            amFixHoldEnd = now + AMFIX_HOLD_MS;
+        }
+    }
+
+    if(diff_dB >= -6) amFixHoldEnd = now + AMFIX_HOLD_MS;
+
+    if(now >= amFixHoldEnd)
+    {
+        unsigned int index = amFixIdx + 1u;
+        if(index > (AMFIX_N - 1u)) index = AMFIX_N - 1u;
+        amFixIdx = (uint8_t) index;
+    }
+
+    writeReg(0x13, (amFixIdx == 0) ? gainIdle : amFixGain[amFixIdx].reg);
+}
+
+/* ------------------------------------------------------------------------
+ * Receive configuration (as the RD-55, radio_RD55.c)
+ * --------------------------------------------------------------------- */
+
+static bool decoderRawDiscri(void)
+{
+    return (opMode == OPMODE_DECODER) &&
+           ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
+            (config->decoder == DEC_MARINE) || (config->decoder == DEC_POCSAG));
+}
+
+static bool amRx(void)
+{
+    return ((opMode == OPMODE_FM) && (config->fmAm != 0)) ||
+           ((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS));
+}
+
+static uint16_t afSelect(void)
+{
+    return decoderRawDiscri() ? 0x6942 : (amRx() ? 0x6742 : 0x6142);
+}
+
+/*
+ * AM (the AM of a VFO, ACARS), as the f4hwn v6 firmware does it on the same
+ * chip (UV-K1, radio.c RADIO_SetModulation, itself the stock UV-K1 code):
+ * on the BK4829 the AM demodulator has its own enable, bit 0 of register
+ * 0x31, with 0x42 = 0x6F5C and 0x2A = 0x7434; AF output 7; the AGC of the
+ * chip stays on; AFC off. The first version took the BK4819 recipe of the
+ * RD-55 (AF 7 alone, IF 0x49A8, AGC frozen and stepped by software): the
+ * demodulator was never enabled (2026-12-05).
+ * IF filter: 0x3628 wide (25 kHz, and ACARS whose 2400 Hz tone needs it),
+ * 0x345C the 8.33 kHz preset.
+ */
+#define AM_IF_WIDE   0x3628
+#define AM_IF_NARROW 0x345C
+#define AM_REG3D     0x2AAB
+#define AM_REG42     0x6F5C
+#define AM_REG2A     0x7434
+#define FM_REG2A     0x6600             /* stock start-up table */
+#define RT950_AM_FIX 0                  /* software AM gain steps: off */
+
+static void setBandwidth()
+{
+    bool narrow = (opMode == OPMODE_FM) && (config->bandwidth == BW_12_5);
+    bool am = amRx();
+    /* Raw discriminator (sondes, ISM, Marine, POCSAG): the values proven on
+     * the BK4829 of the UV-K1 (Sarsat UV-K1 RP2040, f4hwn-v6 sonde.c and
+     * BK4819_EnterBypass): AF 9 (the only tap past the speech filter), wide
+     * IF 0x7E2C, 0x3D = 0x2AAB, AFC off. */
+    bool raw = decoderRawDiscri();
+    if(am)       writeReg(0x43, narrow ? AM_IF_NARROW : AM_IF_WIDE);
+    else if(raw) writeReg(0x43, 0x7E2C);
+    else         writeReg(0x43, narrow ? 0x4048 : 0x3028);
+    writeReg(0x3D, raw ? AM_REG3D : fmReg3D);
+    {
+        static uint16_t fmReg42 = 0;        /* value of the chip out of reset */
+        if(fmReg42 == 0) fmReg42 = readReg(0x42);
+        uint16_t r31 = readReg(0x31);
+        writeReg(0x31, am ? (uint16_t) (r31 | 1u) : (uint16_t) (r31 & ~1u));
+        writeReg(0x42, am ? AM_REG42 : fmReg42);
+        writeReg(0x2A, am ? AM_REG2A : FM_REG2A);
+    }
+    /* AFC off (bit 4) in AM and in every decoder mode: the decoders want
+     * the signal where it is, not pulled by the chip (user, 2026-12-05) */
+    bool dec = (opMode == OPMODE_DECODER);
+    writeReg(0x73, (am || dec) ? (uint16_t) (fmReg73 | (1u << 4)) : fmReg73);
+
+    /* RX audio filters, register 0x2B (bit 10: 300 Hz high-pass off, bit 9:
+     * 3 kHz low-pass off, bit 8: de-emphasis off). As the v6 firmware of the
+     * UV-K1 (same chip), which decodes on air: SARSAT and the sondes with
+     * the three off (0x0700). SARSAT stays on AF 1 (FM), whose speech filter
+     * still cuts near 3 kHz -- the 12 kHz capture needs no other anti-alias
+     * filter. (A first try without the low-pass decoded worse, but the
+     * decoder then ran from the slow part of the flash, 2026-12-05.) */
+    uint16_t r2b = 0x0000;
+    if(opMode == OPMODE_DECODER)
+        r2b = ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
+               (config->decoder == DEC_MARINE) || (config->decoder == DEC_SARSAT)) ? 0x0700 :
+              (config->decoder == DEC_ACARS) ? 0x0300 : 0x0500;
+    else if((opMode == OPMODE_FM) && (config->fmDiscri != 0))
+        r2b = 0x0500;
+    else if(am)
+        r2b = 0x0100;
+    writeReg(0x2B, r2b);
+
+    /* AGC, register 0x7E: frozen only when the software AM fix sets the gain */
+    uint16_t r7e = readReg(0x7E);
+    r7e = (uint16_t)((r7e & ~(1u << 15) & ~(7u << 12)) |
+                     (((am && RT950_AM_FIX) ? 1u : 0u) << 15) | (3u << 12));
+    writeReg(0x7E, r7e);
+    if(!am) amFixReset();
+
+    /*
+     * Level of the audio output, also the ADC tap of the decoders: register
+     * 0x48, Gain2 in bits 9:4 (0.5 dB per step) and the DAC gain in bits 3:0
+     * (2 dB per step, the "Gain dec" setting). On this radio the input of
+     * the MCU is far more sensitive than on the RD-55: with the RD-55 value
+     * of Gain2 (59) the right setting was 1 of 15, with nothing left under
+     * it (user, 2026-12-05). Gain2 is 12 dB lower in the decoders (35): the
+     * same level is now setting 7, in the middle of the range. FM listening
+     * keeps the RD-55 value: it is also what the speaker gets.
+     */
+    /* FM listening: 6 instead of the 10 of the RD-55 (8 dB less). At 10 the
+     * open-squelch noise clipped on the MCU input (0..3100 counts around a
+     * rest level of 1208, 2026-12-05), which spoiled the audio spectrum and
+     * the APRS decoding on the VFO in use; the speaker is 8 dB quieter, the
+     * volume knob makes up for it (asked by the user). */
+    /* 6 still clipped: measured on the console on both chips, squelch closed
+     * or open, 0..3100 counts on noise (2026-12-05); a noise of +-220 counts
+     * at Gain2 35 / gain 2 gives +-2200 here at 6 for a rest level of 1208.
+     * At 2 (8 dB less again): about +-880. */
+    uint16_t g = (opMode == OPMODE_DECODER) ? (config->sarsatGain & 0x0F) : 0x02;
+    if(am)
+    {
+        g = (uint16_t) (g + config->amBoost);
+        if(g > 15) g = 15;
+    }
+    writeReg(0x48, ((opMode == OPMODE_DECODER) ? DEC_AF_BASE : 0xB3B0) | g);
+}
+
+void radio_setOpmode(const enum opmode mode)
+{
+    opMode = mode;
+    if(ready) setBandwidth();
+}
+
+/* CTCSS / DCS detection, as nicAI950 sets it up (level 0x46) */
+static uint8_t subMode = 0;         // 0 none, 1 CTCSS, 2 DCS normal, 3 DCS inverted
+
+static void setSubAudio(uint16_t tone, uint8_t dcs)
+{
+    if(dcs_selValid(dcs))
+    {
+        bool     inv  = (dcs > DCS_CODE_COUNT);
+        uint32_t word = dcs_codeWord(inv ? (uint8_t) (dcs - DCS_CODE_COUNT) : dcs);
+        writeReg(0x07, 0x4AD7);
+        writeReg(0x08, (uint16_t) (word & 0x0FFF));
+        writeReg(0x08, (uint16_t) (0x8000 | ((word >> 12) & 0x0FFF)));
+        writeReg(0x51, 0x0046);
+        subMode = inv ? 3 : 2;
+    }
+    else if((dcs == 0) && (tone != 0))
+    {
+        uint32_t word = ((uint32_t) tone * 2064888u + 500000u) / 1000000u;
+        writeReg(0x07, (uint16_t) (word & 0x1FFF));
+        writeReg(0x07, 0x21CD);
+        writeReg(0x51, 0x1046);
+        subMode = 1;
+    }
+    else
+    {
+        writeReg(0x51, 0x0000);
+        subMode = 0;
+    }
+}
+
+bool radio_checkRxDigitalSquelch()
+{
+    if(!ready || (radioStatus != RX) || (subMode == 0)) return false;
+
+    uint16_t r = readReg(0x0C);
+    if(subMode == 1) return (r & 0x0C00) == 0x0400;
+    if((r & 0x0C00) != 0) return false;
+    return (r >> 14) == ((subMode == 2) ? 1 : 2);
+}
+
+/*
+ * Speaker: amplifier supply PE4. The received audio keeps flowing to the MCU
+ * whatever the squelch (PE1 low while receiving): the decoders read it.
+ */
+void radio_enableAfOutput()
+{
+    afOpen = true;
+    if(secOn && ready && (radioStatus == RX))
+    {
+        /* the VFO in use is heard: the APRS chip steps aside */
+        bkWrite((cur == CHIP_A) ? CHIP_B : CHIP_A, 0x47, 0x6042);
+        writeReg(0x47, afSelect());
+    }
+    gpio_setPin(AUDIO_AMP_PWR);
+}
+
+void radio_disableAfOutput()
+{
+    gpio_clearPin(AUDIO_AMP_PWR);
+    afOpen = false;
+    if(secOn && ready && (radioStatus == RX))
+    {
+        /* silence on the VFO in use: the decoder listens to the APRS chip */
+        writeReg(0x47, 0x6042);
+        bkWrite((cur == CHIP_A) ? CHIP_B : CHIP_A, 0x47, 0x6142);
+    }
+}
+
+static void startRx(freq_t freq)
+{
+    selectRx(freq);
+    amFixReset();
+    writeReg(0x13, (freq > 630000000) ? 0x03FF : gainIdle);
+    writeReg(0x78, 0x0000);                 /* hardware RSSI gates off */
+    writeReg(0x4F, 0x2A29);
+    writeReg(0x24, 0x87FF);
+    writeReg(0x31, 0x0000);                 /* VOX, scramble off */
+    setFrequency(freq);
+    setBandwidth();
+    if(opMode == OPMODE_FM)
+        setSubAudio((config->rxToneEn != 0) ? config->rxTone : 0, config->rxDcs);
+    else
+        setSubAudio(0, 0);
+    writeReg(0x52, 0x0292);
+    writeReg(0x37, 0x9F1F);
+    writeReg(0x30, 0x0000);
+    writeReg(0x30, 0xBFF1);
+    secApply(freq);
+    writeReg(0x47, (secOn && !afOpen) ? 0x6042 : afSelect());
+    gpio_clearPin(AUDIO_MUTE);
+}
+
+void radio_enableRx()
+{
+    if(!ready) return;
+    if(!chipOk[chipFor(config->rxFrequency)]) return;
+    startRx(config->rxFrequency);
+    radioStatus = RX;
+}
+
+/* ------------------------------------------------------------------------
+ * Transmission (RT950_TX_ENABLE)
+ *
+ * Sequence and register values of nicAI950 radio_transmit(), captured from
+ * the stock firmware and tried on the radio by its author: receivers off,
+ * transmit path of the band, the table below, deviation, tone, frequency,
+ * register 0x30 = 0xC1FE, then, last, the power on DAC channel 2 (APC).
+ * The power comes down first when the transmission ends (radio_disableRtx).
+ *
+ * Power: the APC voltage is the 8-bit value of the factory calibration of
+ * the radio, as the stock firmware uses it (V0.27 0x0801E2E0, written to
+ * the 8-bit DAC register). External flash, 0xF000: three groups of four
+ * 16-byte blocks -- high, medium and low power -- each group holding UHF
+ * (one value per 10 MHz from 400 MHz), VHF (one per 3 MHz from 130 MHz),
+ * the HF segment and 350-400 MHz. Read on the user's radio 2026-12-05:
+ * about 0xDC high, 0x96 medium, 0x6F-0x80 low. Service -> PwrL / PwrM /
+ * PwrH move it by 2 counts per step.
+ * --------------------------------------------------------------------- */
+
+int rd55_flashRead(uint32_t address, void *data, size_t len);
+
+/* APC value for the frequency and the level (0 low, 1 medium, 2 high); 0
+ * when the calibration cannot be read: no power then */
+static uint8_t txApc(freq_t freq, uint8_t level)
+{
+    uint32_t mhz   = freq / 1000000u;
+    uint32_t group = (level >= 2) ? 0 : ((level == 1) ? 1 : 2);
+    uint32_t blk, idx;
+    if(freq < VHF_TOP) { blk = 1; idx = (mhz >= 130) ? (mhz - 130) / 3 : 0; if(idx > 15) idx = 15; }
+    else               { blk = 0; idx = (mhz >= 400) ? (mhz - 400) / 10 : 0; if(idx > 12) idx = 12; }
+
+    uint8_t v = 0;
+    if(rd55_flashRead(0xF000u + (group * 4u + blk) * 16u + idx, &v, 1) != 0) return 0;
+    if((v == 0xFF) || (v < 0x20)) return 0;         /* blank or absurd */
+    return v;
+}
+
+static const uint16_t txSetup[][2] =
+{
+    {0x70, 0x0000}, {0x58, 0x0000}, {0x3F, 0x0000}, {0x59, 0x0028},
+    {0x24, 0x87DF}, {0x31, 0x0000}, {0x40, 0x350A}, {0x47, 0x6042},
+    {0x48, 0xB2BF}, {0x37, 0x9D1F}, {0x30, 0x0000}, {0x47, 0x6142},
+    {0x30, 0x0000}, {0x51, 0x0000}, {0x52, 0x0292}, {0x7D, 0xE924},
+    {0x30, 0x0200}, {0x7D, 0xE93F}, {0x36, 0x007F}
+};
+
+/* Audio source of the transmission: the microphone goes straight to the
+ * chip (PB8 low selects the radio microphone, unless an accessory is
+ * plugged); the audio of the MCU (1750 Hz, APRS, SSTV) comes from DAC
+ * channel 1 with PC12 high (nicAI950 board_packet_audio) */
+static void txSource(void)
+{
+    if(config->txMcu == 0)
+    {
+        /* Microphone gain, register 0x7D bits 4:0, half a dB per step. The
+         * stock value is the top of the register (31): the "Mic" setting
+         * (dB, 0 to -15) can only bring it down. It was not applied at all:
+         * the level was found too strong (user, 2026-12-05). */
+        int32_t mic = 31 + 2 * (int32_t) config->micGain;
+        if(mic < 0)  mic = 0;
+        if(mic > 31) mic = 31;
+        writeReg(0x7D, (uint16_t) (0xE920 | mic));
+        gpio_clearPin(AUDIO_DAC_SEL);
+        if(gpio_readPin(HEADSET_DET) != 0) gpio_clearPin(AUDIO_MIC_SEL);
+        else                               gpio_setPin(AUDIO_MIC_SEL);
+    }
+    else
+    {
+        /*
+         * Audio of the MCU: it goes in through the microphone input of the
+         * chip, which does not level it as the FD6818 of the RD-55 does --
+         * the amplitude of the DAC sets the deviation. The RD-55 value (8)
+         * gave +-58 counts for a full-scale sample: the APRS frames came out
+         * much weaker than those of the C62 (user, 2026-12-05). nicAI950
+         * sends its packets at +-330 counts with the stock microphone gain:
+         * that is level 5 (0 dB) here, the "Level" setting moves it by 3 dB
+         * a step, up to what the bottom quarter of the DAC range holds.
+         */
+        static const uint8_t q8[15] = { 11, 16, 23, 32, 45, 64, 69, 69,
+                                        69, 69, 69, 69, 69, 69, 69 };
+        void rd55dac_setLevel(uint16_t q8);
+        uint8_t l = config->aprsLevel;
+        if((l < 1) || (l > 15)) l = 5;
+        if(config->txMcu == 2)  l = 5;
+        writeReg(0x7D, 0xE93F);
+        rd55dac_setLevel(q8[l - 1]);
+        gpio_setPin(AUDIO_MIC_SEL);
+        gpio_setPin(AUDIO_DAC_SEL);
+    }
+}
+
+void radio_txAudioSource()
+{
+    if(ready && (radioStatus == TX)) txSource();
+}
+
+void radio_enableTx()
+{
+    #ifndef RT950_TX_ENABLE
+    return;
+    #else
+    if(!ready || (config->txDisable == 1)) return;
+    if(opMode != OPMODE_FM) return;
+    if(config->fmAm != 0) return;
+
+    /* the two bands of the power amplifier; the HF segment is left out */
+    freq_t freq = config->txFrequency;
+    if(!(((freq >= 136000000) && (freq <= 174000000)) ||
+         ((freq >= 400000000) && (freq <= 520000000)))) return;
+    uint8_t chip = chipFor(freq);
+    if(!chipOk[chip]) return;
+
+    /* both receivers off, no power, speaker off, every path off */
+    DAC->DHR12R2 = 0;
+    for(uint8_t c = CHIP_A; c <= CHIP_B; c++)
+    {
+        bkWrite(c, 0x47, 0x6042);
+        bkWrite(c, 0x30, 0x0000);
+    }
+    secOn = false;
+    secHz = 0;
+    gpio_clearPin(AUDIO_AMP_PWR);
+    gpio_setPin(AUDIO_MUTE);
+    pathsOff();
+    setRelay(false);
+
+    cur = chip;
+    if(freq < VHF_TOP) gpio_setPin(RF_VHF_TX);
+    else               gpio_setPin(RF_UHF_TX);
+
+    for(size_t i = 0; i < sizeof(txSetup) / sizeof(txSetup[0]); i++)
+        writeReg((uint8_t) txSetup[i][0], txSetup[i][1]);
+
+    /* IF filter and deviation: the captured value in 25 kHz, half in 12.5 */
+    bool narrow = (config->bandwidth == BW_12_5);
+    writeReg(0x43, narrow ? 0x3048 : 0x3028);
+    writeReg(0x40, narrow ? 0x3285 : 0x350A);
+
+    /* CTCSS / DCS, as nicAI950 configure_tone() */
+    if(dcs_selValid(config->txDcs))
+    {
+        bool     inv  = (config->txDcs > DCS_CODE_COUNT);
+        uint32_t word = dcs_codeWord(inv ? (uint8_t) (config->txDcs - DCS_CODE_COUNT) : config->txDcs);
+        writeReg(0x07, 0x4AD7);
+        writeReg(0x08, (uint16_t) (word & 0x0FFF));
+        writeReg(0x08, (uint16_t) (0x8000 | ((word >> 12) & 0x0FFF)));
+        writeReg(0x51, (uint16_t) (0x8046 | (inv ? 0x2000 : 0)));
+    }
+    else if((config->txToneEn != 0) && (config->txTone != 0))
+    {
+        uint32_t word = ((uint32_t) config->txTone * 2064888u + 500000u) / 1000000u;
+        writeReg(0x07, (uint16_t) (word & 0x1FFF));
+        writeReg(0x51, 0x9046);
+    }
+    else writeReg(0x51, 0x0000);
+
+    setFrequency(freq);
+    txSource();
+    writeReg(0x30, 0xC1FE);
+    delayMs(2);
+
+    /* power, last */
+    uint8_t level = (config->txPower >= 4000) ? 2 : ((config->txPower >= 2000) ? 1 : 0);
+    int32_t apc = txApc(freq, level);
+    if(apc != 0)
+    {
+        apc += 2 * config->pwrTrim[((freq < 300000000) ? 0 : 3) + level];
+        if(apc < 0)    apc = 0;
+        if(apc > 0xFF) apc = 0xFF;
+    }
+    DAC->DHR8R2 = (uint32_t) apc;
+    #ifdef RT950_BOOTLOG
+    rt950_log("RT950 tx: %lu kHz level %u apc %ld | 36=%04X 51=%04X 07=%04X 40=%04X 7D=%04X 2B=%04X 30=%04X",
+              (unsigned long) (freq / 1000u), level, (long) apc, readReg(0x36), readReg(0x51),
+              readReg(0x07), readReg(0x40), readReg(0x7D), readReg(0x2B), readReg(0x30));
+    #endif
+
+    radioStatus = TX;
+    #endif
+}
+
+void radio_disableRtx()
+{
+    if(ready) amFixReset();
+    DAC->DHR12R2 = 0;                       /* PA power: none, first */
+    gpio_setPin(AUDIO_MIC_SEL);
+    gpio_clearPin(AUDIO_DAC_SEL);
+    if(ready)
+    {
+        writeReg(0x47, 0x6042);             /* audio output muted */
+        writeReg(0x30, 0x0000);
+        if(radioStatus == TX) writeReg(0x36, 0x007F);
+        if(secOn)
+        {
+            uint8_t other = (cur == CHIP_A) ? CHIP_B : CHIP_A;
+            bkWrite(other, 0x47, 0x6042);
+            bkWrite(other, 0x30, 0x0000);
+        }
+    }
+    secOn = false;
+    secHz = 0;
+    gpio_setPin(AUDIO_MUTE);
+    pathsOff();
+
+    radioStatus = OFF;
+}
+
+void radio_updateConfiguration()
+{
+    if(radioStatus == RX) radio_enableRx();
+    else if(ready) setBandwidth();
+}
+
+rssi_t radio_getRssi()
+{
+    int8_t cal = (config->rxFrequency < 300000000) ? config->rssiCalVhf
+                                                   : config->rssiCalUhf;
+    if(!ready) return -127;
+    /* (A trace of the audio level, every ~3 s, was here for a while: its 600
+     * conversions and its long line held the rtx thread long enough for the
+     * decoders to lose a block of samples each time -- torn SSTV pictures,
+     * 2026-12-05. Nothing slow may be added in this function.) */
+    /* second receiver asked, changed or dropped by the UI: applied here, in
+     * the rtx thread */
+    if((radioStatus == RX) && (secWant != secHz))
+    {
+        secApply(config->rxFrequency);
+        writeReg(0x47, (secOn && !afOpen) ? 0x6042 : afSelect());
+    }
+    if(secOn)
+    {
+        uint8_t other = (cur == CHIP_A) ? CHIP_B : CHIP_A;
+        int8_t  c2 = (secHz < 300000000) ? config->rssiCalVhf : config->rssiCalUhf;
+        int32_t r2 = bkRead(other, 0x67) & 0x01FF;
+        int16_t v = (int16_t) ((r2 / 2) - 160 + c2);
+        if((secPeak == 0) || (v >= secPeak) || (++secPeakAge >= 48))
+        {
+            secPeak    = v;
+            secPeakAge = 0;
+        }
+    }
+    if(RT950_AM_FIX && (radioStatus == RX) && amRx())
+    {
+        amFixStep();
+        int32_t raw = readReg(0x67) & 0x01FF;
+        return (rssi_t) ((raw / 2) - 160 + cal + amFixGainDiff());
+    }
+    int32_t raw = readReg(0x67) & 0x01FF;
+    return (rssi_t) ((raw / 2) - 160 + cal);
+}
+
+void radio_tuneRx(freq_t freq)
+{
+    if(radioStatus != RX) return;
+
+    // Same chip and path only: the RF switching stays as it is
+    if((chipFor(freq) != cur) || (pathFor(freq) != pathOn)) return;
+
+    writeReg(0x13, (freq > 630000000) ? 0x03FF : gainIdle);
+    setFrequency(freq);
+    writeReg(0x30, 0x0000);
+    writeReg(0x30, 0xBFF1);
+}
+
+/*
+ * A look at another frequency while receiving, about 170 ms with the audio
+ * muted: true when the squelch would open there (radio_RD55.c). Only on the
+ * chip and path in use; elsewhere the channel is taken as free.
+ */
+bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr)
+{
+    if(!ready || (radioStatus != RX)) return false;
+    if((chipFor(freq) != cur) || (pathFor(freq) != pathOn)) return false;
+
+    writeReg(0x47, 0x6042);
+    setFrequency(freq);
+    writeReg(0x30, 0x0000);
+    writeReg(0x30, 0xBFF1);
+
+    delayMs(110);
+    uint8_t low = 0;
+    for(int i = 0; i < 3; i++)
+    {
+        if(i > 0) delayMs(30);
+        uint16_t g = readReg(0x63) & 0xFF;
+        uint8_t nz = (g > 31) ? 127 : (uint8_t) (g * 4);
+        if((int) nz <= (int) thr - 1) low++;
+    }
+
+    setFrequency(config->rxFrequency);
+    writeReg(0x30, 0x0000);
+    writeReg(0x30, 0xBFF1);
+    writeReg(0x47, (secOn && !afOpen) ? 0x6042 : afSelect());
+
+    return (low == 3);
+}
+
+/*
+ * Squelch figure for rtx_squelchCheck(), 0 (clean signal) to 127: the glitch
+ * count (register 0x63), see radio_RD55.c.
+ */
+uint8_t radio_getNoise()
+{
+    if(!ready) return 127;
+    uint16_t glitch = readReg(0x63) & 0xFF;
+    return (glitch > 31) ? 127 : (uint8_t) (glitch * 4);
+}
+
+enum opstatus radio_getStatus()
+{
+    return radioStatus;
+}

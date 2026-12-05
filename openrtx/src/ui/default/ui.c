@@ -1357,6 +1357,8 @@ static const char *_ui_model(void)
 {
 #if defined(PLATFORM_MDUV3x0)
     return "RT3S";
+#elif defined(PLATFORM_RT950)
+    return "RT-950 Pro";
 #elif defined(PLATFORM_RD55)
     return "RD-55 Pro";
 #else
@@ -1447,12 +1449,96 @@ void ui_drawSplashScreen()
         x = (int16_t) (x + aa_width(AA_TINY, modes[i]) + gap);
     }
 
+    #ifdef PLATFORM_RT950
+    {
+        /* the power-on screen is drawn by the display driver, full screen */
+        extern void rt950_splashSet(const char *name, const char *model, const char *version);
+        rt950_splashSet(name, model, GIT_VERSION);
+    }
+    #endif
     vp_announceSplashScreen();
 }
+
+#ifdef PLATFORM_RT950
+#include "drivers/display/display_RT950.h"
+
+/* one VFO of the RT-950 main screen, from its channel */
+static void rt950Vfo(rt950Vfo_t *v, const channel_t *ch, bool mr, uint16_t chan)
+{
+    memset(v, 0, sizeof(*v));
+    v->rxHz    = ch->rx_frequency;
+    v->txOffHz = (int32_t) ch->tx_frequency - (int32_t) ch->rx_frequency;
+    if(ch->rx_only) v->txOffHz = 0;
+    if(ch->mode == OPMODE_DECODER) v->mode = 3;
+    else if(ch->am)                v->mode = 1;
+    else if(ch->discri)            v->mode = 2;
+    v->wide = (ch->bandwidth == BW_25) ? 1 : 0;
+    v->aprs = 0;
+    v->pwr  = (ch->power >= 4000) ? 'H' : ((ch->power >= 2000) ? 'M' : 'L');
+    v->mr = mr ? 1 : 0;
+    if(mr)
+    {
+        v->chan = (uint16_t) (chan + 1u);
+        memcpy(v->name, ch->name, sizeof(v->name) - 1);
+    }
+}
+
+/* The main screen of the RT-950: the three VFOs, drawn by the display driver
+ * (the one shown is vfo_sel, vfo_other the next one, vfo_third the one after,
+ * ui_v6.c v6_vfoSwap). The framebuffer screen comes back for everything
+ * else, pop-ups of the main screen included. */
+static void rt950Panel(void)
+{
+    rt950Panel_t p;
+    memset(&p, 0, sizeof(p));
+    uint8_t sel = (last_state.settings.vfo_sel <= 2) ? last_state.settings.vfo_sel : 0;
+    bool    mem = (last_state.ui_screen == MAIN_MEM);
+    bool    tx  = (last_state.rtxStatus == RTX_TX);
+    long long now = getTick();
+    bool    main = (last_state.ui_screen == MAIN_VFO) || mem;
+    bool    popA = (ui_state.aprs_pop_until != 0) && (now < ui_state.aprs_pop_until) && !tx;
+    bool    tone = last_state.tone_key && tx;
+
+    /* the station sheet of a received APRS frame, full screen */
+    if(main && popA && !tone)
+    {
+        extern bool ui_rt950Pop(ui_state_t *ui, rt950Pop_t *o);
+        if(ui_rt950Pop(&ui_state, rt950_popBuf())) p.popup = true;
+    }
+    p.native   = main && !popA && !tone && !ui_state.input_locked;
+    p.active   = sel;
+    /* receiving = the squelch is open, as on the RD-55 screen */
+    p.status   = tx ? 2 : (rtx_rxSquelchOpen() ? 1 : 0);
+    p.spectrum = (last_state.settings.afspec_off == 0) &&
+                 (last_state.channel.mode == OPMODE_FM);
+    p.rssi     = (int16_t) last_state.rssi;
+    p.vbat     = last_state.v_bat;
+    p.charge   = last_state.charge;
+
+    rt950Vfo(&p.vfo[sel], &last_state.channel, mem || last_state.chan_mem,
+             last_state.channel_index);
+    rt950Vfo(&p.vfo[(sel + 1) % 3], &last_state.vfo_other.ch,
+             last_state.vfo_other.mr == 1, last_state.vfo_other.chan);
+    rt950Vfo(&p.vfo[(sel + 2) % 3], &last_state.vfo_third.ch,
+             last_state.vfo_third.mr == 1, last_state.vfo_third.chan);
+    {
+        extern bool radio_rt950SecondRxOn(void);
+        uint8_t a = last_state.settings.aprs_vfo;
+        if((a >= 1) && (a <= 3)) p.vfo[a - 1].aprs = 1;
+        p.dual = radio_rt950SecondRxOn();
+    }
+    p.stepHz = freq_steps[(last_state.step_index < n_freq_steps) ? last_state.step_index : 4];
+    p.sql    = last_state.settings.sqlLevel;
+    rt950_panelSet(&p);
+}
+#endif
 
 void ui_saveState()
 {
     last_state = state;
+    #ifdef PLATFORM_RT950
+    rt950Panel();
+    #endif
 }
 
 #ifdef CONFIG_GPS
@@ -1547,6 +1633,15 @@ const uint8_t aprsPopTimes[APRS_POP_N] = {10, 20, 30, 60, 0, 5};
 static bool _ui_aprsBand(void)
 {
 #ifdef PLATFORM_RD55
+#ifdef PLATFORM_RT950
+    {
+        extern bool radio_rt950SecondRxOn(void);
+        bool act = false;
+        (void) rt950_aprsVfoFreq(&state, &act);
+        if((state.settings.aprs_fm_off == 0) && (state.channel.mode == OPMODE_FM) &&
+           (act || radio_rt950SecondRxOn())) return true;
+    }
+#endif
     return (state.settings.aprs_fm_off == 0) && (state.channel.mode == OPMODE_FM) &&
            cps_rd55_isAprsFreq(state.channel.rx_frequency);
 #else
@@ -2094,6 +2189,18 @@ void ui_updateFSM(bool *sync_rtx)
             }
             redraw_needed = true;
         }
+        #ifdef PLATFORM_RT950
+        {
+            /* VFO asked by the app: the A/B/C key, until it is the one */
+            uint8_t rqVfo;
+            if(btlink_takeVfoRequest(&rqVfo))
+            {
+                for(uint8_t i = 0; (i < 2) && (state.settings.vfo_sel != rqVfo); i++)
+                    v6_vfoSwap(sync_rtx);
+                redraw_needed = true;
+            }
+        }
+        #endif
     }
 #endif
 
@@ -2460,7 +2567,11 @@ void ui_updateFSM(bool *sync_rtx)
                     _ui_decFreqKeys(msg, sync_rtx, 0, 0);
                     break;
                 }
+                #ifdef PLATFORM_RT950
+                if((msg.keys & KEY_HASH) && !msg.long_press)
+                #else
                 if((msg.keys & KEY_HASH) && !msg.long_press && (ui_state.dec_kind != DEC_SSTV))
+                #endif
                 {
                     ui_state.dec_fin    = true;
                     ui_state.v6_ndigits = 0;
@@ -3871,6 +3982,15 @@ bool ui_updateGUI()
 {
     if(redraw_needed == false)
         return false;
+    #ifdef PLATFORM_RT950
+    {
+        /* layout the display driver gives to this screen: plain by default,
+         * the menus say they are a grid of tiles (v6_menuDraw) */
+        extern volatile uint8_t rt950_fbMode;
+        rt950_fbMode = 0;
+        for(uint8_t i = 0; i < 6; i++) rt950_tiles[i].used = 0;
+    }
+    #endif
 
     applyMargin(&last_state.settings);
     if(!layout_ready)

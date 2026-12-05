@@ -312,6 +312,22 @@ static void aprs_output(aprs_rx_t *r, aprs_chan_t *c)
         return;
     }
 
+    /*
+     * An intact FCS is not enough. On plain noise the HDLC framer keeps
+     * turning random bits into candidate frames, on every slicer, and the
+     * 16-bit FCS lets one through every 65536 on average: a "station" with
+     * lowercase letters and punctuation in its callsign showed up now and
+     * then with nothing on the air, on every radio (user, 2026-12-05). Such
+     * a frame must also look like an AX.25 UI frame -- callsigns of A-Z, 0-9
+     * and spaces, control 0x03, PID 0xF0 -- as the repaired ones already
+     * had to. Every APRS frame is of that kind.
+     */
+    if (!ui) {
+        r->n_fcs_bad++;
+        APRS_DIAG(c->data, len, APRS_RXR_FCS_BAD, 0);
+        return;
+    }
+
     const int plen = len - 2;                          /* strip the FCS */
 
     if (res == APRS_RXR_FIXED) {

@@ -146,14 +146,24 @@ void v6_vfoSwap(bool *sync_rtx)
     shown.chan   = state.channel_index;
 
     vfoMem_t o = state.vfo_other;
+    #ifdef PLATFORM_RT950
+    /* three VFOs: the next one comes in, the one shown goes last */
+    state.vfo_other = state.vfo_third;
+    state.vfo_third = shown;
+    #else
     state.vfo_other = shown;
+    #endif
 
     state.channel             = o.ch;
     state.settings.vfo_offset = o.offset;
     state.settings.vfo_shift  = (o.shift <= 2) ? o.shift : 0;
     state.step_index          = (o.step < n_freq_steps) ? o.step : 4;
     state.settings.vfo_step   = state.step_index;
+    #ifdef PLATFORM_RT950
+    state.settings.vfo_sel    = (uint8_t) ((state.settings.vfo_sel + 1u) % 3u);
+    #else
     state.settings.vfo_sel    = state.settings.vfo_sel ? 0 : 1;
+    #endif
     v6_updateVfoTx();
     state.vfo_channel         = state.channel;
     state.ui_screen           = MAIN_VFO;
@@ -283,6 +293,7 @@ enum v6Item
     V_SSTVTX,                                     /* SSTV picture: the mode, sent when confirmed (RD-55) */
     V_SSTVIMG,                                    /* SSTV picture: its copy in the external flash (RD-55) */
     V_BTPROBE,                                    /* Bluetooth module bridged to the K plug (RD-55) */
+    V_APRSVFO,                                    /* RT-950: VFO of the second receiver, on APRS */
     V_BT,                                         /* Bluetooth link, permanent: pictures + APRS messages (RD-55) */
     V_SSTVVIEW,                                   /* SSTV picture shown on the screen (RD-55) */
     V_SSTVRX,                                     /* SSTV sub-menu: the receive mode (RD-55) */
@@ -436,6 +447,9 @@ static const v6item_t catAprs[]    =
 {
     {"RX", V_APRSRX},       {"Send", V_APSEND},     {"Beacon", V_APBCN},
     {"AprsFM", V_APRSFM},   {"AprsPop", V_APRSPOP}, {"AprsBL", V_APRSBL},
+#ifdef PLATFORM_RT950
+    {"AprsVFO", V_APRSVFO},
+#endif
     {"Call", V_APCALL},     {"SSID", V_APSSID},     {"Symbol", V_APSYM},
     {"Lat", V_APLAT},       {"Lon", V_APLON},       {"Path", V_APPATH},
     {"Digi", V_APDIGI},     {"KISS", V_APKISS},
@@ -460,7 +474,11 @@ static const v6item_t catService[] =
 #endif
     {"AprCal", V_APCAL},
     {"PwrL", V_PWRL}, {"PwrM", V_PWRM}, {"PwrH", V_PWRH}, {"Tone", V_TONEHZ},
+#ifdef PLATFORM_RT950
+    {"DbmCal", V_DBMV},               /* the band of the frequency in use */
+#else
     {"DbmVHF", V_DBMV}, {"DbmUHF", V_DBMU},
+#endif
 #ifdef PLATFORM_RD55
     {"GainAM", V_AMGAIN},             /* AM audio level, channels and ACARS (FD6818 0x48) */
 #endif
@@ -795,7 +813,12 @@ static int32_t itemGet(uint8_t id)
         case V_DECGAIN:return state.settings.sarsat_gain;
         case V_FRCALI: return state.settings.freq_cal;
         case V_DMRCAL: return state.settings.dmr_txcal;
+#ifdef PLATFORM_RT950
+        case V_DBMV:   return rt950_rssiCal(&state.settings,
+                                            rt950_rssiBand(state.channel.rx_frequency));
+#else
         case V_DBMV:   return state.settings.rssi_cal_vhf;
+#endif
         case V_DBMU:   return state.settings.rssi_cal_uhf;
         case V_BATCAL: return state.settings.bat_cal;
         case V_FLOCK:  return state.settings.tx_lock;
@@ -836,6 +859,9 @@ static int32_t itemGet(uint8_t id)
 #ifdef PLATFORM_RD55
         case V_SSTVTX: return sstvSel;
         case V_BT:     return state.settings.bt_enabled ? 1 : 0;
+#ifdef PLATFORM_RT950
+        case V_APRSVFO: return (state.settings.aprs_vfo <= 3) ? state.settings.aprs_vfo : 0;
+#endif
         case V_SSTVBAND: return state.settings.sstv_noband ? 0 : 1;
         case V_BTPROBE:
         {
@@ -995,7 +1021,11 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             *sync_rtx = true;
             break;
         case V_DBMV:
+#ifdef PLATFORM_RT950
+            rt950_rssiCalSet(&state.settings, rt950_rssiBand(state.channel.rx_frequency), (int8_t) v);
+#else
             state.settings.rssi_cal_vhf = (int8_t) v;
+#endif
             *sync_rtx = true;
             break;
         case V_DBMU:
@@ -1147,6 +1177,12 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
         case V_BT:
             state.settings.bt_enabled = (v != 0) ? 1 : 0;
             break;
+#ifdef PLATFORM_RT950
+        case V_APRSVFO:
+            state.settings.aprs_vfo = ((v >= 0) && (v <= 3)) ? (uint8_t) v : 0;
+            *sync_rtx = true;
+            break;
+#endif
         case V_SSTVBAND:
             state.settings.sstv_noband = (v != 0) ? 0 : 1;
             break;
@@ -1212,7 +1248,10 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_KP1S: case V_KP1L: case V_KP2S: case V_KP2L:
                        *hi = KF_COUNT - 1; break;
         case V_GAINRX: *hi = 15; *wrap = false; break;
-#ifdef PLATFORM_RD55
+#if defined(PLATFORM_RT950)
+        /* BK4829 register 0x7D: the stock value is the top of the register */
+        case V_MICG:   *lo = -15; *hi = 0; *step = 1; *wrap = false; break;
+#elif defined(PLATFORM_RD55)
         /* FD6818 register 0x7D: 0.5 dB steps around the factory value (27 of 31) */
         case V_MICG:   *lo = -13; *hi = 2; *step = 1; *wrap = false; break;
 #else
@@ -1258,6 +1297,9 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_SSTVTX: *hi = SSTV_MODE_N - 1; break;
         case V_BTPROBE: *hi = 5; break;
         case V_BT:      *hi = 1; break;
+#ifdef PLATFORM_RT950
+        case V_APRSVFO: *hi = 3; break;
+#endif
         case V_SSTVBAND: *hi = 1; break;
 #endif
         case V_TONEHZ: *lo = -50; *hi = 50; *wrap = false; break;
@@ -1550,6 +1592,14 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_BT: case V_SSTVBAND:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
+#ifdef PLATFORM_RT950
+        case V_APRSVFO:
+        {
+            static const char *const an[4] = {"OFF", "VFO A", "VFO B", "VFO C"};
+            snprintf(buf, len, "%s", an[(v >= 0 && v <= 3) ? v : 0]);
+            break;
+        }
+#endif
         case V_BTPROBE:
             if((v <= 0) || (v > 5)) snprintf(buf, len, "OFF");
             else snprintf(buf, len, "%lu", (unsigned long) btBauds[v]);
@@ -1957,6 +2007,12 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
     const v6cat_t *cat = &cats[ui->v6_cat];
     bool up   = (msg.keys & (KEY_UP | KNOB_LEFT)) != 0;
     bool down = (msg.keys & (KEY_DOWN | KNOB_RIGHT)) != 0;
+    #ifdef PLATFORM_RT950
+    /* RT-950: the left / right arrows move like up / down (the RD-55 has no
+     * such keys: with them doing nothing every tile opened the first menu) */
+    if(msg.keys & KEY_LEFT)  up   = true;
+    if(msg.keys & KEY_RIGHT) down = true;
+    #endif
 
     if(ui->v6_level == 0)
     {
@@ -2202,6 +2258,10 @@ bool v6_sstvViewOn(void)
 }
 #endif
 
+#ifdef PLATFORM_RT950
+extern volatile uint8_t rt950_fbMode;
+#endif
+
 void v6_menuDraw(ui_state_t *ui)
 {
     fmtUi = ui;
@@ -2235,6 +2295,9 @@ void v6_menuDraw(ui_state_t *ui)
         static const uint32_t *const ib[NCATS] = { icon_channels_b, icon_radio_b, icon_audio_b,
                                                    icon_display_b, icon_modes_b, icon_service_b };
         th_setColor(th_catColor(ui->v6_cat));
+        #ifdef PLATFORM_RT950
+        rt950_fbMode = 1;               /* tiles, short hint */
+        #endif
         th_statusBar("MENU", false);
         for(uint8_t c = 0; c < NCATS; c++)
             th_iconCellC(c, c == ui->v6_cat, ia[c], ib[c], cats[c].name, th_catColor(c));
@@ -2349,6 +2412,12 @@ void v6_menuDraw(ui_state_t *ui)
     }
     else if(sid == V_DMRCAL)
         snprintf(pos, sizeof(pos), "DMR TX only, step %+ld", (long) cur);
+#ifdef PLATFORM_RT950
+    else if(sid == V_DBMV)
+        snprintf(pos, sizeof(pos), "%s MHz: %d dBm",
+                 rt950_rssiBandName(rt950_rssiBand(last_state.channel.rx_frequency)),
+                 (int) last_state.rssi);
+#endif
     else if((sid == V_DBMV) || (sid == V_DBMU))
         snprintf(pos, sizeof(pos), "RSSI now %d dBm", (int) last_state.rssi);
     else if(sid == V_BATCAL)
@@ -2553,6 +2622,9 @@ void v6_menuDraw(ui_state_t *ui)
                     (sid == V_APDIGI) || (sid == V_APKISS) || (sid == V_SSTVTX) || (sid == V_SSTVIMG) || (sid == V_BTPROBE) || (sid == V_BT) || (sid == V_M_SSTV) ||
                     (sid == V_SSTVRX) || (sid == V_SSTVVIEW) || (sid == V_SSTVBAND) ||
                     (isPosItem(sid) && ui->v6_edit);
+    #ifdef PLATFORM_RT950
+    rt950_fbMode = longHint ? 2 : 1;    /* tiles; a long hint takes the whole line */
+    #endif
     th_hint(pos, longHint ? NULL : ui->v6_edit ? "^v MENU:ok" : (isAction(sid) ? NULL : "MENU:edit"));
     th_pageDots(page, pages);
 }

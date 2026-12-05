@@ -151,14 +151,11 @@ static void compute(void)
     const int16_t *p = snap[pub];
     if(reB == NULL)
     {
-        reB = (fft_t *) malloc(N * sizeof(fft_t));
-        imB = (fft_t *) malloc(N * sizeof(fft_t));
-        if((reB == NULL) || (imB == NULL))
-        {
-            free(reB); free(imB);
-            reB = NULL; imB = NULL;
-            return;                         /* heap busy: bars stay as they are */
-        }
+        /* one block for both: each allocation costs up to 1 KB of rounding
+         * when the heap grows, and the RT-950 was 1 KB short (2026-12-05) */
+        reB = (fft_t *) malloc(2 * N * sizeof(fft_t));
+        if(reB == NULL) return;             /* heap busy: bars stay as they are */
+        imB = reB + N;
     }
     fft_t *re = reB, *im = imB;
     #ifdef CONFIG_AFSPEC_FIXED
@@ -228,7 +225,7 @@ void afspec_release(void)
     pthread_mutex_lock(&afMtx);
     free(snap); snap = NULL;
     free(reB);  reB  = NULL;
-    free(imB);  imB  = NULL;
+    imB  = NULL;
     memset(bars, 0, sizeof(bars));
     memset(peaks, 0, sizeof(peaks));
     lastFeed = 0;

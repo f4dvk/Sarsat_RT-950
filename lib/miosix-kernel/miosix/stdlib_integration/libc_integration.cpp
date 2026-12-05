@@ -27,8 +27,13 @@
  ***************************************************************************/
 
 #include "libc_integration.h"
+#ifdef PLATFORM_RT950
+extern "C" void rt950_log(const char *fmt, ...);   // RT-950 bring-up
+extern "C" bool rt950_ram224(void);
+#endif
 #include <stdexcept>
 #include <stdio.h>
+#include <errno.h>
 #include <string.h>
 #include <stdarg.h>
 #include <unistd.h>
@@ -187,9 +192,23 @@ void *_sbrk_r(struct _reent *ptr, ptrdiff_t incr)
     if(curHeapEnd==NULL) curHeapEnd=&_end;
 
     prevHeapEnd=curHeapEnd;
+    #ifdef PLATFORM_RT950
+    // RT-950: the RAM ends at 0x20018000 until the chip is in its 224 KB mode
+    char *heapLimit = rt950_ram224() ? &_heap_end : reinterpret_cast<char*>(0x20018000);
+    if((curHeapEnd+incr)>heapLimit)
+    #else
     if((curHeapEnd+incr)>&_heap_end)
+    #endif
     {
         //bad, heap overflow
+        #ifdef PLATFORM_RT950
+        // RT-950: 96 KB of RAM and a heap of about 20 KB, which the optional
+        // buffers (audio spectrum, decoder screen) can fill. The request
+        // fails, malloc() returns NULL and its caller goes without, instead
+        // of the radio restarting in a loop (2026-12-05).
+        ptr->_errno=ENOMEM;
+        return reinterpret_cast<void*>(-1);
+        #endif
         #ifdef __NO_EXCEPTIONS
         // When exceptions are disabled operator new would return 0, which would
         // cause undefined behaviour. So when exceptions are disabled, a heap

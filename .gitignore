@@ -89,3 +89,8 @@ tests/decoders/*.o
 tests/decoders/sstv_out.ppm
 tests/rd55_nvm/test_nvm
 tools/dmr_rptsim/logs/
+
+# appli Android : le paquet va dans la release GitHub, pas dans le depot
+release/*.apk
+# firmware du RT-950 : construit depuis le commit etiquete, joint a la release
+release/sarsat_rt950.*

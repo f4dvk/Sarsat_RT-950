@@ -1,0 +1,362 @@
+/*
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * Bluetooth LE module of the Radtel RT-950 Pro (from the RD-55 driver).
+ *
+ * What the module is, found on the radio on 2026-12-05 (probe from the PC,
+ * BLE scans and the stock firmware V0.27):
+ *  - supply: PB9 high (stock: menu handler 0x0801F670 and the settings load
+ *    0x08024496 set it after the USART is ready);
+ *  - serial side: 9600 baud. The stock firmware sets the USART to 115200
+ *    but switches to 9600 for the only thing it sends, its KISS frames
+ *    (0x08016EEC);
+ *  - BLE side: name "walkie-talkie", service FFE0, data FFE1 (write, notify),
+ *    control FF31: the service and the characteristic of the RD-55 phone
+ *    application. A transparent bridge, both ways, with no authentication;
+ *  - its serial speed can be changed from the BLE side: 20 bytes written to
+ *    FF31, 3F 3F 3F 3F <sel> and 15 values 0..98 (the "serial number" of the
+ *    stock application; the module answers a key on FFE1). sel 0 = 9600,
+ *    2 = 115200 (1: another speed). Kept across connections, back to 9600
+ *    at power-on (a cut of 3 s; one of a few microseconds does not reset
+ *    it). The application asks the radio first (BTL_SPEED), then the module.
+ *
+ * A wrong turn, kept here so that it is not taken again: with a phone left
+ * near the radio, the module "stopped advertising a few seconds after
+ * power-on and then sent A5 16 <counter> 00 <crc> seven times a second". It
+ * was the phone application, connected on its own, sending its POLL frames
+ * (btlink_RD55.h: A5 type seq len crc, type 0x16). The module itself sends
+ * nothing and advertises as long as nobody is connected.
+ *
+ * The probe (Service -> BT probe) passes every byte of the module to the
+ * console (programming cable, UART4) and back, inside the interrupts.
+ */
+
+#include "drivers/SSTV/sstv_image_RD55.h"
+#include "peripherals/gpio.h"
+#include "hwconfig.h"
+#include "at32f403a.h"
+#include "bt_RD55.h"
+#include "btlink_RD55.h"
+#include "core/state.h"
+#include "interfaces/delays.h"
+
+#define USART_SR_RXNE        (1u << 5)
+#define USART_SR_TXE         (1u << 7)
+#define USART_SR_ERRORS      0x0Fu          /* PE, FE, NE, ORE */
+#define USART_CR1_RE         (1u << 2)
+#define USART_CR1_TE         (1u << 3)
+#define USART_CR1_RXNEIE     (1u << 5)
+#define USART_CR1_UE         (1u << 13)
+
+#define BT_BAUD 9600u            /* serial speed of the module */
+#define RING    1024u           /* power of two, as on the RD-55 (224 KB of RAM now;
+                                 * 128 lost blocks of a picture upload) */
+
+static volatile uint32_t probeBaud = 0;
+static volatile bool     linkOn    = false;
+static uint8_t           ring[RING];
+static volatile uint16_t ringIn    = 0;         /* written by the interrupt */
+static uint16_t          ringOut   = 0;
+static volatile uint16_t ringLost  = 0;         /* bytes that found it full */
+
+/* Transmission through a ring emptied by the interrupt: at 9600 baud a frame
+ * of the link takes up to 175 ms, the device thread must not wait for it */
+#define TXRING 512u
+#define USART_CR1_TXEIE      (1u << 7)
+#define USART_SR_FE          (1u << 1)
+#define USART_SR_TC          (1u << 6)
+static uint32_t          curBaud  = BT_BAUD;    /* speed of the port */
+static volatile uint32_t wantBaud = 0;          /* asked by the application */
+static volatile uint16_t feCount  = 0;          /* framing errors: wrong speed */
+static uint32_t          feTick   = 0;
+static uint32_t          offTick  = 0;          /* when the module lost its supply */
+static uint8_t           txRing[TXRING];
+static volatile uint16_t txIn  = 0;
+static volatile uint16_t txOut = 0;
+
+/* The vector table is C++: its entry is the mangled name (see gps_RD55.c) */
+void USART1_IRQHandler(void) __asm__("_Z17USART1_IRQHandlerv");
+
+/* module -> console (probe) or ring */
+void __attribute__((used)) USART1_IRQHandler(void)
+{
+    uint32_t sr = USART1->SR;
+    if(sr & (USART_SR_RXNE | USART_SR_ERRORS))
+    {
+        uint8_t c = (uint8_t) USART1->DR;       /* clears the flags, errors included */
+        if((sr & USART_SR_FE) && (feCount < 1000)) feCount++;
+        if(!(sr & USART_SR_RXNE)) return;
+        if(probeBaud != 0)
+        {
+            while((UART4->SR & USART_SR_TXE) == 0) ;
+            UART4->DR = c;
+        }
+        else
+        {
+            uint16_t nextIn = (uint16_t) ((ringIn + 1u) & (RING - 1u));
+            if(nextIn != ringOut) { ring[ringIn] = c; ringIn = nextIn; }
+            else ringLost++;
+        }
+    }
+    if((sr & USART_SR_TXE) && (USART1->CR1 & USART_CR1_TXEIE))
+    {
+        if(txOut != txIn)
+        {
+            USART1->DR = txRing[txOut];
+            txOut = (uint16_t) ((txOut + 1u) & (TXRING - 1u));
+        }
+        else USART1->CR1 &= ~USART_CR1_TXEIE;
+    }
+}
+
+/* console -> module: called by the console interrupt (USART1.cpp, on UART4)
+ * for every byte received; true when the byte was taken */
+#ifdef RT950_BOOTLOG
+/*
+ * Bring-up of the module from the PC, without the keypad: ESC '!' then
+ *   'P' '0' / '1'   supply of the module (PB9) off / on
+ *   'B' '0'..'5'    probe off, 9600, 19200, 38400, 57600, 115200 baud
+ * The probe is started by rd55bt_task(), in its thread.
+ */
+static volatile int8_t probeReq = -1;
+static bool consoleCommand(char c)
+{
+    static uint8_t st = 0;
+    static char    cmd = 0;
+    switch(st)
+    {
+        case 0: if(c == 0x1B) { st = 1; return true; } return false;
+        case 1: if(c == '!')  { st = 2; return true; } st = 0; return false;
+        case 2: cmd = c; st = 3; return true;
+        default:
+            st = 0;
+            if((cmd == 'P') && (c == '0')) gpio_clearPin(GPIOB, 9);
+            if((cmd == 'P') && (c == '1')) gpio_setPin(GPIOB, 9);
+            if((cmd == 'B') && (c >= '0') && (c <= '5')) probeReq = (int8_t) (c - '0');
+            return true;
+    }
+}
+#endif
+
+bool usart1_rxTap(char c)
+{
+    #ifdef RT950_BOOTLOG
+    if(consoleCommand(c)) return true;
+    #endif
+    if(probeBaud == 0) return false;
+    while((USART1->SR & USART_SR_TXE) == 0) ;
+    USART1->DR = (uint8_t) c;
+    return true;
+}
+
+uint32_t rd55bt_probeBaud(void)
+{
+    return probeBaud;
+}
+
+/*
+ * PB9: "LB POWER ENABLE" in the pin map of Hertzz58 (probed on the board),
+ * whose firmware holds it high; the stock initialisation leaves it low. With
+ * PB9 low the module was not seen by a BLE scan although Bluetooth was on in
+ * the menu (2026-12-05): tried as the supply of the module, high while the
+ * link or the probe is on.
+ */
+#define BT_PWR GPIOB, 9
+
+static void portOn(uint32_t baud)
+{
+    gpio_setPin(BT_PWR);
+    gpio_setMode(BT_RX, INPUT_PULL_UP);
+    gpio_setMode(BT_TX, ALTERNATE);
+
+    RCC->APB2ENR |= RCC_APB2ENR_USART1EN;
+    __DSB();
+
+    // USART1 is on APB2, at half the core clock
+    extern uint32_t SystemCoreClock;
+    uint32_t clk = SystemCoreClock / 2u;
+    USART1->CR1 = 0;
+    USART1->BRR = (clk + baud / 2u) / baud;
+    curBaud  = baud;
+    wantBaud = 0;
+    feCount  = 0;
+    USART1->CR2 = 0;
+    USART1->CR3 = 0;
+    USART1->CR1 = USART_CR1_UE | USART_CR1_RE | USART_CR1_TE | USART_CR1_RXNEIE;
+    NVIC_SetPriority(USART1_IRQn, 14);
+    NVIC_ClearPendingIRQ(USART1_IRQn);
+}
+
+static void portOff(void)
+{
+    NVIC_DisableIRQ(USART1_IRQn);
+    USART1->CR1 = 0;
+    /* both lines released: a line held high would feed the module through
+     * its input (seen on the RD-55) and the cut would not reset it */
+    gpio_setMode(BT_TX, INPUT);
+    gpio_setMode(BT_RX, INPUT);
+    gpio_clearPin(BT_PWR);
+    offTick = (uint32_t) getTick();
+}
+
+/* the speed of the port alone: the module keeps its supply */
+static void setBaud(uint32_t baud)
+{
+    extern uint32_t SystemCoreClock;
+    uint32_t clk = SystemCoreClock / 2u;
+    uint32_t cr1 = USART1->CR1;
+    USART1->CR1 = cr1 & ~USART_CR1_UE;
+    USART1->BRR = (clk + baud / 2u) / baud;
+    USART1->CR1 = cr1;
+    curBaud = baud;
+    feCount = 0;
+    ringIn = 0;
+    ringOut = 0;
+}
+
+bool rd55bt_speed(uint8_t sel, uint8_t *cur)
+{
+    *cur = (curBaud == 115200u) ? 2 : 0;
+    uint32_t b = (sel == 0) ? 9600u : ((sel == 2) ? 115200u : 0u);
+    if((b != 0) && (b != curBaud)) wantBaud = b;
+    return true;
+}
+
+bool rd55bt_on(void)
+{
+    return linkOn;
+}
+
+void rd55bt_write(const uint8_t *data, size_t len)
+{
+    if(!linkOn) return;
+    for(size_t i = 0; i < len; i++)
+    {
+        uint16_t next = (uint16_t) ((txIn + 1u) & (TXRING - 1u));
+        /* ring full: 1 ms is one byte gone at 9600 baud; given up after
+         * half a second (the module is not taking anything) */
+        for(uint16_t w = 0; (next == txOut) && (w < 500); w++) sleepFor(0u, 1u);
+        if(next == txOut) return;
+        txRing[txIn] = data[i];
+        txIn = next;
+        USART1->CR1 |= USART_CR1_TXEIE;
+    }
+}
+
+void rd55bt_probe(uint32_t baud);
+
+void rd55bt_task(void)
+{
+    // The BT setting is permanent (Service -> BT, user 2026-11-20): a radio
+    // saved with the link on comes back with it on, so the phone application
+    // can reach the APRS messages at any time. (Before, the link started off
+    // whatever was saved and cut itself after a transfer or 5 min idle.)
+    static bool started = false;
+    if(!started)
+    {
+        started = true;
+        // the stored picture is checked now, not when the SSTV menu opens
+        sstvimg_prime();
+    }
+
+    #ifdef RT950_BOOTLOG
+    if(probeReq >= 0)
+    {
+        static const uint32_t bauds[6] = { 0, 9600, 19200, 38400, 57600, 115200 };
+        rd55bt_probe(bauds[probeReq]);
+        probeReq = -1;
+    }
+    #endif
+
+    // the probe has the port to itself
+    bool want = (state.settings.bt_enabled != 0) && (probeBaud == 0);
+    if(want != linkOn)
+    {
+        /* a module just switched off stays off for 1.5 s: a shorter cut
+         * does not reset it, and it would keep the speed it was given */
+        if(want && (((uint32_t) getTick() - offTick) < 1500u)) return;
+        if(want)
+        {
+            ringIn = 0;
+            ringOut = 0;
+            txIn = 0;
+            txOut = 0;
+            portOn(BT_BAUD);
+            linkOn = true;
+            NVIC_EnableIRQ(USART1_IRQn);
+        }
+        else
+        {
+            linkOn = false;
+            if(probeBaud == 0) portOff();
+        }
+    }
+    if(!linkOn) return;
+
+    uint32_t now = (uint32_t) getTick();
+
+    // speed asked by the application: once its answer is gone
+    if((wantBaud != 0) && (txIn == txOut) && (USART1->SR & USART_SR_TC))
+    {
+        setBaud(wantBaud);
+        wantBaud = 0;
+        feTick   = now;
+    }
+    // framing errors: the module is at the other speed (the application
+    // could not tell it, or told it without the radio hearing the request)
+    if((now - feTick) >= 1000u)
+    {
+        if((feCount >= 4) && (wantBaud == 0)) setBaud((curBaud == 115200u) ? 9600u : 115200u);
+        feCount = 0;
+        feTick  = now;
+    }
+
+    // what came in since the last time, in the order it came. Several passes
+    // per tick: 64 bytes each 5 ms capped the picture upload at ~1.5 KB/s
+    // (a 202-byte DATA frame took 16 ms just to cross the ring, 2026-11-24);
+    // up to 6 x 64 = 384 B/tick stays ahead of the 115200 UART (~58 B/5 ms).
+    uint16_t n = 0;
+    for(int pass = 0; pass < 6; pass++)
+    {
+        uint8_t  buf[64];
+        uint16_t k  = 0;
+        uint16_t in = ringIn;
+        while((ringOut != in) && (k < sizeof(buf)))
+        {
+            buf[k++] = ring[ringOut];
+            ringOut  = (uint16_t) ((ringOut + 1u) & (RING - 1u));
+        }
+        if(k == 0) break;
+        btlink_rx(buf, k, now);
+        n = (uint16_t) (n + k);
+    }
+    (void) btlink_takeDone();       /* permanent link: a stored picture no
+                                     * longer switches it off, nor idleness */
+    (void) n;
+
+    /*
+     * APRS messages for the phone application: the state of the report /
+     * message machine is pushed on every change (the application missing
+     * them queries it again on reconnection), and a received message
+     * addressed to this radio goes out as it arrives.
+     */
+    btlink_pushAprs();
+}
+
+void rd55bt_probe(uint32_t baud)
+{
+    // off first, whatever comes next
+    linkOn = false;
+    NVIC_DisableIRQ(USART1_IRQn);
+    probeBaud = 0;
+
+    if(baud == 0)
+    {
+        portOff();
+        return;
+    }
+
+    portOn(baud);
+    probeBaud = baud;
+    NVIC_EnableIRQ(USART1_IRQn);
+}

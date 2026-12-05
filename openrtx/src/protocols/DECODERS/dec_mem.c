@@ -10,7 +10,11 @@
  * RGB332), 4064 of decoder, 6000 of capture stream at 30 kHz, 1504 of
  * decimated block. The SARSAT decoder at 12 kHz takes 25400.
  */
+#ifdef PLATFORM_RT950
+#define DEC_ARENA_BYTES 53248       /* the SSTV picture in RGB565: 20480 more */
+#else
 #define DEC_ARENA_BYTES 32256
+#endif
 
 static uint32_t arena[DEC_ARENA_BYTES / 4];
 

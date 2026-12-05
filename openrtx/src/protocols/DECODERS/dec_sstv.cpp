@@ -131,7 +131,7 @@ private:
                 b += p & 0x1F;
             }
             if(k == 0) k = 1;
-#ifdef PLATFORM_RD55
+#ifdef SSTV_PIX_332
             row[ox] = (uint8_t) ((((r / k) >> 2) << 5) | (((g / k) >> 3) << 2) | ((b / k) >> 3));
 #else
             row[ox] = (uint16_t) (((r / k) << 11) | ((g / k) << 5) | (b / k));

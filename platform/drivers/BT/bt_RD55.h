@@ -36,6 +36,12 @@ void rd55bt_probe(uint32_t baud);
  * serial input of the K plug: the PTT key is ignored. */
 uint32_t rd55bt_probeBaud(void);
 
+/* Serial speed of the module, asked by the application (BTL_SPEED): sel 0 =
+ * 9600 baud, 2 = 115200, anything else = no change; *cur = the speed in use
+ * now. The change is made once what is being sent is gone. False where the
+ * speed is fixed. */
+bool rd55bt_speed(uint8_t sel, uint8_t *cur);
+
 #ifdef __cplusplus
 }
 #endif

@@ -40,6 +40,9 @@ object Proto {
     const val IMGREAD = 0x1A   // une ligne de l'image (RGB332, 160 octets)
     const val SSTVTX = 0x1B    // émettre la photo stockée (mode, FF = stop)
     const val MODESET = 0x1C   // basculer le poste de mode (écran compris)
+    const val SPEED = 0x1D     // RT-950 : vitesse série du module (0 = 9600, 2 = 115200, FF = lire)
+    const val PANEL = 0x1E     // RT-950 : ce que montre son écran principal (3 VFO)
+    const val VFOSEL = 0x1F    // RT-950 : VFO en service (0..2)
 
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1
@@ -144,7 +147,7 @@ class ReplyParser {
             // un octet de type hors protocole = pas un début de trame : on se
             // resynchronise tout de suite au lieu d'attendre une longueur fantôme
             val t = buf[i + 1].toInt() and 0x7F
-            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.MODESET) { i++; continue }
+            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.VFOSEL) { i++; continue }
             val n = buf[i + 3].toInt() and 0xFF
             if (n > 168) { i++; continue }              // IMGREAD 161, DECRX ≤ 160
             if (buf.size - i < n + 6) break

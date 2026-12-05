@@ -453,6 +453,30 @@ air32f103_inc += miosix_cm3_inc
 air32f103_def += miosix_cm3_def
 
 ##
+## AT32F403A (Radtel RT-950 Pro): STM32F103 compatible peripherals, a
+## Cortex-M4F running the Cortex-M3 build of the RD-55. AIR32F103xx selects
+## the shared STM32F103 GPIO driver.
+##
+
+at32f403a_src = ['platform/mcu/AT32F403A/boot/startup.cpp',
+                 'platform/mcu/AT32F403A/boot/bsp.cpp',
+                 'platform/mcu/AT32F403A/boot/libc_integration.cpp',
+                 'platform/mcu/AT32F403A/drivers/delays.cpp',
+                 'platform/mcu/AT32F403A/drivers/USART1.cpp',
+                 'platform/mcu/AT32F403A/system_at32f403a.c',
+                 'platform/drivers/GPIO/gpio_air32f103.c']
+
+at32f403a_inc = ['platform/mcu/AT32F403A',
+                 'platform/mcu/AT32F403A/drivers',
+                 'platform/mcu/CMSIS/Include']
+
+at32f403a_def = {'AIR32F103xx':'', 'AT32F403Axx':''}
+
+at32f403a_src += miosix_cm3_src
+at32f403a_inc += miosix_cm3_inc
+at32f403a_def += miosix_cm3_def
+
+##
 ## ----------------------- Platform specializations ----------------------------
 ##
 
@@ -811,6 +835,38 @@ rd55_inc += openrtx_inc + air32f103_inc
 rd55_def += openrtx_def + air32f103_def
 
 ##
+## Radtel RT-950 Pro: the RD-55 firmware (PLATFORM_RD55: same screens, menus,
+## decoders and storage) on the RT-950 hardware (PLATFORM_RT950)
+##
+
+rt950_src = ['platform/targets/RT-950/platform.c',
+             'platform/drivers/display/ST7789V_RT950.c',
+             'platform/drivers/keyboard/keyboard_RT950.c',
+             'platform/drivers/NVM/nvmem_RT950.c',
+             'platform/drivers/NVM/W25Qx.c',
+             'platform/drivers/NVM/eeep.c',
+             'platform/drivers/SPI/spi_custom.c',
+             'platform/drivers/SPI/spi_bitbang.c',
+             'platform/drivers/CPS/cps_io_RD55.c',
+             'platform/drivers/audio/audio_RT950.c',
+             'platform/drivers/audio/adc_stream_RT950.cpp',
+             'platform/drivers/audio/dac_stream_RT950.cpp',
+             'platform/drivers/GPS/gps_RT950.c',
+             'platform/drivers/SSTV/sstv_image_RD55.c',
+             'platform/drivers/SSTV/jpgd.c',
+             'platform/drivers/BT/bt_RT950.c',
+             'platform/drivers/BT/btlink_RD55.c',
+             'openrtx/src/protocols/DECODERS/sstv_tx.c',
+             'platform/drivers/GPS/nmea_rbuf.c',
+             'platform/drivers/baseband/radio_RT950.c']
+rt950_inc = ['platform/targets/RT-950']
+rt950_def = {'PLATFORM_RD55': '', 'PLATFORM_RT950': '', 'timegm': 'mktime'}
+
+rt950_src += openrtx_src_nodmr + at32f403a_src + ui_src_default
+rt950_inc += openrtx_inc + at32f403a_inc
+rt950_def += openrtx_def + at32f403a_def
+
+##
 ## -------------------------- Compilation arguments ----------------------------
 ##
 
@@ -950,6 +1006,15 @@ foreach k, v : rd55_def
   endif
 endforeach
 
+rt950_args = []
+foreach k, v : rt950_def
+  if v == ''
+    rt950_args += '-D@0@'.format(k)
+  else
+    rt950_args += '-D@0@=@1@'.format(k, v)
+  endif
+endforeach
+
 linux_opts = {
   'sources'            : linux_default_src,
   'include_directories': linux_inc,
@@ -1048,6 +1113,16 @@ rd55_opts = {
   'c_args'             : rd55_args,
   'cpp_args'           : rd55_args,
   'link_args'          : ['-Wl,-T../platform/mcu/AIR32F103/linker_script.ld'],
+}
+
+rt950_opts = {
+  'sources'            : rt950_src,
+  'include_directories': rt950_inc,
+  'dependencies'       : [codec2_dep],
+  'c_args'             : rt950_args,
+  'cpp_args'           : rt950_args,
+  'link_args'          : ['-Wl,-T../platform/mcu/AT32F403A/linker_script.ld',
+                          '-Wl,--print-memory-usage'],
 }
 
 ttwrplus_opts = {
@@ -1169,6 +1244,14 @@ targets = [
   {
     'name'     : 'rd55',
     'opts'     : rd55_opts,
+    'flashable': true,
+    'wrap'     : ' ',
+    'load_addr': ' ',
+    'cpu'      : 'cm4'
+  },
+  {
+    'name'     : 'rt950',
+    'opts'     : rt950_opts,
     'flashable': true,
     'wrap'     : ' ',
     'load_addr': ' ',

@@ -1,0 +1,2013 @@
+/***************************************************************************
+ *   ST7789V display and backlight of the Radtel RT-950 Pro.               *
+ *                                                                         *
+ *   240 x 320 portrait IPS panel on an 8080 bus driven by hand: data on   *
+ *   PD8..PD15, WR PD0, CS PD1, reset PD2, D/C PD3 (the stock firmware     *
+ *   does the same, LCD_Init 0x08026554 of V0.27; initialisation sequence  *
+ *   and orientation 0xC0 from it).                                       *
+ *                                                                         *
+ *   Two views. The main screen (VFO / memory) is drawn here at the panel *
+ *   resolution, full screen: status bar and the three VFOs, from what    *
+ *   the user interface passes to rt950_panelSet(). Every other screen    *
+ *   (menus, decoders, frequency entry, pop-ups) is the 160 x 128 one of  *
+ *   the RD-55, one byte per pixel, enlarged 1.5 times to 240 x 192 with  *
+ *   interpolation (two pixels give three, in both directions), centred.  *
+ *                                                                         *
+ *   The keypad sense lines share port D (PD4..PD7, inputs with pull-up):  *
+ *   the data byte goes to the upper half of ODR, its lower half (their    *
+ *   pull-ups) written back as read.                                       *
+ *                                                                         *
+ *   SPDX-License-Identifier: GPL-3.0-or-later                             *
+ ***************************************************************************/
+
+#include <core/fb_palette.h>
+#include <stddef.h>
+#include <stdbool.h>
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <interfaces/display.h>
+#include <interfaces/delays.h>
+#include <peripherals/gpio.h>
+#include <hwconfig.h>
+#include "fonts/adafruit/gfxfont.h"
+#include "fonts/adafruit/UbuntuRegular6pt7b.h"
+#include "fonts/adafruit/UbuntuRegular9pt7b.h"
+#include "fonts/adafruit/UbuntuRegular12pt7b.h"
+#include "fonts/adafruit/UbuntuRegular16pt7b.h"
+#include "fonts/adafruit/UbuntuRegular24pt7b.h"
+#include "display_RT950.h"
+#include "core/afspec.h"
+#include "rtx/sarsat_rx.h"
+
+#pragma GCC optimize("O2")
+
+#define PANEL_W     240
+#define PANEL_H     320
+
+#define WR_BIT      (1u << 0)
+#define CS_BIT      (1u << 1)
+#define RST_BIT     (1u << 2)
+#define DC_BIT      (1u << 3)
+
+/* ------------------------------------------------------------------------
+ * 8080 bus
+ * --------------------------------------------------------------------- */
+
+/* The write cycle of the ST7789V is 66 ns at least, each half 15 ns: the
+ * strobe is written twice in each state. */
+static inline void busDelay(void)
+{
+    __DSB();
+    __NOP(); __NOP(); __NOP(); __NOP();
+    __NOP(); __NOP(); __NOP(); __NOP();
+}
+
+/* One byte, exactly as nicAI950 does it (its screen works on the radio):
+ * data through the output register, WR low then high, ~70 ns each */
+static inline void busWrite(uint8_t b)
+{
+    GPIOD->ODR  = (GPIOD->ODR & 0x00FFu) | ((uint32_t) b << 8);
+    GPIOD->BRR  = WR_BIT;
+    busDelay();
+    GPIOD->BSRR = WR_BIT;
+    busDelay();
+}
+
+/* A faster write (data and WR low in one write of the output register, each
+ * state held ~35 ns) was tried to shorten the redraws: the panel showed
+ * noise only (2026-12-05). The timing of busWrite() is the one that works;
+ * do not shorten it. */
+static inline void pixel(uint16_t c)
+{
+    busWrite(c >> 8);
+    busWrite(c & 0xFF);
+}
+
+/* chip select: low while pixels are sent, toggled around each command and
+ * parameter byte as the bootloader and nicAI950 do */
+static bool selected = false;
+
+static void lcdSelect(void)   { selected = true;  GPIOD->BRR  = CS_BIT; busDelay(); }
+static void lcdDeselect(void) { selected = false; GPIOD->BSRR = CS_BIT; busDelay(); }
+
+static void ctrlByte(uint8_t b, bool data)
+{
+    GPIOD->BSRR = CS_BIT;
+    busDelay();
+    if(data) GPIOD->BSRR = DC_BIT;
+    else     GPIOD->BRR  = DC_BIT;
+    GPIOD->BRR  = CS_BIT;
+    busDelay();
+    busWrite(b);
+    GPIOD->BSRR = CS_BIT;
+    busDelay();
+    GPIOD->BSRR = DC_BIT;
+    if(selected) { GPIOD->BRR = CS_BIT; busDelay(); }
+}
+
+static void command(uint8_t cmd) { ctrlByte(cmd, false); }
+static void param(uint8_t b)     { ctrlByte(b, true); }
+
+static void window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+    command(0x2A);
+    param(x0 >> 8); param(x0 & 0xFF);
+    param(x1 >> 8); param(x1 & 0xFF);
+    command(0x2B);
+    param(y0 >> 8); param(y0 & 0xFF);
+    param(y1 >> 8); param(y1 & 0xFF);
+    command(0x2C);
+    GPIOD->BSRR = DC_BIT;
+    GPIOD->BRR  = CS_BIT;               /* pixels follow, CS held low */
+    busDelay();
+}
+
+static void fill(uint16_t x0, uint16_t y0, uint16_t w, uint16_t h, uint16_t c)
+{
+    if((w == 0) || (h == 0)) return;
+    window(x0, y0, (uint16_t) (x0 + w - 1), (uint16_t) (y0 + h - 1));
+    for(uint32_t n = (uint32_t) w * h; n > 0; n--) pixel(c);
+}
+
+/* ------------------------------------------------------------------------
+ * Framebuffer view: the RD-55 screen x1.5, centred
+ * --------------------------------------------------------------------- */
+
+#define FB_Y0   64                              /* (320 - 192) / 2 */
+
+static inline uint16_t rowStart(uint16_t y) { return (uint16_t) (FB_Y0 + (3u * y) / 2u); }
+
+static inline uint16_t avg565(uint16_t a, uint16_t b)
+{
+    return (uint16_t) (((a & 0xF7DEu) >> 1) + ((b & 0xF7DEu) >> 1) + (a & b & 0x0821u));
+}
+
+/* two source pixels a, b give three: a, (a + b) / 2, b */
+static void sendIdxLine(const uint8_t *src)
+{
+    for(uint16_t x = 0; x < CONFIG_SCREEN_WIDTH; x += 2)
+    {
+        uint16_t a = fbPalette[src[x]], b = fbPalette[src[x + 1]];
+        pixel(a);
+        pixel(avg565(a, b));
+        pixel(b);
+    }
+}
+
+/* the row between two source rows */
+static void sendIdxBlend(const uint8_t *r0, const uint8_t *r1)
+{
+    for(uint16_t x = 0; x < CONFIG_SCREEN_WIDTH; x += 2)
+    {
+        uint16_t a = avg565(fbPalette[r0[x]],     fbPalette[r1[x]]);
+        uint16_t b = avg565(fbPalette[r0[x + 1]], fbPalette[r1[x + 1]]);
+        pixel(a);
+        pixel(avg565(a, b));
+        pixel(b);
+    }
+}
+
+static void send565Line(const uint16_t *src, uint8_t times)
+{
+    for(uint8_t t = 0; t < times; t++)
+        for(uint16_t x = 0; x < CONFIG_SCREEN_WIDTH; x += 2)
+        {
+            pixel(src[x]);
+            pixel(avg565(src[x], src[x + 1]));
+            pixel(src[x + 1]);
+        }
+}
+
+/* Only the rows that changed since the last call go to the panel, as on the
+ * RD-55. A row is compared through a 32-bit hash of its pixels. */
+static uint16_t rowHash[CONFIG_SCREEN_HEIGHT];   /* 16 bits of the hash: RAM */
+static bool     hashValid = false;
+/* rows on the panel in full colour (display_directRow), not from the palette */
+static uint8_t  directRows[(CONFIG_SCREEN_HEIGHT + 7) / 8];
+
+static uint16_t hashOf(const uint8_t *row)
+{
+    const uint32_t *w = (const uint32_t *) row;
+    uint32_t h = 2166136261u;
+    for(uint8_t i = 0; i < CONFIG_SCREEN_WIDTH / 4; i++)
+        h = (h ^ w[i]) * 16777619u;
+    return (uint16_t) (h ^ (h >> 16));
+}
+
+/* Rows startRow..endRow, whole pairs (startRow even, endRow odd): each pair
+ * of source rows gives three panel rows, the middle one blended */
+static void sendRows(uint8_t startRow, uint8_t endRow, const uint8_t *fb)
+{
+    startRow &= (uint8_t) ~1u;
+    endRow   |= 1u;
+    window(0, rowStart(startRow), PANEL_W - 1, (uint16_t) (rowStart(endRow + 1) - 1));
+    for(uint16_t y = startRow; y < endRow; y += 2)
+    {
+        const uint8_t *r0 = fb + y * CONFIG_SCREEN_WIDTH;
+        const uint8_t *r1 = r0 + CONFIG_SCREEN_WIDTH;
+        directRows[y >> 3]       &= (uint8_t) ~(1 << (y & 7));
+        directRows[(y + 1) >> 3] &= (uint8_t) ~(1 << ((y + 1) & 7));
+        sendIdxLine(r0);
+        sendIdxBlend(r0, r1);
+        sendIdxLine(r1);
+    }
+}
+
+/*
+ * Menus (tiles): nothing is enlarged. The status bar of the RD-55 screen
+ * goes to the top of the panel and its hint line to the bottom, their left
+ * part against the left edge and their right part against the right one;
+ * the six tiles are drawn again at the panel resolution (drawTiles).
+ */
+volatile uint8_t rt950_fbMode = 0;      /* 0 enlarged, 1 tiles, 2 tiles with a
+                                         * hint line that takes the whole width */
+#define G_TOP    16                     /* rows of the status bar            */
+#define G_BOT    114                    /* first row of the hint line        */
+#define G_CW     53                     /* a tile in the framebuffer         */
+#define G_CH     49
+#define G_PW     80                     /* its cell on the panel             */
+#define G_PH     145
+
+/* two colours of the palette are close: the same background, graded */
+static bool nearColor(uint16_t a, uint16_t b)
+{
+    int dr = (a >> 11) - (b >> 11), dg = ((a >> 5) & 63) - ((b >> 5) & 63), db = (a & 31) - (b & 31);
+    return (dr >= -1) && (dr <= 1) && (dg >= -2) && (dg <= 2) && (db >= -1) && (db <= 1);
+}
+
+/*
+ * Where a bar of the RD-55 screen (rows y0..y1) can be cut in two: the
+ * middle of its widest run of columns without text, each close to the one
+ * before on every row. -1 when there is none (a text over the whole width):
+ * the bar then stays in one piece, against the left edge.
+ */
+static int16_t gridCut(const uint8_t *fb, uint8_t y0, uint8_t y1)
+{
+    int16_t best = -1, bestLen = 0, run = 0;
+    for(int16_t x = 24; x < 150; x++)
+    {
+        bool smooth = true;
+        for(uint8_t y = y0; (y <= y1) && smooth; y++)
+        {
+            const uint8_t *r = fb + y * CONFIG_SCREEN_WIDTH;
+            smooth = nearColor(fbPalette[r[x]], fbPalette[r[x - 1]]);
+        }
+        run = smooth ? (int16_t) (run + 1) : 0;
+        if(run > bestLen) { bestLen = run; best = (int16_t) (x - run / 2); }
+    }
+    return (bestLen >= 6) ? best : -1;
+}
+
+static int16_t cutTop = -1, cutBot = -1;
+
+/* a row of a bar: left part against the left edge, right part against the
+ * right one, the colour at the cut in between */
+static void gridSplit(const uint8_t *r, int16_t cut)
+{
+    if(cut < 0) cut = 159;
+    for(int16_t x = 0; x < cut; x++)   pixel(fbPalette[r[x]]);
+    uint16_t mid = fbPalette[r[cut]];
+    for(uint16_t x = 0; x < 80; x++)   pixel(mid);
+    for(int16_t x = cut; x < 160; x++) pixel(fbPalette[r[x]]);
+}
+
+static void gridRow(uint8_t y, const uint8_t *fb, uint8_t mode)
+{
+    const uint8_t *r = fb + y * CONFIG_SCREEN_WIDTH;
+    (void) mode;
+
+    if(y < G_TOP)
+    {
+        window(0, y, PANEL_W - 1, y);
+        gridSplit(r, cutTop);
+    }
+    else if(y >= G_BOT)
+    {
+        uint16_t py = (uint16_t) (PANEL_H - (CONFIG_SCREEN_HEIGHT - y));
+        window(0, py, PANEL_W - 1, py);
+        gridSplit(r, cutBot);
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * Native view: status bar and the three VFOs, full screen, in the colours
+ * of the RD-55 screen
+ * --------------------------------------------------------------------- */
+
+#define C_BG        0x0000
+#define C_ROW       0x0845      /* the VFO in use: dark navy background */
+#define C_TEXT      0xFFFF
+#define C_LABEL     0x94B2      /* grey labels */
+#define C_DIM       0x6B6D
+#define C_FREQ      0xF79E      /* near white, as the RD-55 frequency */
+#define C_FREQ2     0xA53F      /* lilac: the 10 Hz digits */
+#define C_CYAN      0x07FF
+#define C_AMBER     0xFDA0
+#define C_VIOLET    0xC47F
+#define C_GREEN     0x2FE6
+#define C_MAGENTA   0xF81F
+#define C_TX        0xF800
+#define C_LINE      0x2988
+
+#define BAR_H       24
+#define VFO_Y0      26
+#define VFO_ROW_H   98
+
+static rt950Panel_t panel;
+static volatile bool panelDirty = true;
+
+/* what is on the panel: the view, and a hash of each part as drawn */
+static bool     viewNative = false;
+static bool     viewDrawn  = false;
+static uint32_t shownBar, shownRow[3], shownMeter;
+
+void rt950_panelGet(rt950Panel_t *p)
+{
+    *p = panel;
+}
+
+void rt950_panelSet(const rt950Panel_t *p)
+{
+    rt950Panel_t n = *p;
+    if(n.active > 2) n.active = 0;
+    /* the voltage is shown in tenths: it only moves on a clear change, a
+     * reading on the edge of two tenths made the bar blink */
+    int32_t dv = (int32_t) n.vbat - (int32_t) panel.vbat;
+    if((dv > -80) && (dv < 80)) n.vbat = panel.vbat;
+    if(memcmp(&panel, &n, sizeof(n)) == 0) return;
+    panel      = n;
+    panelDirty = true;
+}
+
+static uint32_t fnv(uint32_t h, const void *d, size_t n)
+{
+    const uint8_t *p = (const uint8_t *) d;
+    for(size_t k = 0; k < n; k++) h = (h ^ p[k]) * 16777619u;
+    return h;
+}
+
+/* what a VFO block shows, the level left out: it has its own drawing */
+static uint32_t rowSig(uint8_t i)
+{
+    uint32_t h = fnv(2166136261u, &panel.vfo[i], sizeof(rt950Vfo_t));
+    uint32_t x = panel.dual ? 0x200u : 0u;
+    if(i == panel.active)
+        x |= 0x100u | ((panel.status == 2) ? 1u : 0u) | (panel.spectrum ? 2u : 0u)
+           | ((uint32_t) panel.sql << 12) | (panel.stepHz << 16);
+    return fnv(h, &x, sizeof(x));
+}
+
+static uint32_t barSig(void)
+{
+    uint32_t x = panel.status | ((uint32_t) panel.active << 4)
+               | ((uint32_t) panel.charge << 8) | ((uint32_t) (panel.vbat / 100) << 16);
+    return fnv(2166136261u, &x, sizeof(x));
+}
+
+/* lit segments of the S-meter, 0..22, on the scale of the RD-55 screen
+ * (ui_main.c segsOf): S1 to S9 in half S units from -141 dBm, 3 dB a
+ * segment, S9 = -93 dBm at the 17th, then S9 +10, +20, +30, +40 */
+#define METER_N 22
+static uint8_t meterLit(void)
+{
+    /* squelch closed: no level shown, neither the bar nor the dBm (user,
+     * 2026-12-05) */
+    if(panel.status == 0) return 0;
+    int32_t r = panel.rssi;
+    uint8_t n = 0;
+    for(uint8_t i = 0; i < METER_N; i++)
+    {
+        int32_t thr = (i < 18) ? (-141 + 3 * i) : (-83 + 10 * (i - 18));
+        if(r >= thr) n = (uint8_t) (i + 1);
+    }
+    return n;
+}
+
+/*
+ * Text in a box (maxW x h): each character is sent as one window, its whole
+ * cell (advance wide, h high), foreground and background together, then the
+ * rest of the box in the background. Nothing is cleared first: a text drawn
+ * again over itself does not blink (the level in dBm did, 2026-12-05).
+ * Returns the width of the text.
+ */
+static uint16_t drawText(uint16_t x, uint16_t y, uint16_t maxW, uint16_t h,
+                         const GFXfont *f, int16_t base, const char *s,
+                         uint16_t fg, uint16_t bg)
+{
+    if((maxW == 0) || (h == 0)) return 0;
+
+    uint16_t cx = 0;
+    for(; (*s != '\0') && (cx < maxW); s++)
+    {
+        uint8_t c = (uint8_t) *s;
+        if((c < f->first) || (c > f->last)) c = ' ';
+        const GFXglyph *g  = &f->glyph[c - f->first];
+        const uint8_t  *bm = f->bitmap + g->bitmapOffset;
+
+        uint16_t cw = g->xAdvance;
+        if(cw > maxW - cx) cw = (uint16_t) (maxW - cx);
+        int16_t gy0 = (int16_t) (base + g->yOffset);
+
+        window((uint16_t) (x + cx), y, (uint16_t) (x + cx + cw - 1), (uint16_t) (y + h - 1));
+        for(int16_t py = 0; py < (int16_t) h; py++)
+        {
+            int16_t gy = (int16_t) (py - gy0);
+            bool row = (gy >= 0) && (gy < g->height);
+            for(int16_t px = 0; px < (int16_t) cw; px++)
+            {
+                int16_t gx = (int16_t) (px - g->xOffset);
+                bool on = false;
+                if(row && (gx >= 0) && (gx < g->width))
+                {
+                    uint32_t bit = (uint32_t) gy * g->width + (uint32_t) gx;
+                    on = (bm[bit >> 3] & (0x80 >> (bit & 7))) != 0;
+                }
+                pixel(on ? fg : bg);
+            }
+        }
+        cx = (uint16_t) (cx + cw);
+    }
+    if(cx < maxW) fill((uint16_t) (x + cx), y, (uint16_t) (maxW - cx), h, bg);
+    return cx;
+}
+
+static uint16_t textW(const GFXfont *f, const char *s)
+{
+    uint16_t w = 0;
+    for(; *s != '\0'; s++)
+    {
+        uint8_t c = (uint8_t) *s;
+        if((c < f->first) || (c > f->last)) c = ' ';
+        w += f->glyph[c - f->first].xAdvance;
+    }
+    return w;
+}
+
+/* a small label in grey followed by its value in colour; returns the next
+ * x. The label is left out when both do not fit, the value is clipped. */
+static uint16_t labelValue(uint16_t x, uint16_t y, const char *label, const char *value,
+                           uint16_t vc, uint16_t bg)
+{
+    const GFXfont *fl = &UbuntuRegular6pt7b, *fv = &UbuntuRegular9pt7b;
+    const uint16_t xMax = PANEL_W - 4;
+    uint16_t wl = textW(fl, label), wv = textW(fv, value);
+    if(x >= xMax) return x;
+    if((uint32_t) x + wl + 3 + wv <= xMax)
+    {
+        drawText(x, (uint16_t) (y + 4), wl, 12, fl, 9, label, C_LABEL, bg);
+        x = (uint16_t) (x + wl + 3);
+    }
+    if((uint32_t) x + wv > xMax) wv = (uint16_t) (xMax - x);
+    drawText(x, y, wv, 16, fv, 13, value, vc, bg);
+    return (uint16_t) (x + wv + 8);
+}
+
+/* a parallelogram leaning to the right: w wide, h rows, top shifted by lean */
+static void slant(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t lean, uint16_t c)
+{
+    for(uint16_t r = 0; r < h; r++)
+        fill((uint16_t) (x + (lean * (h - 1 - r)) / (h - 1)), (uint16_t) (y + r), w, 1, c);
+}
+
+/* status bar: slanted "VFO A" tab, RX / TX / STBY, battery gauge */
+static void drawBar(void)
+{
+    static const char *const st[] = { "STBY", "RX", "TX" };
+    static const uint16_t    sc[] = { C_DIM, C_GREEN, C_TX };
+    uint8_t k = (panel.status < 3) ? panel.status : 0;
+    char s[24];
+
+    fill(0, 0, PANEL_W, BAR_H, C_BG);
+
+    /* tab: cyan plate with a slanted end, dark text */
+    fill(0, 2, 74, 20, C_CYAN);
+    for(uint16_t r = 0; r < 20; r++)
+        fill(74, (uint16_t) (2 + r), (uint16_t) ((19 - r) / 2 + 1), 1, C_CYAN);
+    snprintf(s, sizeof(s), "VFO %c", 'A' + panel.active);
+    drawText(4, 3, 68, 18, &UbuntuRegular12pt7b, 16, s, C_BG, C_CYAN);
+
+    /* state, with its lamp */
+    fill(92, 9, 6, 6, sc[k]);
+    drawText(101, 4, 44, 16, &UbuntuRegular9pt7b, 13, st[k], sc[k], C_BG);
+
+    /* battery: voltage, then a gauge of five cells */
+    snprintf(s, sizeof(s), "%u.%uV", (unsigned) (panel.vbat / 1000),
+             (unsigned) ((panel.vbat % 1000) / 100));
+    drawText(146, 4, 44, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, C_BG);
+    uint16_t gc = (panel.charge < 15) ? C_TX : C_GREEN;
+    fill(194, 6, 40, 1, C_LABEL); fill(194, 17, 40, 1, C_LABEL);
+    fill(194, 6, 1, 12, C_LABEL); fill(233, 6, 1, 12, C_LABEL);
+    fill(234, 9, 3, 6, C_LABEL);
+    uint8_t cells = (uint8_t) ((panel.charge + 10) / 20);
+    for(uint8_t i = 0; i < 5; i++)
+        fill((uint16_t) (196 + i * 7 + (i ? 1 : 0)), 8, 6, 8, (i < cells) ? gc : C_LINE);
+
+    /* double rule: cyan, then a short magenta accent */
+    fill(0, BAR_H, PANEL_W, 1, C_CYAN);
+    fill(0, BAR_H + 1, 84, 1, C_MAGENTA);
+}
+
+/*
+ * Block of a VFO, 97 rows and a separator:
+ *   rows  4..41  letter plate and frequency: MHz.kHz in 24 pt, the last two
+ *                digits (10 Hz) in 12 pt
+ *   row  43      a graduated rule under the frequency (VFO in use)
+ *   rows 46..61  VFO in use: STEP, SQL, BW; others: mode, bandwidth, shift
+ *   rows 62..77  VFO in use: mode, shift, power, memory; others: memory;
+ *                on the right "APRS" for the VFO of the second receiver
+ *   rows 79..85  VFO in use: S-meter, 22 slanted segments
+ *   rows 87..96  VFO in use: audio spectrum when it is on
+ */
+#define METER_X   16
+#define METER_Y   79
+#define METER_H   7
+#define SPEC_X    18
+#define SPEC_Y    87                    /* from the top of the block */
+#define SPEC_H    10
+#define SPEC_P    4                     /* bar pitch: 3 lit, 1 gap */
+
+static uint16_t meterColor(uint8_t i)
+{
+    if(i < 6)  return C_CYAN;
+    if(i < 11) return C_GREEN;
+    if(i < 16) return 0xFFE0;
+    if(i < 19) return 0xFD20;
+    return C_TX;
+}
+
+/* S-meter of the VFO in use; from..to: only the segments that changed */
+static void drawMeter(uint8_t lit, uint8_t from, uint8_t to)
+{
+    uint16_t y = (uint16_t) (VFO_Y0 + panel.active * VFO_ROW_H + METER_Y);
+    for(uint8_t i = from; i < to; i++)
+    {
+        uint16_t c = meterColor(i);
+        if(i >= lit) c = (uint16_t) ((c >> 2) & 0x39E7);      /* unlit: dim */
+        /* the slanted segment sits on the block colour: its slot is wiped
+         * first only where the lean leaves gaps, which are constant */
+        slant((uint16_t) (METER_X + i * 9), y, 6, METER_H, 3, c);
+    }
+}
+
+/* level of the VFO in use in dBm, right of its second line */
+static int16_t   shownDbm = 0x7FFF;
+static long long dbmAt    = 0;
+static bool      dbmOn    = false;
+
+static void drawDbm(void)
+{
+    uint16_t y = (uint16_t) (VFO_Y0 + panel.active * VFO_ROW_H + 62);
+    char t[12];
+    dbmOn    = (panel.status != 0);
+    shownDbm = panel.rssi;
+    dbmAt    = getTick();
+    if(!dbmOn)
+    {
+        fill(154, y, 82, 16, C_ROW);
+        return;
+    }
+    snprintf(t, sizeof(t), "%d dBm", (int) panel.rssi);
+    /* against the right edge of a fixed box ("-127 dBm" is 80 pixels wide:
+     * in a 70 pixel box the m was cut), the rest of the box in background */
+    uint16_t w = textW(&UbuntuRegular9pt7b, t);
+    if(w > 82) w = 82;
+    fill(154, y, (uint16_t) (82 - w), 16, C_ROW);
+    drawText((uint16_t) (236 - w), y, w, 16, &UbuntuRegular9pt7b, 13, t,
+             (panel.status == 2) ? C_TX : C_GREEN, C_ROW);
+    shownDbm = panel.rssi;
+    dbmAt    = getTick();
+}
+
+static void drawSpectrum(void)
+{
+    uint8_t  bars[AFSPEC_BARS], peaks[AFSPEC_BARS];
+    uint16_t hz;
+    bool     live = afspec_get(bars, peaks, &hz);
+    uint16_t y0   = (uint16_t) (VFO_Y0 + panel.active * VFO_ROW_H + SPEC_Y);
+
+    window(SPEC_X, y0, (uint16_t) (SPEC_X + AFSPEC_BARS * SPEC_P - 1),
+           (uint16_t) (y0 + SPEC_H - 1));
+    for(uint16_t r = 0; r < SPEC_H; r++)
+    {
+        uint16_t lvl = (uint16_t) (SPEC_H - r);
+        for(uint8_t b = 0; b < AFSPEC_BARS; b++)
+        {
+            uint16_t h  = live ? (uint16_t) ((bars[b]  * SPEC_H + 127) / 255) : 0;
+            uint16_t pk = live ? (uint16_t) ((peaks[b] * SPEC_H + 127) / 255) : 0;
+            uint16_t c  = C_ROW;
+            if(lvl <= h)                 c = (lvl > 7) ? C_MAGENTA : ((lvl > 4) ? C_CYAN : 0x041F);
+            else if((lvl == pk) && pk)   c = C_TEXT;
+            else if(lvl == 1)            c = C_LINE;
+            pixel(c); pixel(c); pixel(c);
+            pixel(C_ROW);
+        }
+    }
+}
+
+/* frame with cut corners (top left, bottom right), 1 pixel thick */
+static void cutFrame(uint16_t y, uint16_t h, uint16_t c)
+{
+    const uint16_t k = 8, w = PANEL_W;
+    fill(k, y, (uint16_t) (w - k), 1, c);                           /* top    */
+    fill(0, (uint16_t) (y + h - 1), (uint16_t) (w - k), 1, c);      /* bottom */
+    fill(0, (uint16_t) (y + k), 1, (uint16_t) (h - k), c);          /* left   */
+    fill((uint16_t) (w - 1), y, 1, (uint16_t) (h - k), c);          /* right  */
+    for(uint16_t i = 0; i < k; i++)
+    {
+        fill((uint16_t) (k - i), (uint16_t) (y + i), 1, 1, c);
+        fill((uint16_t) (w - 1 - i), (uint16_t) (y + h - k + i), 1, 1, c);
+    }
+}
+
+static void drawVfo(uint8_t i)
+{
+    const rt950Vfo_t *v = &panel.vfo[i];
+    bool     act = (i == panel.active);
+    bool     tx  = act && (panel.status == 2);
+    uint16_t bg  = act ? C_ROW : C_BG;
+    uint16_t y   = (uint16_t) (VFO_Y0 + i * VFO_ROW_H);
+    uint16_t ac  = tx ? C_TX : C_CYAN;
+    char     s[32];
+
+    fill(0, y, PANEL_W, VFO_ROW_H, bg);
+    if(act)
+    {
+        cutFrame(y, VFO_ROW_H - 1, ac);
+        fill(0, (uint16_t) (y + 12), 3, 30, C_MAGENTA);              /* side accent */
+    }
+    else
+    {
+        fill(0, (uint16_t) (y + VFO_ROW_H - 1), PANEL_W, 1, C_LINE);
+        fill(0, (uint16_t) (y + 12), 2, 30, C_LINE);
+    }
+
+    /* letter: a plate for the VFO in use, an outline for the others */
+    s[0] = (char) ('A' + i);
+    s[1] = '\0';
+    if(act)
+    {
+        fill(6, (uint16_t) (y + 10), 22, 30, ac);
+        drawText(8, (uint16_t) (y + 12), 18, 26, &UbuntuRegular16pt7b, 23, s, C_BG, ac);
+    }
+    else
+    {
+        fill(6, (uint16_t) (y + 10), 22, 1, C_DIM); fill(6, (uint16_t) (y + 39), 22, 1, C_DIM);
+        fill(6, (uint16_t) (y + 10), 1, 30, C_DIM); fill(27, (uint16_t) (y + 10), 1, 30, C_DIM);
+        drawText(8, (uint16_t) (y + 12), 18, 26, &UbuntuRegular16pt7b, 23, s, C_DIM, bg);
+    }
+
+    /* frequency: 145.500 large, then 00 small */
+    uint32_t mhz = v->rxHz / 1000000u, khz = (v->rxHz % 1000000u) / 1000u;
+    uint32_t sub = (v->rxHz % 1000u) / 10u;
+    snprintf(s, sizeof(s), "%lu.%03lu", (unsigned long) mhz, (unsigned long) khz);
+    uint16_t w = drawText(34, (uint16_t) (y + 4), 174, 38, &UbuntuRegular24pt7b, 35, s,
+                          act ? C_FREQ : C_LABEL, bg);
+    snprintf(s, sizeof(s), "%02lu", (unsigned long) sub);
+    drawText((uint16_t) (36 + w), (uint16_t) (y + 20), 28, 22, &UbuntuRegular12pt7b, 19, s,
+             act ? C_FREQ2 : C_DIM, bg);
+
+    /* graduated rule under the frequency */
+    if(act)
+    {
+        fill(34, (uint16_t) (y + 43), 200, 1, C_LINE);
+        for(uint16_t t = 0; t <= 200; t += 10)
+            fill((uint16_t) (34 + t), (uint16_t) (y + 43 - ((t % 50) ? 1 : 3)), 1,
+                 (uint16_t) ((t % 50) ? 2 : 4), (t % 50) ? C_LINE : ac);
+    }
+
+    static const char *modes[] = { "FM", "AM", "DISC", "DEC" };
+    const char *m = (v->mode < 4) ? modes[v->mode] : "FM";
+    char sh[12] = "";
+    if(v->txOffHz != 0)
+    {
+        uint32_t o = (uint32_t) ((v->txOffHz < 0) ? -v->txOffHz : v->txOffHz);
+        snprintf(sh, sizeof(sh), "%c%lu.%03lu", (v->txOffHz > 0) ? '+' : '-',
+                 (unsigned long) (o / 1000000u), (unsigned long) ((o % 1000000u) / 1000u));
+    }
+    char mem[20];
+    if(v->mr) snprintf(mem, sizeof(mem), "M%u %s", (unsigned) v->chan, v->name);
+    else      snprintf(mem, sizeof(mem), "VFO");
+
+    if(act)
+    {
+        uint16_t x = 16;
+        if(panel.stepHz % 1000u)
+            snprintf(s, sizeof(s), "%lu.%luK", (unsigned long) (panel.stepHz / 1000u),
+                     (unsigned long) ((panel.stepHz % 1000u) / 100u));
+        else
+            snprintf(s, sizeof(s), "%luK", (unsigned long) (panel.stepHz / 1000u));
+        x = labelValue(x, (uint16_t) (y + 46), "STEP", s, C_AMBER, bg);
+        snprintf(s, sizeof(s), "%u", (unsigned) panel.sql);
+        x = labelValue(x, (uint16_t) (y + 46), "SQL", s, C_CYAN, bg);
+        x = labelValue(x, (uint16_t) (y + 46), "BW", v->wide ? "25K" : "12.5K", C_VIOLET, bg);
+        s[0] = v->pwr; s[1] = '\0';
+        labelValue(x, (uint16_t) (y + 46), "PWR", s, C_AMBER, bg);
+
+        x = 16;
+        snprintf(s, sizeof(s), "%s %s", m, sh);
+        w = textW(&UbuntuRegular9pt7b, s);
+        drawText(x, (uint16_t) (y + 62), w, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, bg);
+        x = (uint16_t) (x + w + 8);
+        uint16_t lim = 152;                 /* the level in dBm sits right of it */
+        if(x < lim)
+            drawText(x, (uint16_t) (y + 62), (uint16_t) (lim - x), 16, &UbuntuRegular9pt7b, 13,
+                     mem, C_CYAN, bg);
+    }
+    else
+    {
+        snprintf(s, sizeof(s), "%s  %s  %s", m, v->wide ? "25K" : "12.5K", sh);
+        drawText(16, (uint16_t) (y + 46), 218, 16, &UbuntuRegular9pt7b, 13, s, C_DIM, bg);
+        drawText(16, (uint16_t) (y + 62), 166, 16, &UbuntuRegular9pt7b, 13, mem, C_DIM, bg);
+    }
+
+    /* the VFO of the second receiver: a magenta plate while it receives;
+     * on the VFO in use (its second line ends with the level) a small mark
+     * in the top right corner */
+    if(v->aprs && !act)
+    {
+        bool on = panel.dual;
+        uint16_t pc = on ? C_MAGENTA : C_LINE;
+        fill(186, (uint16_t) (y + 62), 50, 15, pc);
+        drawText(190, (uint16_t) (y + 63), 44, 13, &UbuntuRegular9pt7b, 11, "APRS",
+                 on ? C_TEXT : C_DIM, pc);
+    }
+    if(v->aprs && act)
+        drawText(208, (uint16_t) (y + 4), 29, 12, &UbuntuRegular6pt7b, 9, "APRS", C_MAGENTA, bg);
+
+    if(!act) return;
+
+    drawDbm();
+
+    drawMeter(meterLit(), 0, METER_N);
+    shownMeter = meterLit();
+    if(panel.spectrum && !tx) drawSpectrum();
+}
+
+/* ------------------------------------------------------------------------
+ * APRS station sheet, full screen
+ * --------------------------------------------------------------------- */
+
+static rt950Pop_t pop;
+static uint32_t   shownPop;
+static uint8_t    shownLeft;
+
+/* The sheet is filled in place by the user interface: no second copy (RAM
+ * is as short as on the RD-55: 1 KB more and the heap overflowed at boot,
+ * 2026-12-05) */
+rt950Pop_t *rt950_popBuf(void)
+{
+    return &pop;
+}
+
+#define POP_HDR_Y   27
+#define POP_HDR_H   58
+#define C_NAVY      0x000C
+
+/* sine of 0..90 degrees every 5 degrees, x1024 */
+static const uint16_t sin5[19] = { 0, 89, 178, 265, 350, 433, 512, 587, 658, 724,
+                                   784, 839, 887, 928, 962, 989, 1008, 1020, 1024 };
+
+static int32_t isin(int32_t deg)            /* x1024 */
+{
+    deg %= 360;
+    if(deg < 0) deg += 360;
+    int32_t sgn = 1;
+    if(deg >= 180) { deg -= 180; sgn = -1; }
+    if(deg > 90) deg = 180 - deg;
+    int32_t i = deg / 5, r = deg % 5;
+    int32_t v = sin5[i] + ((i < 18) ? ((sin5[i + 1] - sin5[i]) * r) / 5 : 0);
+    return sgn * v;
+}
+
+static void dot(int16_t x, int16_t y, uint16_t t, uint16_t c)
+{
+    if((x < 0) || (y < 0) || (x + t > PANEL_W) || (y + t > PANEL_H)) return;
+    fill((uint16_t) x, (uint16_t) y, t, t, c);
+}
+
+/* a line, t pixels thick */
+static void line(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t t, uint16_t c)
+{
+    int16_t dx = (x1 > x0) ? (x1 - x0) : (x0 - x1), sx = (x0 < x1) ? 1 : -1;
+    int16_t dy = (y1 > y0) ? (y0 - y1) : (y1 - y0), sy = (y0 < y1) ? 1 : -1;
+    int16_t err = (int16_t) (dx + dy);
+    while(1)
+    {
+        dot((int16_t) (x0 - t / 2), (int16_t) (y0 - t / 2), t, c);
+        if((x0 == x1) && (y0 == y1)) break;
+        int16_t e2 = (int16_t) (2 * err);
+        if(e2 >= dy) { err = (int16_t) (err + dy); x0 = (int16_t) (x0 + sx); }
+        if(e2 <= dx) { err = (int16_t) (err + dx); y0 = (int16_t) (y0 + sy); }
+    }
+}
+
+/*
+ * Compass: where the station is from here. A ring with a mark every 30
+ * degrees, longer on the four points, N in amber on top, and a needle from
+ * the centre towards the bearing with an arrow head.
+ */
+static void drawCompass(int16_t cx, int16_t cy, int16_t r, uint16_t brg)
+{
+    for(int32_t a = 0; a < 360; a += 3)
+        dot((int16_t) (cx + (r * isin(a)) / 1024), (int16_t) (cy - (r * isin(a + 90)) / 1024), 1, C_LABEL);
+    for(int32_t a = 0; a < 360; a += 30)
+    {
+        int16_t in = (a % 90) ? (int16_t) (r - 4) : (int16_t) (r - 8);
+        line((int16_t) (cx + (in * isin(a)) / 1024), (int16_t) (cy - (in * isin(a + 90)) / 1024),
+             (int16_t) (cx + (r * isin(a)) / 1024),  (int16_t) (cy - (r * isin(a + 90)) / 1024),
+             1, (a == 0) ? C_AMBER : C_CYAN);
+    }
+    drawText((uint16_t) (cx - 4), (uint16_t) (cy - r - 13), 9, 12, &UbuntuRegular6pt7b, 10, "N",
+             C_AMBER, C_BG);
+
+    /* needle and its head */
+    int16_t n  = (int16_t) (r - 7);
+    int16_t tx = (int16_t) (cx + (n * isin(brg)) / 1024), ty = (int16_t) (cy - (n * isin(brg + 90)) / 1024);
+    line(cx, cy, tx, ty, 3, C_MAGENTA);
+    for(int32_t d = -150; d <= 150; d += 300)
+    {
+        int16_t hx = (int16_t) (tx + (9 * isin(brg + d)) / 1024);
+        int16_t hy = (int16_t) (ty - (9 * isin(brg + d + 90)) / 1024);
+        line(tx, ty, hx, hy, 3, C_MAGENTA);
+    }
+    dot((int16_t) (cx - 2), (int16_t) (cy - 2), 5, C_TEXT);
+}
+
+/* bearing and distance from here, and the compass: rows 226 to 295 */
+static void drawGeo(uint16_t brg, uint32_t dist_m)
+{
+    char s[24];
+    fill(8, 226, 140, 1, C_LINE);
+    drawText(8, 240, 30, 12, &UbuntuRegular6pt7b, 9, "CAP", C_LABEL, C_BG);
+    snprintf(s, sizeof(s), "%03u", (unsigned) brg);
+    drawText(40, 234, 60, 24, &UbuntuRegular12pt7b, 18, s, C_MAGENTA, C_BG);
+    drawText(8, 270, 30, 12, &UbuntuRegular6pt7b, 9, "DIST", C_LABEL, C_BG);
+    if(dist_m >= 100000u)
+        snprintf(s, sizeof(s), "%lu km", (unsigned long) (dist_m / 1000u));
+    else if(dist_m >= 1000u)
+        snprintf(s, sizeof(s), "%lu.%lu km", (unsigned long) (dist_m / 1000u),
+                 (unsigned long) ((dist_m % 1000u) / 100u));
+    else
+        snprintf(s, sizeof(s), "%lu m", (unsigned long) dist_m);
+    drawText(40, 264, 110, 24, &UbuntuRegular12pt7b, 18, s, C_CYAN, C_BG);
+    drawCompass(196, 262, 32, brg);
+}
+
+/*
+ * Text at the left of a box, in the largest of the fonts that holds it whole
+ * (16, 12, 9 then 6 points, from "first"): a long callsign or a long line of
+ * the station sheet was cut at the edge of its box (user, 2026-12-05).
+ */
+static void fitText(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t first,
+                    const char *t, uint16_t fg, uint16_t bg)
+{
+    static const GFXfont *const f[4] = { &UbuntuRegular16pt7b, &UbuntuRegular12pt7b,
+                                         &UbuntuRegular9pt7b, &UbuntuRegular6pt7b };
+    static const uint8_t asc[4] = { 23, 17, 13, 9 };
+    uint8_t i = first;
+    while((i < 3) && (textW(f[i], t) > w)) i++;
+    drawText(x, y, w, h, f[i], (int16_t) ((h + asc[i]) / 2), t, fg, bg);
+}
+
+/* countdown: slanted segments emptying, magenta to cyan */
+static void popCountdown(uint8_t from, uint8_t to)
+{
+    for(uint8_t i = from; i < to; i++)
+    {
+        uint16_t c = (i < 8) ? C_MAGENTA : C_CYAN;
+        if(i >= pop.left) c = C_LINE;
+        slant((uint16_t) (8 + i * 9), 304, 6, 8, 3, c);
+    }
+}
+
+/* fb: the RD-55 screen with its own pop-up, from which the symbol of the
+ * station is taken (rows 28..49, columns 7..28), each pixel doubled */
+static void drawPopup(bool full, const uint8_t *fb)
+{
+    uint8_t  left = pop.left;
+    pop.left = 0;
+    uint32_t sig = fnv(2166136261u, &pop, sizeof(pop));
+    pop.left = left;
+
+    if(full || (sig != shownPop))
+    {
+        char s[40];
+        shownPop = sig;
+        drawBar();
+        shownBar = barSig();
+
+        /* header: navy plate, magenta frame with cut corners */
+        fill(0, POP_HDR_Y, PANEL_W, POP_HDR_H, C_NAVY);
+        cutFrame(POP_HDR_Y, POP_HDR_H, C_MAGENTA);
+
+        /* symbol of the station, from the RD-55 screen, x2 */
+        uint16_t ibg = fbPalette[fb[30 * CONFIG_SCREEN_WIDTH + 4]];
+        window(8, POP_HDR_Y + 7, 8 + 43, POP_HDR_Y + 7 + 43);
+        for(uint16_t r = 0; r < 44; r++)
+            for(uint16_t c = 0; c < 44; c++)
+            {
+                uint16_t v = fbPalette[fb[(28 + r / 2) * CONFIG_SCREEN_WIDTH + 7 + c / 2]];
+                pixel((v == ibg) ? C_NAVY : v);
+            }
+
+        /* callsign, frame type, repeats, level: the count and the level
+         * first, the callsign and the type get what is left of their line */
+        uint16_t xc = 234, xk = 234;
+        if(pop.count > 1)
+        {
+            snprintf(s, sizeof(s), "x%u", (unsigned) pop.count);
+            uint16_t w = textW(&UbuntuRegular12pt7b, s);
+            xc = (uint16_t) (234 - w);
+            drawText(xc, POP_HDR_Y + 8, w, 20, &UbuntuRegular12pt7b, 17, s, C_AMBER, C_NAVY);
+            xc = (uint16_t) (xc - 6);
+        }
+        if(pop.rssi != 0)
+        {
+            snprintf(s, sizeof(s), "%d dBm", (int) pop.rssi);
+            uint16_t w = textW(&UbuntuRegular9pt7b, s);
+            xk = (uint16_t) (234 - w);
+            drawText(xk, POP_HDR_Y + 36, w, 16, &UbuntuRegular9pt7b, 13, s, C_GREEN, C_NAVY);
+            xk = (uint16_t) (xk - 6);
+        }
+        fitText(58, POP_HDR_Y + 4, (uint16_t) (xc - 58), 30, 0, pop.call, C_TEXT, C_NAVY);
+        fitText(58, POP_HDR_Y + 36, (uint16_t) (xk - 58), 16, 2, pop.kind, C_MAGENTA, C_NAVY);
+
+        /* details: six lines when the bottom shows where the station is */
+        fill(0, POP_HDR_Y + POP_HDR_H, PANEL_W, (uint16_t) (PANEL_H - POP_HDR_Y - POP_HDR_H), C_BG);
+        uint16_t y = POP_HDR_Y + POP_HDR_H + 8;
+        uint8_t  maxl = pop.hasGeo ? 6 : RT950_POP_LINES;
+        for(uint8_t i = 0; (i < pop.nlines) && (i < maxl); i++, y = (uint16_t) (y + 22))
+            fitText(8, y, 228, 20, 1, pop.line[i], pop.color[i], C_BG);
+
+        /* bearing and distance from here, and the compass */
+        if(pop.hasGeo)
+        {
+            drawGeo(pop.brg, pop.dist_m);
+        }
+
+        fill(0, 296, PANEL_W, 1, C_LINE);
+        drawText(160, 302, 78, 14, &UbuntuRegular6pt7b, 10, "MENU: LIST", C_LABEL, C_BG);
+        popCountdown(0, 16);
+        shownLeft = pop.left;
+    }
+    else if(pop.left != shownLeft)
+    {
+        uint8_t lo = (pop.left < shownLeft) ? pop.left : shownLeft;
+        uint8_t hi = (pop.left < shownLeft) ? shownLeft : pop.left;
+        popCountdown(lo, hi);
+        shownLeft = pop.left;
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * Tiles of the menus, at the panel resolution
+ * --------------------------------------------------------------------- */
+
+rt950Tile_t rt950_tiles[6];
+static uint32_t shownTile[6];
+
+/* text centred in a box, in 9 pt, or 6 pt when it is too wide */
+static void textCentred(uint16_t x, uint16_t y, uint16_t w, const char *t,
+                        uint16_t fg, uint16_t bg)
+{
+    const GFXfont *f = &UbuntuRegular9pt7b;
+    int16_t base = 13;
+    uint16_t tw = textW(f, t);
+    if(tw > w) { f = &UbuntuRegular6pt7b; base = 11; tw = textW(f, t); }
+    fill(x, y, w, 16, bg);
+    if(tw > w) tw = w;
+    drawText((uint16_t) (x + (w - tw) / 2), y, tw, 16, f, base, t, fg, bg);
+}
+
+static void drawTile(uint8_t i, uint16_t gridBg)
+{
+    const rt950Tile_t *t = &rt950_tiles[i];
+    uint16_t x = (uint16_t) ((i % 3) * G_PW), y = (uint16_t) (G_TOP + (i / 3) * G_PH);
+
+    fill(x, y, G_PW, G_PH, gridBg);
+    if(!t->used) return;
+
+    uint16_t bg = gridBg;
+    if(t->sel)
+    {
+        /* selected: tinted plate in a frame with cut corners */
+        bg = t->cf;
+        fill((uint16_t) (x + 3), (uint16_t) (y + 12), G_PW - 6, 120, bg);
+        fill((uint16_t) (x + 9), (uint16_t) (y + 12), G_PW - 12, 1, t->cp);
+        fill((uint16_t) (x + 3), (uint16_t) (y + 131), G_PW - 12, 1, t->cp);
+        fill((uint16_t) (x + 3), (uint16_t) (y + 18), 1, 114, t->cp);
+        fill((uint16_t) (x + G_PW - 4), (uint16_t) (y + 12), 1, 114, t->cp);
+        for(uint16_t k = 0; k < 6; k++)
+        {
+            fill((uint16_t) (x + 3 + 6 - k), (uint16_t) (y + 12 + k), 1, 1, t->cp);
+            fill((uint16_t) (x + G_PW - 4 - k), (uint16_t) (y + 126 + k), 1, 1, t->cp);
+            /* the cut corners take the colour of the grid */
+            fill((uint16_t) (x + 3), (uint16_t) (y + 12 + k), (uint16_t) (6 - k), 1, gridBg);
+            fill((uint16_t) (x + G_PW - 3 - k), (uint16_t) (y + 126 + k), k, 1, gridBg);
+        }
+    }
+
+    /* icon: 24 x 24, each dot doubled */
+    if((t->a != NULL) && (t->b != NULL))
+    {
+        uint16_t ix = (uint16_t) (x + (G_PW - 48) / 2), iy = (uint16_t) (y + 22);
+        window(ix, iy, (uint16_t) (ix + 47), (uint16_t) (iy + 47));
+        for(uint16_t r = 0; r < 48; r++)
+        {
+            uint32_t ra = t->a[r / 2], rb = t->b[r / 2];
+            for(uint16_t c = 0; c < 48; c++)
+            {
+                uint32_t bit = 1u << (23 - c / 2);
+                pixel((rb & bit) ? t->cb : ((ra & bit) ? t->ca : bg));
+            }
+        }
+    }
+
+    textCentred((uint16_t) (x + 5), (uint16_t) (y + 80), G_PW - 10, t->label, t->cl, bg);
+    if(t->value[0] != '\0')
+        textCentred((uint16_t) (x + 5), (uint16_t) (y + 102), G_PW - 10, t->value, t->cv, bg);
+}
+
+static void drawTiles(bool full, uint16_t gridBg)
+{
+    for(uint8_t i = 0; i < 6; i++)
+    {
+        uint32_t sig = fnv(2166136261u, &rt950_tiles[i], sizeof(rt950Tile_t));
+        if(full || (sig != shownTile[i]))
+        {
+            drawTile(i, gridBg);
+            shownTile[i] = sig;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * SARSAT screen, full screen
+ * --------------------------------------------------------------------- */
+
+static rt950Sar_t sar;
+static uint32_t   shownSar, shownLvl;
+static sarsat_report_t *sarRep = NULL;
+
+void rt950_sarSet(const rt950Sar_t *s)
+{
+    sar = *s;
+}
+
+static void centred(uint16_t y, uint16_t h, const GFXfont *f, int16_t base, const char *t,
+                    uint16_t fg, uint16_t bg)
+{
+    uint16_t w = textW(f, t);
+    if(w > PANEL_W - 4) w = PANEL_W - 4;
+    fill(0, y, PANEL_W, h, bg);
+    drawText((uint16_t) ((PANEL_W - w) / 2), y, w, h, f, base, t, fg, bg);
+}
+
+/* a horizontal meter: value of max, in a dim track */
+static void meter(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t v, uint32_t max,
+                  uint16_t c)
+{
+    if(v > max) v = max;
+    uint16_t len = (uint16_t) ((v * w) / max);
+    fill(x, y, len, h, c);
+    fill((uint16_t) (x + len), y, (uint16_t) (w - len), h, C_LINE);
+}
+
+static uint16_t sarLineColor(const char *t, uint8_t idx)
+{
+    if(idx == 0)                        return C_AMBER;
+    if(strncmp(t, "ID ", 3) == 0)       return C_TEXT;
+    if(strncmp(t, "BCH", 3) == 0)       return 0xFD20;
+    if(strncmp(t, "Lat", 3) == 0)       return C_GREEN;
+    if(strncmp(t, "Lon", 3) == 0)       return C_GREEN;
+    if(strncmp(t, "base", 4) == 0)      return C_GREEN;
+    if(strncmp(t, "Position", 8) == 0)  return 0xFD20;
+    if(strncmp(t, "Country", 7) == 0)   return C_CYAN;
+    return C_TEXT;
+}
+
+#define SAR_BODY_Y 32
+#define SAR_HINT_Y 300
+
+static void sarHint(const char *t)
+{
+    fill(0, SAR_HINT_Y, PANEL_W, 1, C_LINE);
+    fill(0, SAR_HINT_Y + 1, PANEL_W, PANEL_H - SAR_HINT_Y - 1, C_BG);
+    drawText(6, SAR_HINT_Y + 3, 230, 14, &UbuntuRegular6pt7b, 10, t, C_LABEL, C_BG);
+}
+
+static void drawSarsat(bool full)
+{
+    /* the report: too large for the UI stack, and RAM is too short to keep
+     * it for good; taken from the heap while this screen is shown (the audio
+     * spectrum has given its buffers back in a decoder mode) */
+    if(sarRep == NULL) sarRep = (sarsat_report_t *) malloc(sizeof(sarsat_report_t));
+    if(sarRep == NULL) return;
+    #define rep (*sarRep)
+    static const char *const verdict[5] =
+    {
+        "OK reglage correct", "ECRETAGE: baisser gain", "polarisation ADC",
+        "fort: risque ecretage", "trop faible: monter gain",
+    };
+    char s[48];
+    sarsat_getReport(&rep);
+    const sarsat_level_t *l = &rep.level;
+
+    /* everything but the audio level, which has its own drawing */
+    uint32_t sig = fnv(2166136261u, &sar, sizeof(sar));
+    sig = fnv(sig, &rep.seq, sizeof(rep.seq));
+    sig = fnv(sig, &rep.nDecoded, sizeof(rep.nDecoded));
+    /* the burst counters move all the time on noise: they have their own
+     * line, the screen is not drawn again for them (it was, and the redraw
+     * was seen sweeping the screen, 2026-12-05) */
+    uint32_t cnt = rep.nBchFail * 65537u + rep.nNoSync;
+    static uint32_t shownCnt;
+    sig ^= (uint32_t) rep.nLines | ((uint32_t) rep.active << 8) | ((uint32_t) rep.noMemory << 9);
+
+    bool listen = !sar.fin && !rep.noMemory && rep.active && (sar.view == 0) && (rep.nLines == 0);
+    bool level  = !sar.fin && !rep.noMemory && rep.active && (sar.view == 1);
+
+    if(full || (sig != shownSar))
+    {
+        shownSar = sig;
+        shownLvl = 0xFFFFFFFFu;
+
+        /* title band, amber; a plain bright band while a beacon comes in */
+        uint16_t tb = sar.flash ? C_AMBER : 0x4A00, tf = sar.flash ? C_BG : 0xFE8A;
+        fill(0, 0, PANEL_W, 28, tb);
+        fill(0, 28, PANEL_W, 1, C_AMBER);
+        if(sar.fin)
+        {
+            char d[6];
+            for(uint8_t i = 0; i < 6; i++)
+                d[i] = (i < sar.ndig) ? (char) ('0' + sar.dig[i]) : '-';
+            snprintf(s, sizeof(s), "FREQ %c%c%c.%c%c%c", d[0], d[1], d[2], d[3], d[4], d[5]);
+        }
+        else
+        {
+            uint32_t khz = sar.rxHz / 1000u;
+            if(khz == 406025u) snprintf(s, sizeof(s), "SARSAT 406");
+            else snprintf(s, sizeof(s), "SAR %lu.%03lu", (unsigned long) (khz / 1000u),
+                          (unsigned long) (khz % 1000u));
+        }
+        drawText(6, 3, 160, 22, &UbuntuRegular12pt7b, 18, s, tf, tb);
+        if(rep.nDecoded > 0)
+        {
+            snprintf(s, sizeof(s), "#%lu", (unsigned long) rep.nDecoded);
+            uint16_t w = textW(&UbuntuRegular9pt7b, s);
+            drawText((uint16_t) (234 - w), 6, w, 16, &UbuntuRegular9pt7b, 13, s, tf, tb);
+        }
+
+        fill(0, 29, PANEL_W, SAR_HINT_Y - 29, C_BG);
+
+        if(sar.fin)
+        {
+            centred(120, 22, &UbuntuRegular12pt7b, 17, "Frequence MHz.kHz", C_TEXT, C_BG);
+            centred(150, 16, &UbuntuRegular9pt7b, 13, "400.000 - 480.000", C_LABEL, C_BG);
+            sarHint("0-9   MENU: valider   EXIT");
+        }
+        else if(rep.noMemory)
+        {
+            centred(140, 22, &UbuntuRegular12pt7b, 17, "Memoire insuffisante", C_TX, C_BG);
+            sarHint("EXIT: quitter");
+        }
+        else if(!rep.active)
+        {
+            centred(140, 22, &UbuntuRegular12pt7b, 17, "Demarrage capture...", C_AMBER, C_BG);
+            sarHint("EXIT: quitter");
+        }
+        else if(level)
+        {
+            drawText(8, 40, 110, 22, &UbuntuRegular12pt7b, 17, "NIVEAU", C_CYAN, C_BG);
+            drawText(130, 44, 108, 16, &UbuntuRegular9pt7b, 13, "viser le souffle", C_LABEL, C_BG);
+            drawText(8, 72, 34, 16, &UbuntuRegular9pt7b, 13, "rms", C_TEXT, C_BG);
+            drawText(8, 96, 34, 16, &UbuntuRegular9pt7b, 13, "pk", C_TEXT, C_BG);
+            snprintf(s, sizeof(s), "Gain %u/15", (unsigned) sar.gain);
+            drawText(8, 196, 120, 22, &UbuntuRegular12pt7b, 17, s, C_AMBER, C_BG);
+            meter(134, 202, 98, 10, sar.gain, 15, C_AMBER);
+            sarHint("5: texte   haut/bas: gain   EXIT");
+        }
+        else if(listen)
+        {
+            centred(70, 24, &UbuntuRegular12pt7b, 18, "En ecoute 406 MHz", C_TEXT, C_BG);
+            snprintf(s, sizeof(s), "%lu.%03lu MHz   gain %u", (unsigned long) (sar.rxHz / 1000000u),
+                     (unsigned long) ((sar.rxHz % 1000000u) / 1000u), (unsigned) sar.gain);
+            centred(104, 16, &UbuntuRegular9pt7b, 13, s, C_LABEL, C_BG);
+            drawText(8, 140, 34, 16, &UbuntuRegular9pt7b, 13, "rms", C_LABEL, C_BG);
+            shownCnt = 0;
+            sarHint("5: niveau   #: frequence   EXIT");
+        }
+        else
+        {
+            /* the decoded beacon: every line fits, 18 rows apart */
+            for(uint8_t i = 0; (i < rep.nLines) && (i < 14); i++)
+                drawText(6, (uint16_t) (SAR_BODY_Y + 4 + i * 18), 232, 18, &UbuntuRegular9pt7b, 14,
+                         rep.lines[i], sarLineColor(rep.lines[i], i), C_BG);
+            char lv[12] = "";
+            if(rep.rssi != 0) snprintf(lv, sizeof(lv), "%d dBm   ", (int) rep.rssi);
+            snprintf(s, sizeof(s), "%s%s5: niveau   EXIT", rep.repeat ? "repetition   " : "", lv);
+            sarHint(s);
+        }
+    }
+
+    /* the audio level moves all the time: only its meters and numbers */
+    if(listen || level)
+    {
+        uint32_t ls = fnv(2166136261u, l, sizeof(*l));
+        if(ls == shownLvl) return;
+        shownLvl = ls;
+        uint16_t vc = (l->verdict == SARSAT_LVL_OK) ? C_GREEN
+                    : (l->verdict == SARSAT_LVL_LOW) ? C_AMBER : C_TX;
+        if(listen)
+        {
+            meter(46, 143, 186, 10, l->rms, 4800, (l->verdict == SARSAT_LVL_OK) ? C_GREEN : C_AMBER);
+            if(cnt != shownCnt)
+            {
+                shownCnt = cnt;
+                snprintf(s, sizeof(s), "salves %lu  sans sync %lu  BCH KO %lu",
+                         (unsigned long) (rep.nNoSync + rep.nBchFail),
+                         (unsigned long) rep.nNoSync, (unsigned long) rep.nBchFail);
+                centred(176, 16, &UbuntuRegular9pt7b, 13, s, C_LABEL, C_BG);
+            }
+            return;
+        }
+        meter(46, 75, 140, 10, l->rms, 4800, vc);
+        snprintf(s, sizeof(s), "%u", (unsigned) l->rms);
+        drawText(190, 72, 48, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, C_BG);
+        meter(46, 99, 140, 10, l->peak, 32767, 0x041F);
+        snprintf(s, sizeof(s), "%u", (unsigned) l->peak);
+        drawText(190, 96, 48, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, C_BG);
+        snprintf(s, sizeof(s), "dc %u    clip %u%%", (unsigned) l->dc, (unsigned) l->clip_pct);
+        drawText(8, 122, 230, 16, &UbuntuRegular9pt7b, 13, s, (l->clip_pct > 0) ? C_TX : C_TEXT, C_BG);
+        snprintf(s, sizeof(s), "adc %u-%u   souffle %u", (unsigned) l->raw_min,
+                 (unsigned) l->raw_max, (unsigned) l->noise_rms);
+        drawText(8, 142, 230, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, C_BG);
+        snprintf(s, sizeof(s), "fenetre %u%%", (unsigned) l->quiet_pct);
+        drawText(8, 162, 230, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, C_BG);
+        uint8_t v = (l->verdict < 5) ? l->verdict : 0;
+        centred(236, 22, &UbuntuRegular12pt7b, 17, verdict[v], vc, C_BG);
+    }
+}
+
+#undef rep
+
+/* ------------------------------------------------------------------------
+ * Decoder screens and history, full screen
+ * --------------------------------------------------------------------- */
+
+static rt950Dec_t dec;
+static uint32_t   shownDec, shownDecStat, shownDecHint, shownDecLive;
+static int16_t    shownDecRssi;
+static long long  decRssiAt;
+static uint8_t    shownDecCar, shownSweep;
+
+rt950Dec_t *rt950_decBuf(void)
+{
+    return &dec;
+}
+
+#define DEC_HDR_Y   30
+#define DEC_HINT_Y  300
+#define DEC_BOT     297                 /* first row under the body */
+#define C_BAND      0x116C              /* title band of a card: dark navy */
+#define C_BANDW     0x80C3              /* the same for an alert: dark red */
+#define C_SHADE     0x10C8              /* every other line of a card      */
+
+static const GFXfont *const decFont = &UbuntuRegular9pt7b;
+#define DEC_LH      18                  /* a line of text: box and baseline */
+#define DEC_LB      14
+
+/* a piece of text at *px, clipped at xEnd; moves *px */
+static void seg(uint16_t *px, uint16_t xEnd, uint16_t y, const char *t, uint16_t c, uint16_t bg)
+{
+    if(*px >= xEnd) return;
+    uint16_t w = textW(decFont, t);
+    if(w > xEnd - *px) w = (uint16_t) (xEnd - *px);
+    drawText(*px, y, w, DEC_LH, decFont, DEC_LB, t, c, bg);
+    *px = (uint16_t) (*px + w);
+}
+
+/*
+ * A line of a card, as on the RD-55 (ui_decoder.c drawLine): the words
+ * without a digit are labels, in grey, the values keep the colour of their
+ * category; a label and its value alone make a table row, the value at the
+ * right edge; a position gets "lat" and "lon".
+ */
+static void decLine(uint16_t x, uint16_t y, uint16_t w, const char *text, uint16_t c,
+                    uint8_t fmt, uint16_t bg)
+{
+    typedef struct { const char *s; uint8_t n, gap; bool value; } tok_t;
+    tok_t tk[10];
+    uint8_t nt = 0;
+    char buf[28];
+
+    if(fmt != 0)
+    {
+        const char *p = text;
+        while((*p != '\0') && (nt < 10))
+        {
+            tok_t *t = &tk[nt];
+            t->s = p; t->n = 0; t->gap = 0; t->value = false;
+            while((*p != '\0') && (*p != ' '))
+            {
+                if((*p >= '0') && (*p <= '9')) t->value = true;
+                p++; t->n++;
+            }
+            while(*p == ' ') { p++; t->gap++; }
+            if(t->n > 0) nt++;
+        }
+        if(*p != '\0') fmt = 0;                     /* too many words */
+    }
+    if((fmt == 0) || (nt == 0))
+    {
+        drawText(x, y, w, DEC_LH, decFont, DEC_LB, text, c, bg);
+        return;
+    }
+
+    #define TOK(k) do { uint8_t n_ = tk[k].n; if(n_ > sizeof(buf) - 1) n_ = sizeof(buf) - 1; \
+                        memcpy(buf, tk[k].s, n_); buf[n_] = '\0'; } while(0)
+
+    bool isPos = (fmt == 2) && (nt == 2) && tk[0].value && tk[1].value;
+    if(!isPos && (nt == 2) && !tk[0].value && tk[1].value)
+    {
+        TOK(1);
+        uint16_t wv = textW(decFont, buf);
+        if(wv > w) wv = w;
+        drawText((uint16_t) (x + w - wv), y, wv, DEC_LH, decFont, DEC_LB, buf, c, bg);
+        TOK(0);
+        drawText(x, y, (uint16_t) (w - wv), DEC_LH, decFont, DEC_LB, buf, C_LABEL, bg);
+        return;
+    }
+
+    /* the colons after the labels only when the line still fits */
+    uint16_t wSp = textW(decFont, " "), wCol = textW(decFont, ":");
+    uint16_t need = 0;
+    for(uint8_t k = 0; k < nt; k++)
+    {
+        TOK(k);
+        need = (uint16_t) (need + textW(decFont, buf) + wSp * tk[k].gap);
+        if(isPos) need = (uint16_t) (need + textW(decFont, "lat") + wCol + wSp);
+        else if(!tk[k].value && (k + 1 < nt) && tk[k + 1].value) need = (uint16_t) (need + wCol);
+    }
+    bool colons = (need <= w);
+    if(isPos && !colons) isPos = false;
+
+    uint16_t px = x, xEnd = (uint16_t) (x + w);
+    for(uint8_t k = 0; k < nt; k++)
+    {
+        if(isPos)
+        {
+            seg(&px, xEnd, y, (k == 0) ? "lat" : "lon", C_LABEL, bg);
+            seg(&px, xEnd, y, ": ", C_LABEL, bg);
+        }
+        TOK(k);
+        seg(&px, xEnd, y, buf, tk[k].value ? c : C_LABEL, bg);
+        if(colons && !isPos && !tk[k].value && (k + 1 < nt) && tk[k + 1].value)
+            seg(&px, xEnd, y, ":", C_LABEL, bg);
+        for(uint8_t g = 0; g < tk[k].gap; g++) seg(&px, xEnd, y, " ", c, bg);
+    }
+    if(px < xEnd) fill(px, y, (uint16_t) (xEnd - px), DEC_LH, bg);
+    #undef TOK
+}
+
+/* text centred between x0 and x1, in the largest of two fonts that fits */
+static void decTitle(uint16_t x0, uint16_t x1, uint16_t y, uint16_t h, const char *t,
+                     uint16_t fg, uint16_t bg)
+{
+    const GFXfont *f = &UbuntuRegular12pt7b;
+    int16_t base = (int16_t) (h / 2 + 7);
+    uint16_t w = textW(f, t);
+    if(w > x1 - x0) { f = decFont; base = (int16_t) (h / 2 + 5); w = textW(f, t); }
+    if(w > x1 - x0) w = (uint16_t) (x1 - x0);
+    drawText((uint16_t) (x0 + (x1 - x0 - w) / 2), y, w, h, f, base, t, fg, bg);
+}
+
+/*
+ * The card of a frame from y0: title band, symbol of an APRS station (from
+ * the RD-55 screen, each dot doubled), the lines every "pitch" rows. Returns
+ * its height.
+ */
+static uint16_t decCard(uint16_t y0, uint16_t maxH, uint16_t pitch, bool shade, const uint8_t *fb)
+{
+    uint8_t  nl   = dec.nlines;
+    uint16_t band = shade ? 30 : 26;
+    uint16_t h    = (uint16_t) (band + 4 + ((nl > 1) ? (nl - 1) * pitch : 0) + 2);
+    if(dec.icon && (h < 52)) h = 52;
+    if(shade) h = maxH;
+    while((h > maxH) && (nl > 1)) { nl--; h = (uint16_t) (h - pitch); }
+
+    fill(2, y0, PANEL_W - 4, h, C_ROW);
+    uint16_t fc = dec.flash ? C_AMBER : C_LINE;
+    fill(2, y0, PANEL_W - 4, 1, fc);
+    fill(2, (uint16_t) (y0 + h - 1), PANEL_W - 4, 1, fc);
+    fill(2, y0, 1, h, fc);
+    fill(PANEL_W - 3, y0, 1, h, fc);
+
+    uint16_t tx = dec.icon ? 52 : 3;
+    uint16_t bc = dec.warn ? C_BANDW : C_BAND;
+    fill(tx, (uint16_t) (y0 + 1), (uint16_t) (PANEL_W - 3 - tx), band, bc);
+    if(dec.icon)
+    {
+        uint16_t ibg = fbPalette[fb[(dec.iconY + 2) * CONFIG_SCREEN_WIDTH + dec.iconX - 2]];
+        window(6, (uint16_t) (y0 + 4), 6 + 43, (uint16_t) (y0 + 4 + 43));
+        for(uint16_t r = 0; r < 44; r++)
+            for(uint16_t c = 0; c < 44; c++)
+            {
+                uint16_t v = fbPalette[fb[(dec.iconY + r / 2) * CONFIG_SCREEN_WIDTH + dec.iconX + c / 2]];
+                pixel((v == ibg) ? C_ROW : v);
+            }
+    }
+    uint16_t xr = PANEL_W - 6;
+    if(dec.count > 1)
+    {
+        char c[8];
+        snprintf(c, sizeof(c), "x%u", (unsigned) dec.count);
+        uint16_t w = textW(decFont, c);
+        xr = (uint16_t) (xr - w);
+        drawText(xr, (uint16_t) (y0 + 1 + (band - DEC_LH) / 2), w, DEC_LH, decFont, DEC_LB, c,
+                 C_AMBER, bc);
+        xr = (uint16_t) (xr - 4);
+    }
+    if(nl > 0) decTitle((uint16_t) (tx + 3), xr, (uint16_t) (y0 + 1), band, dec.line[0], C_TEXT, bc);
+
+    for(uint8_t i = 1; i < nl; i++)
+    {
+        uint16_t ly = (uint16_t) (y0 + band + 4 + (i - 1) * pitch);
+        uint16_t lx = (dec.icon && (ly < y0 + 50)) ? 54 : 8;
+        uint16_t bg = C_ROW;
+        if(shade && ((i & 1) == 0))
+        {
+            bg = C_SHADE;
+            fill(4, ly, PANEL_W - 8, pitch, bg);
+        }
+        decLine(lx, (uint16_t) (ly + (pitch - DEC_LH) / 2), (uint16_t) (PANEL_W - 8 - lx),
+                dec.line[i], dec.color[i], dec.fmt[i], bg);
+    }
+    return h;
+}
+
+static void decRssi(void)
+{
+    char s[12];
+    snprintf(s, sizeof(s), "%d dBm", (int) dec.live.rssi);
+    uint16_t w = textW(decFont, s);
+    if(w > 82) w = 82;
+    fill(152, DEC_HDR_Y + 4, (uint16_t) (82 - w), DEC_LH, C_BG);
+    drawText((uint16_t) (234 - w), DEC_HDR_Y + 4, w, DEC_LH, decFont, DEC_LB, s,
+             dec.live.carrier ? C_GREEN : C_TEXT, C_BG);
+    shownDecRssi = dec.live.rssi;
+    decRssiAt    = getTick();
+}
+
+static void decCarrier(void)
+{
+    fill(222, DEC_HDR_Y + 28, 12, 12, dec.live.carrier ? C_GREEN : C_LINE);
+    if(!dec.live.carrier) fill(224, DEC_HDR_Y + 30, 8, 8, C_BG);
+    shownDecCar = dec.live.carrier;
+}
+
+static void drawDecoder(bool full, const uint8_t *fb)
+{
+    char s[48];
+    uint32_t sig = fnv(2166136261u, &dec, offsetof(rt950Dec_t, status));
+    uint16_t top = dec.header ? 78 : 31;            /* first row of the body */
+
+    if(full || (sig != shownDec))
+    {
+        shownDec     = sig;
+        shownDecStat = shownDecHint = shownDecLive = 0xFFFFFFFFu;
+        shownSweep   = 0xFF;
+
+        /* title band in the colour of the mode */
+        uint16_t tb = dec.flash ? dec.accent : (uint16_t) ((dec.accent >> 2) & 0x39E7);
+        fill(0, 0, PANEL_W, 28, tb);
+        fill(0, 28, PANEL_W, 1, dec.accent);
+        drawText(6, 3, 228, 22, &UbuntuRegular12pt7b, 18, dec.title, dec.flash ? C_BG : C_TEXT, tb);
+        fill(0, 29, PANEL_W, DEC_HINT_Y - 29, C_BG);
+
+        if(dec.header)
+        {
+            uint16_t w = textW(&UbuntuRegular16pt7b, dec.freq);
+            if(w > 144) w = 144;
+            drawText(6, DEC_HDR_Y, w, 28, &UbuntuRegular16pt7b, 24, dec.freq, C_AMBER, C_BG);
+            if(w + 6 + 4 + 24 <= 150)
+                drawText((uint16_t) (6 + w + 4), DEC_HDR_Y + 13, 24, 12, &UbuntuRegular6pt7b, 9,
+                         "MHz", C_LABEL, C_BG);
+            fill(0, 76, PANEL_W, 1, C_LINE);
+            decRssi();
+            decCarrier();
+        }
+
+        if(dec.view == 0)
+        {
+            uint16_t w = textW(&UbuntuRegular12pt7b, dec.msg);
+            if(w > 232) w = 232;
+            drawText((uint16_t) ((PANEL_W - w) / 2), 128, w, 24, &UbuntuRegular12pt7b, 18, dec.msg,
+                     dec.msgColor, C_BG);
+            if(dec.sweep)
+                drawText(24, 196, 62, DEC_LH, decFont, DEC_LB, "entree", C_LABEL, C_BG);
+        }
+        else if(dec.view == 1)
+        {
+            uint16_t y = (uint16_t) (top + decCard(top, (uint16_t) (DEC_BOT - top), 20, false, fb) + 4);
+            for(uint8_t i = 0; (i < dec.nrows) && (y + 20 <= DEC_BOT); i++, y = (uint16_t) (y + 20))
+                drawText(8, y, 224, DEC_LH, decFont, DEC_LB, dec.row[i], C_DIM, C_BG);
+        }
+        else if(dec.view == 2)
+        {
+            uint16_t bot   = dec.hasGeo ? 220 : DEC_BOT;
+            uint16_t avail = (uint16_t) (bot - top - 38);
+            uint16_t pitch = (dec.nlines > 1) ? (uint16_t) (avail / (dec.nlines - 1)) : 20;
+            if(pitch > 28) pitch = 28;
+            if(pitch < 20) pitch = 20;
+            decCard(top, (uint16_t) (bot - top), pitch, true, fb);
+            if(dec.hasGeo) drawGeo(dec.brg, dec.dist_m);
+        }
+        else if(dec.view == 3)
+        {
+            drawText(8, top + 6,  40, DEC_LH, decFont, DEC_LB, "rms",  C_LABEL, C_BG);
+            drawText(8, top + 32, 40, DEC_LH, decFont, DEC_LB, "peak", C_LABEL, C_BG);
+            snprintf(s, sizeof(s), "Gain %u/15", (unsigned) dec.gain);
+            drawText(8, top + 112, 120, 22, &UbuntuRegular12pt7b, 17, s, C_AMBER, C_BG);
+            meter(134, (uint16_t) (top + 118), 98, 10, dec.gain, 15, C_AMBER);
+        }
+        else
+        {
+            /* the history: mode, then the title of the frame */
+            uint16_t y = (uint16_t) (top + 4);
+            for(uint8_t i = 0; (i < dec.nrows) && (y + 26 <= DEC_BOT); i++, y = (uint16_t) (y + 26))
+            {
+                bool     sel = (i == dec.selRow);
+                uint16_t bg  = sel ? (uint16_t) ((dec.accent >> 2) & 0x39E7) : C_BG;
+                if(sel)
+                {
+                    fill(2, y, PANEL_W - 4, 24, bg);
+                    fill(2, y, 3, 24, dec.accent);
+                }
+                drawText(9, (uint16_t) (y + 6), 46, 13, &UbuntuRegular6pt7b, 10, dec.tag[i],
+                         dec.tagColor[i], bg);
+                drawText(58, (uint16_t) (y + 3), 178, DEC_LH, decFont, DEC_LB, dec.row[i],
+                         sel ? C_TEXT : C_LABEL, bg);
+            }
+        }
+        fill(0, DEC_HINT_Y, PANEL_W, 1, C_LINE);
+    }
+
+    /* status of the decoder */
+    if(dec.header)
+    {
+        uint32_t st = fnv(2166136261u, dec.status, sizeof(dec.status));
+        if(st != shownDecStat)
+        {
+            shownDecStat = st;
+            drawText(6, DEC_HDR_Y + 26, 210, DEC_LH, decFont, DEC_LB, dec.status, C_LABEL, C_BG);
+        }
+        int16_t dd = (int16_t) (dec.live.rssi - shownDecRssi);
+        if(((dd >= 2) || (dd <= -2)) && ((getTick() - decRssiAt) >= 500)) decRssi();
+        if(dec.live.carrier != shownDecCar) { decCarrier(); decRssi(); }
+    }
+
+    /* hint line: what it says of the age of the frame moves on its own */
+    uint32_t hs = fnv(fnv(2166136261u, dec.hintL, sizeof(dec.hintL)), dec.hintR, sizeof(dec.hintR));
+    if(hs != shownDecHint)
+    {
+        shownDecHint = hs;
+        uint16_t wr = textW(&UbuntuRegular6pt7b, dec.hintR);
+        if(wr > 110) wr = 110;
+        drawText(6, DEC_HINT_Y + 3, (uint16_t) (228 - wr - 6), 14, &UbuntuRegular6pt7b, 10,
+                 dec.hintL, C_LABEL, C_BG);
+        fill((uint16_t) (228 - wr), DEC_HINT_Y + 3, 6, 14, C_BG);
+        drawText((uint16_t) (234 - wr), DEC_HINT_Y + 3, wr, 14, &UbuntuRegular6pt7b, 10,
+                 dec.hintR, dec.accent, C_BG);
+    }
+
+    /* listening: the marker going to and fro, the input level */
+    if((dec.view == 0) && dec.sweep)
+    {
+        uint8_t t = (uint8_t) ((getTick() / 120) % 40);
+        if(t != shownSweep)
+        {
+            shownSweep = t;
+            uint16_t x = (uint16_t) (30 + (156u * (t < 20 ? t : 40 - t)) / 20u);
+            fill(30, 168, 180, 3, C_BG);
+            fill(30, 169, 180, 1, C_LINE);
+            fill(x, 168, 24, 3, dec.accent);
+        }
+        uint32_t ls = dec.live.rms;
+        if(ls != shownDecLive)
+        {
+            shownDecLive = ls;
+            meter(90, 200, 120, 10, dec.live.rms, 400, dec.accent);
+        }
+    }
+
+    /* audio level: the meters and the numbers */
+    if(dec.view == 3)
+    {
+        uint32_t ls = fnv(2166136261u, &dec.live, sizeof(dec.live));
+        if(ls == shownDecLive) return;
+        shownDecLive = ls;
+        meter(52, (uint16_t) (top + 10), 134, 10, dec.live.rms, 600, dec.accent);
+        snprintf(s, sizeof(s), "%u", (unsigned) dec.live.rms);
+        drawText(190, top + 6, 48, DEC_LH, decFont, DEC_LB, s, C_TEXT, C_BG);
+        meter(52, (uint16_t) (top + 36), 134, 10, dec.live.peak, 2048, 0x041F);
+        snprintf(s, sizeof(s), "%u", (unsigned) dec.live.peak);
+        drawText(190, top + 32, 48, DEC_LH, decFont, DEC_LB, s, C_TEXT, C_BG);
+        snprintf(s, sizeof(s), "dc %u    clip %u%%", (unsigned) dec.live.dc, (unsigned) dec.live.clip);
+        drawText(8, top + 62, 228, DEC_LH, decFont, DEC_LB, s, dec.live.clip ? C_TX : C_TEXT, C_BG);
+
+        const char *v; uint16_t c;
+        int off = (int) dec.live.dc - 2048;
+        if(dec.live.clip > 0)                { v = "ECRETAGE: baisser gain";   c = C_TX;    }
+        else if((off > 700) || (off < -700)) { v = "polarisation ADC";         c = C_TX;    }
+        else if(dec.live.rms < 40)           { v = "trop faible: monter gain"; c = C_AMBER; }
+        else                                 { v = "niveau OK";                c = C_GREEN; }
+        centred((uint16_t) (top + 150), 22, &UbuntuRegular12pt7b, 17, v, c, C_BG);
+    }
+}
+
+/*
+ * The SSTV picture: 160 x 128 enlarged to the width of the panel (240 x 192,
+ * it cannot be larger), with what the decoder says above and below it, from
+ * the same description as the decoder screens (rt950_fbMode 5): title and
+ * frequency, status and level, progress of the picture, hint line.
+ */
+static uint32_t shownBands;
+
+static void drawFbBands(bool full)
+{
+    uint32_t sig = fnv(2166136261u, &dec, offsetof(rt950Dec_t, live));
+    if(full || (sig != shownBands))
+    {
+        shownBands = sig;
+        uint16_t tb = (uint16_t) ((dec.accent >> 2) & 0x39E7);
+        fill(0, 0, PANEL_W, 28, tb);
+        fill(0, 28, PANEL_W, 1, dec.accent);
+        drawText(6, 3, 110, 22, &UbuntuRegular12pt7b, 18, dec.title, C_TEXT, tb);
+        uint16_t w = textW(&UbuntuRegular12pt7b, dec.freq);
+        if(w > 116) w = 116;
+        drawText((uint16_t) (234 - w), 3, w, 22, &UbuntuRegular12pt7b, 18, dec.freq, C_AMBER, tb);
+        fill(0, 29, PANEL_W, FB_Y0 - 29, C_BG);
+        drawText(6, 38, 144, DEC_LH, decFont, DEC_LB, dec.status, C_LABEL, C_BG);
+        decRssi();
+
+        fill(0, FB_Y0 + 192, PANEL_W, PANEL_H - FB_Y0 - 192, C_BG);
+        if(dec.sweep) meter(20, 274, 200, 8, dec.gain, 100, dec.accent);
+        fill(0, DEC_HINT_Y, PANEL_W, 1, C_LINE);
+        uint16_t wr = textW(&UbuntuRegular6pt7b, dec.hintR);
+        if(wr > 110) wr = 110;
+        drawText(6, DEC_HINT_Y + 3, (uint16_t) (228 - wr - 6), 14, &UbuntuRegular6pt7b, 10,
+                 dec.hintL, C_LABEL, C_BG);
+        drawText((uint16_t) (234 - wr), DEC_HINT_Y + 3, wr, 14, &UbuntuRegular6pt7b, 10,
+                 dec.hintR, dec.accent, C_BG);
+    }
+    else
+    {
+        int16_t dd = (int16_t) (dec.live.rssi - shownDecRssi);
+        if(((dd >= 2) || (dd <= -2)) && ((getTick() - decRssiAt) >= 500)) decRssi();
+    }
+}
+
+/* ------------------------------------------------------------------------
+ * Power-on screen, full screen
+ * --------------------------------------------------------------------- */
+
+static bool splashOn = false;
+static char splName[12], splModel[12], splVer[24];
+
+void rt950_splashSet(const char *name, const char *model, const char *version)
+{
+    snprintf(splName, sizeof(splName), "%s", name);
+    snprintf(splModel, sizeof(splModel), "%s", model);
+    snprintf(splVer, sizeof(splVer), "%s", version);
+    splashOn = true;
+}
+
+void rt950_splashEnd(void)
+{
+    splashOn = false;
+}
+
+static void drawSplash(void)
+{
+    static const char *const modes[6] = { "406", "APRS", "POCSAG", "SONDE", "SSTV", "ISM" };
+    static const uint16_t    mc[6]    = { C_AMBER, C_MAGENTA, 0xFFE0, C_GREEN, C_CYAN, C_VIOLET };
+
+    fill(0, 0, PANEL_W, PANEL_H, C_BG);
+
+    /* HUD: corner brackets, rules with a magenta accent */
+    fill(6, 6, 30, 1, C_CYAN);    fill(6, 6, 1, 30, C_CYAN);
+    fill(204, 6, 30, 1, C_CYAN);  fill(233, 6, 1, 30, C_CYAN);
+    fill(6, 313, 30, 1, C_CYAN);  fill(6, 284, 1, 30, C_CYAN);
+    fill(204, 313, 30, 1, C_CYAN); fill(233, 284, 1, 30, C_CYAN);
+    fill(20, 84, 200, 1, C_LINE);
+    for(uint16_t t = 0; t <= 200; t += 10)
+        fill((uint16_t) (20 + t), (uint16_t) (84 - ((t % 50) ? 2 : 5)), 1, (uint16_t) ((t % 50) ? 2 : 5),
+             (t % 50) ? C_LINE : C_CYAN);
+
+    /* name, then the model on a slanted amber plate */
+    centred(104, 44, &UbuntuRegular24pt7b, 36, splName, C_TEXT, C_BG);
+    fill(40, 152, 160, 2, C_CYAN);
+    fill(40, 155, 60, 1, C_MAGENTA);
+    uint16_t mw = textW(&UbuntuRegular16pt7b, splModel);
+    uint16_t mx = (uint16_t) ((PANEL_W - mw) / 2);
+    drawText(mx, 170, mw, 30, &UbuntuRegular16pt7b, 25, splModel, C_AMBER, C_BG);
+
+    /* the modes, each in its colour, on two rows of three */
+    for(uint8_t i = 0; i < 6; i++)
+    {
+        uint16_t w = textW(&UbuntuRegular9pt7b, modes[i]);
+        uint16_t cx = (uint16_t) (40 + (i % 3) * 80);
+        drawText((uint16_t) (cx - w / 2), (uint16_t) (222 + (i / 3) * 22), w, 16,
+                 &UbuntuRegular9pt7b, 13, modes[i], mc[i], C_BG);
+    }
+
+    fill(20, 276, 200, 1, C_LINE);
+    centred(288, 14, &UbuntuRegular6pt7b, 10, splVer, C_LABEL, C_BG);
+}
+
+static void drawNative(bool full)
+{
+    uint32_t sig = barSig();
+    if(full || (sig != shownBar))
+    {
+        drawBar();
+        shownBar = sig;
+    }
+    for(uint8_t i = 0; i < 3; i++)
+    {
+        sig = rowSig(i);
+        if(full || (sig != shownRow[i]))
+        {
+            drawVfo(i);
+            shownRow[i] = sig;
+        }
+        else if(i == panel.active)
+        {
+            /* only what moves: the segments of the meter that changed, and
+             * the spectrum */
+            uint8_t lit = meterLit();
+            if(lit != shownMeter)
+            {
+                uint8_t lo = (lit < shownMeter) ? lit : (uint8_t) shownMeter;
+                uint8_t hi = (lit < shownMeter) ? (uint8_t) shownMeter : lit;
+                drawMeter(lit, lo, hi);
+                shownMeter = lit;
+            }
+            /* twice a second at most, and for 2 dB or more: the reading
+             * moves at every frame, drawing it each time slowed the screen */
+            int16_t dd = (int16_t) (panel.rssi - shownDbm);
+            if((panel.status != 0) != dbmOn) drawDbm();
+            else if(dbmOn && ((dd >= 2) || (dd <= -2)) && ((getTick() - dbmAt) >= 500)) drawDbm();
+            if(panel.spectrum && (panel.status != 2)) drawSpectrum();
+        }
+    }
+    panelDirty = false;
+}
+
+/* ------------------------------------------------------------------------
+ * Display interface
+ * --------------------------------------------------------------------- */
+
+void display_init()
+{
+    static const uint8_t initSeq[] =
+    {
+        0xB2, 5, 0x05, 0x05, 0x00, 0x33, 0x33,
+        0xB7, 1, 0x35,
+        0xC0, 1, 0x2C,
+        0xC2, 1, 0x01,
+        0xC3, 1, 0x0F,
+        0xC4, 1, 0x20,
+        0xC6, 1, 0x11,
+        0xD0, 2, 0xA4, 0xA1,
+        0xE8, 1, 0x03,
+        0xE9, 3, 0x09, 0x09, 0x08,
+        0xBB, 1, 0x3F,
+        0xE0, 14, 0xD0, 0x05, 0x09, 0x09, 0x08, 0x14, 0x28, 0x33, 0x3F, 0x07,
+                  0x13, 0x14, 0x28, 0x30,
+        0xE1, 14, 0xD0, 0x05, 0x09, 0x09, 0x08, 0x03, 0x24, 0x32, 0x32, 0x3B,
+                  0x14, 0x13, 0x28, 0x2F,
+        0x36, 1, 0xC0,                      /* portrait, as the stock firmware */
+        0x3A, 1, 0x05,                      /* RGB565 */
+        0
+    };
+
+    /* control lines idle high, data bus outputs */
+    GPIOD->BSRR = WR_BIT | CS_BIT | RST_BIT | DC_BIT;
+    gpio_setMode(LCD_WR,  OUTPUT);
+    gpio_setMode(LCD_CS,  OUTPUT);
+    gpio_setMode(LCD_RST, OUTPUT);
+    gpio_setMode(LCD_DC,  OUTPUT);
+    for(uint8_t i = 8; i < 16; i++) gpio_setMode(LCD_DATA_PORT, i, OUTPUT);
+
+    /* Backlight: PC6 and PB3 as plain outputs, as the stock firmware drives
+     * them (0x08017C40 of V0.27: both set for on). A first version used the
+     * TMR3 PWM remapped on PC6: the screen stayed dark (2026-12-05). Off
+     * until the first setBacklightLevel(). */
+    gpio_clearPin(LCD_BKLIGHT);
+    gpio_setMode(LCD_BKLIGHT, OUTPUT);
+    gpio_clearPin(LCD_BKLIGHT2);
+    gpio_setMode(LCD_BKLIGHT2, OUTPUT);
+
+    GPIOD->BSRR = RST_BIT;
+    delayMs(20);
+    GPIOD->BRR  = RST_BIT;
+    delayMs(20);
+    GPIOD->BSRR = RST_BIT;
+    delayMs(120);
+
+    lcdSelect();
+    command(0x11);                          /* sleep out */
+    delayMs(120);
+    for(const uint8_t *p = initSeq; *p != 0; )
+    {
+        command(*p++);
+        for(uint8_t n = *p++; n > 0; n--) param(*p++);
+    }
+    command(0x21);                          /* inversion on (IPS panel) */
+    fill(0, 0, PANEL_W, PANEL_H, C_BG);
+    command(0x29);                          /* display on */
+    delayMs(20);
+
+    lcdDeselect();
+    rt950_log("RT950: display init");
+}
+
+void display_terminate()
+{
+    display_setBacklightLevel(0);
+    lcdSelect();
+    command(0x28);                          /* display off */
+    command(0x10);                          /* sleep in */
+    lcdDeselect();
+}
+
+void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
+{
+    if(endRow >= CONFIG_SCREEN_HEIGHT) endRow = CONFIG_SCREEN_HEIGHT - 1;
+    if(startRow > endRow) return;
+
+    const uint8_t *pix = (const uint8_t *) fb;
+    static uint8_t shownKind = 0xFF, shownMode = 0;
+    uint8_t mode = rt950_fbMode;
+    uint8_t kind = panel.popup ? 3 : (panel.native ? 0 : ((mode == 3) ? 4 : ((mode == 4) ? 6 :
+                   ((mode == 5) ? 7 : ((mode != 0) ? 2 : 1)))));
+    if(splashOn) kind = 5;
+
+    lcdSelect();
+
+    /* a change of view: the whole panel is drawn again */
+    bool full = !viewDrawn || (kind != shownKind);
+    if(full)
+    {
+        /* Only what the new view does not paint itself is cleared: clearing
+         * the whole panel first, then drawing, was seen as two sweeps down
+         * the screen (user, 2026-12-05). The native views fill their own
+         * background; the tiles still need the whole panel. */
+        if(kind == 2)
+            fill(0, 0, PANEL_W, PANEL_H, fbPalette[pix[100 * CONFIG_SCREEN_WIDTH + 159]]);
+        else if(kind == 7) { /* the bands are drawn below */ }
+        else if(kind == 1)
+        {
+            fill(0, 0, PANEL_W, FB_Y0, C_BG);
+            fill(0, FB_Y0 + 192, PANEL_W, PANEL_H - FB_Y0 - 192, C_BG);
+        }
+        else if(kind == 0) fill(0, BAR_H, PANEL_W, VFO_Y0 - BAR_H, C_BG);
+        else if(kind == 3) fill(0, BAR_H, PANEL_W, POP_HDR_Y - BAR_H, C_BG);
+        else if(kind == 6) fill(0, DEC_HINT_Y + 1, PANEL_W, PANEL_H - DEC_HINT_Y - 1, C_BG);
+        shownKind  = kind;
+        viewNative = (kind == 0) || ((kind >= 3) && (kind != 7));
+        viewDrawn  = true;
+        hashValid  = false;
+    }
+
+    if((kind != 4) && (sarRep != NULL))
+    {
+        free(sarRep);                       /* the SARSAT screen was left */
+        sarRep = NULL;
+    }
+    if(kind == 0)
+    {
+        drawNative(full);
+        lcdDeselect();
+        return;
+    }
+    if(kind == 3)
+    {
+        drawPopup(full, pix);
+        lcdDeselect();
+        return;
+    }
+    if(kind == 4)
+    {
+        drawSarsat(full);
+        lcdDeselect();
+        return;
+    }
+    if(kind == 6)
+    {
+        drawDecoder(full, pix);
+        lcdDeselect();
+        return;
+    }
+    if(kind == 5)
+    {
+        if(full) drawSplash();
+        lcdDeselect();
+        return;
+    }
+
+    if(kind == 7) drawFbBands(full);
+
+    /* after a change of view every row goes out, whatever was asked */
+    if(!hashValid) { startRow = 0; endRow = CONFIG_SCREEN_HEIGHT - 1; }
+
+    if(kind == 2)
+    {
+        /* where the two bars are cut; a cut that moved: the bar goes out again */
+        int16_t ct = gridCut(pix, 0, G_TOP - 1), cb = gridCut(pix, G_BOT, CONFIG_SCREEN_HEIGHT - 1);
+        bool top = (ct != cutTop), hint = (cb != cutBot);
+        cutTop = ct; cutBot = cb;
+        shownMode = mode;
+        for(uint16_t y = startRow; y <= endRow; y++)
+        {
+            uint16_t h = hashOf(pix + y * CONFIG_SCREEN_WIDTH);
+            bool changed = (!hashValid) || (h != rowHash[y]) || (hint && (y >= G_BOT)) ||
+                           (top && (y < G_TOP));
+            rowHash[y] = h;
+            if(changed && ((y < G_TOP) || (y >= G_BOT))) gridRow((uint8_t) y, pix, mode);
+        }
+        drawTiles(!hashValid, fbPalette[pix[100 * CONFIG_SCREEN_WIDTH + 159]]);
+    }
+    else
+    {
+        int16_t first = -1;
+        for(uint16_t y = startRow; y <= endRow; y++)
+        {
+            uint16_t h = hashOf(pix + y * CONFIG_SCREEN_WIDTH);
+
+            bool changed = (!hashValid) || (h != rowHash[y]);
+            rowHash[y] = h;
+
+            if(changed && (first < 0)) first = (int16_t) y;
+            /* a range ends on an unchanged row that starts a new pair */
+            if(!changed && (first >= 0) && ((y & 1) == 0))
+            {
+                sendRows((uint8_t) first, (uint8_t) (y - 1), pix);
+                first = -1;
+            }
+        }
+        if(first >= 0) sendRows((uint8_t) first, endRow, pix);
+    }
+
+    if((startRow == 0) && (endRow == CONFIG_SCREEN_HEIGHT - 1)) hashValid = true;
+
+    lcdDeselect();
+}
+
+/*
+ * Full colour rows (the SSTV picture). The framebuffer row holds the nearest
+ * palette indexes: its hash is kept as for a rendered row, so that the next
+ * render leaves the row alone until something else draws on it.
+ */
+bool display_directWanted(uint8_t row, const void *fb, bool ifChanged)
+{
+    if(row >= CONFIG_SCREEN_HEIGHT) return false;
+    if(viewNative || ((rt950_fbMode != 0) && (rt950_fbMode != 5))) return false;
+    if(!ifChanged || !hashValid) return true;
+    if((directRows[row >> 3] & (1 << (row & 7))) == 0) return true;
+    return hashOf((const uint8_t *) fb + row * CONFIG_SCREEN_WIDTH) != rowHash[row];
+}
+
+void display_directRow(uint8_t row, const uint16_t *pix, const void *fb)
+{
+    if((row >= CONFIG_SCREEN_HEIGHT) || viewNative || ((rt950_fbMode != 0) && (rt950_fbMode != 5))) return;
+
+    lcdSelect();
+    window(0, rowStart(row), PANEL_W - 1, (uint16_t) (rowStart(row + 1) - 1));
+    send565Line(pix, (uint8_t) (rowStart(row + 1) - rowStart(row)));
+    lcdDeselect();
+
+    rowHash[row] = hashOf((const uint8_t *) fb + row * CONFIG_SCREEN_WIDTH);
+    directRows[row >> 3] |= (uint8_t) (1 << (row & 7));
+}
+
+void display_render(void *fb)
+{
+    display_renderRows(0, CONFIG_SCREEN_HEIGHT - 1, fb);
+}
+
+void display_setContrast(uint8_t contrast)
+{
+    (void) contrast;
+}
+
+void display_setBacklightLevel(uint8_t level)
+{
+    if(level > 100) level = 100;
+
+    if(level == 0) { gpio_clearPin(LCD_BKLIGHT); gpio_clearPin(LCD_BKLIGHT2); }
+    else           { gpio_setPin(LCD_BKLIGHT);   gpio_setPin(LCD_BKLIGHT2);   }
+}

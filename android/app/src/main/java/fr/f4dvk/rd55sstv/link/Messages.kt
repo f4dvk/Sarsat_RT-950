@@ -72,8 +72,12 @@ data class RadioStatus(
     val sstvState: Int = 0,       // enum sstvSendState
     val sstvPct: Int = 0,
     val rxMode: Int = 0xFF,       // canal FM : b0-1 FM/DISC/AM, b4 narrow ; FF sinon
+    val model: Int = 1,           // 1 = RD-55 Pro, 2 = RT-950 Pro
     val at: Long = 0,             // dernière mise à jour (périmé si vieux)
 ) {
+    /** Nom du poste connecté, pour le titre de l'appli. */
+    val modelName: String get() = if (model == 2) "RT-950" else "RD-55"
+
     val modulation: Int get() = rxMode and 0x03      // 0 FM, 1 DISC, 2 AM
     val narrow: Boolean get() = (rxMode and 0x10) != 0
 
@@ -82,6 +86,33 @@ data class RadioStatus(
         fun kindName(k: Int): String = KINDS.getOrNull(k) ?: if (k == 0xFF) "FM" else "?"
     }
 }
+
+/** Un VFO de l'écran du RT-950 (trame PANEL). */
+data class PanelVfo(
+    val rxHz: Long = 0,
+    val txOffHz: Int = 0,
+    val mode: Int = 0,            // 0 FM, 1 AM, 2 DISC, 3 décodeur
+    val memory: Boolean = false,
+    val wide: Boolean = false,
+    val aprs: Boolean = false,    // VFO tenu sur l'APRS par le second récepteur
+    val chan: Int = 0,
+    val power: Char = 'L',
+    val name: String = "",
+)
+
+/** L'écran principal du RT-950 : ses trois VFO et son état (trame PANEL). */
+data class RadioPanel(
+    val active: Int = 0,
+    val status: Int = 0,          // 0 veille, 1 réception, 2 émission
+    val dual: Boolean = false,
+    val sql: Int = 0,
+    val vbat: Int = 0,            // mV
+    val charge: Int = 0,          // %
+    val rssi: Int = 0,
+    val stepHz: Long = 0,
+    val vfo: List<PanelVfo> = emptyList(),
+    val at: Long = 0,
+)
 
 /** Une ligne d'une entrée décodée, avec sa couleur declog (DL_*). */
 data class DecLine(val color: Int, val text: String)
@@ -129,6 +160,7 @@ data class MsgUi(
     val status: RadioStatus = RadioStatus(),   // fréquence, RSSI, mode (POLL vide)
     val decoded: List<DecEntry> = emptyList(), // miroir du journal des décodeurs, récent en tête
     val sstv: SstvRx = SstvRx(),               // l'image SSTV reçue par le poste
+    val panel: RadioPanel = RadioPanel(),      // l'écran du RT-950 (onglet Écran)
 )
 
 /**
@@ -307,6 +339,13 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
      * stations, messages et décodeurs continuent d'arriver).
      */
     private fun nextRequest(): ByteArray {
+        if (panelWatch) {
+            val now = System.currentTimeMillis()
+            if (now - panelAsked > 500) {
+                panelAsked = now
+                return Proto.frame(Proto.PANEL, nextSeq())
+            }
+        }
         if (imgWatch) {
             reqTick++
             val now = System.currentTimeMillis()
@@ -326,6 +365,14 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         }
         return Proto.frame(Proto.POLL, nextSeq())
     }
+
+    /** L'onglet Écran est visible : demander au poste ce que montre le sien. */
+    @Volatile private var panelWatch = false
+    @Volatile private var panelAsked = 0L
+    fun watchPanel(on: Boolean) { panelWatch = on; panelAsked = 0 }
+
+    /** VFO en service du RT-950 (0 = A, 1 = B, 2 = C), comme sa touche A/B/C. */
+    suspend fun vfoSel(vfo: Int): Boolean = send(Proto.VFOSEL, byteArrayOf(vfo.toByte()))
 
     /** L'écran RX SSTV est visible : tirer l'image du poste. */
     fun watchImage(on: Boolean) {
@@ -394,9 +441,31 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     decoderOn = (flags and 1) != 0, sstvTx = (flags and 2) != 0,
                     sstvState = p[8].toInt() and 0xFF, sstvPct = p[9].toInt() and 0xFF,
                     rxMode = if (p.size >= 11) p[10].toInt() and 0xFF else 0xFF,
+                    model = if (p.size >= 12) p[11].toInt() and 0xFF else 1,
                     at = System.currentTimeMillis())) }
             }
             pollFast = false
+            return
+        }
+        // L'écran du RT-950 : état commun (13 octets) puis trois VFO de 25 octets
+        if (type == Proto.PANEL) {
+            val p = r.payload
+            if (p.size < 13 + 3 * 25) return
+            fun u8(a: Int) = p[a].toInt() and 0xFF
+            fun u16(a: Int) = u8(a) or (u8(a + 1) shl 8)
+            fun u32(a: Int) = (u16(a).toLong()) or (u16(a + 2).toLong() shl 16)
+            val vfos = (0 until 3).map { i ->
+                val o = 13 + i * 25
+                val fl = u8(o + 9)
+                PanelVfo(rxHz = u32(o), txOffHz = u32(o + 4).toInt(), mode = u8(o + 8),
+                    memory = fl and 1 != 0, wide = fl and 2 != 0, aprs = fl and 4 != 0,
+                    chan = u16(o + 10), power = u8(o + 12).toChar(),
+                    name = String(p, o + 13, 12, Charsets.ISO_8859_1).substringBefore('\u0000').trim())
+            }
+            _state.update { it.copy(panel = RadioPanel(
+                active = u8(0).coerceIn(0, 2), status = u8(1), dual = u8(2) and 1 != 0,
+                sql = u8(3), vbat = u16(4), charge = u8(6), rssi = u16(7).toShort().toInt(),
+                stepHz = u32(9), vfo = vfos, at = System.currentTimeMillis())) }
             return
         }
         // Une trame vient d'arriver : on interroge plus vite pour vider la file.

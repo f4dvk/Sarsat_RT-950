@@ -498,6 +498,34 @@ void th_icon(int16_t x, int16_t y, const uint32_t *a, const uint32_t *b,
 static void fitC(int16_t xc, int16_t y, fontSize_t font, color_t c, const char *text,
                  int16_t maxw);
 
+#ifdef PLATFORM_RT950
+#include "drivers/display/display_RT950.h"
+
+static uint16_t c565(color_t c)
+{
+    return (uint16_t) (((c.r >> 3) << 11) | ((c.g >> 2) << 5) | (c.b >> 3));
+}
+
+/* RT-950: the tile, noted for the display driver */
+static void rt950Tile(uint8_t index, bool sel, const uint32_t *a, const uint32_t *b,
+                      color_t ca, color_t cb, const char *label, color_t cl,
+                      const char *value, color_t cv, color_t frame)
+{
+    if(index >= 6) return;
+    rt950Tile_t *t = &rt950_tiles[index];
+    memset(t, 0, sizeof(*t));
+    t->used = 1;
+    t->sel  = sel ? 1 : 0;
+    t->a = a; t->b = b;
+    t->ca = c565(ca); t->cb = c565(cb);
+    t->cl = c565(cl); t->cv = c565(cv);
+    t->cp = c565(frame);
+    t->cf = c565(th_mix(th_bg, frame, 70));
+    snprintf(t->label, sizeof(t->label), "%s", label ? label : "");
+    snprintf(t->value, sizeof(t->value), "%s", value ? value : "");
+}
+#endif
+
 void th_iconCellC(uint8_t index, bool sel, const uint32_t *a, const uint32_t *b,
                   const char *label, color_t c)
 {
@@ -505,6 +533,10 @@ void th_iconCellC(uint8_t index, bool sel, const uint32_t *a, const uint32_t *b,
     int16_t cy = (int16_t) (GRID_Y0 + (index / 3) * GRID_H);
 
     color_t cb = layerB(c);
+    #ifdef PLATFORM_RT950
+    rt950Tile(index, sel, a, b, sel ? c : th_mix(th_bg, c, 175), sel ? cb : th_mix(th_bg, cb, 175),
+              label, sel ? th_text : th_mix(th_bg, c, 215), NULL, th_text, c);
+    #endif
     if(sel)
     {
         th_panel_(cx + 1, cy, GRID_W - 2, GRID_H - 2, th_mix(th_bg, c, 70), c, true);
@@ -559,6 +591,11 @@ void th_tile(uint8_t index, bool sel, bool edit, const uint32_t *a, const uint32
     int16_t cy = (int16_t) (GRID_Y0 + (index / 3) * GRID_H);
 
     color_t cb = layerB(cur);
+    #ifdef PLATFORM_RT950
+    rt950Tile(index, sel, a, b, sel ? cur : th_mix(th_bg, cur, 175), sel ? cb : th_mix(th_bg, cb, 175),
+              label, sel ? th_text : th_dim, value,
+              edit && sel ? th_amber : sel ? cur : th_mix(th_bg, cur, 200), edit ? th_amber : cur);
+    #endif
     if(sel)
         th_panel_(cx + 1, cy, GRID_W - 2, GRID_H - 2, th_mix(th_bg, edit ? th_amber : cur, 70),
                   edit ? th_amber : cur, true);

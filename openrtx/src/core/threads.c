@@ -117,6 +117,12 @@ void *ui_threadFunc(void *arg)
 
     // Keep the splash screen 1.5 s before rendering the new UI screen
     sleepFor(1u, 500u);
+    #ifdef PLATFORM_RT950
+    {
+        extern void rt950_splashEnd(void);
+        rt950_splashEnd();
+    }
+    #endif
 
     // The previous run froze: show its record (photo) for 20 s or a key
     if(crumbs_wdtReset())
@@ -184,6 +190,20 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
                                   (state.channel.mode == OPMODE_FM) &&
                                   cps_rd55_isAprsFreq(state.channel.rx_frequency);
+#ifdef PLATFORM_RT950
+            // RT-950: the VFO chosen for APRS (Modes -> AprsVFO). In use: the
+            // decoder runs on it; not in use: the second receiver stays on
+            // it and the decoder runs while the VFO in use is silent.
+            {
+                extern bool radio_rt950SecondRx(freq_t hz, freq_t mainHz);
+                bool   act = false;
+                freq_t sec = (state.channel.mode == OPMODE_FM)
+                           ? rt950_aprsVfoFreq(&state, &act) : 0;
+                bool   dual = radio_rt950SecondRx(sec, state.channel.rx_frequency);
+                if((state.settings.aprs_fm_off == 0) && (state.channel.mode == OPMODE_FM) &&
+                   (act || dual)) rtx_cfg.aprsListen = true;
+            }
+#endif
 #else
             rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
                                   (state.channel.mode == OPMODE_FM) &&
@@ -242,8 +262,23 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.afSpectrum  = (state.settings.afspec_off == 0) &&
                                   (state.channel.mode == OPMODE_FM);
             rtx_cfg.micGain     = state.settings.mic_gain;
+#ifdef PLATFORM_RT950
+            {
+                /* one correction per band (UV-K5 bands): the radio driver
+                 * gets the one of each of its two receivers, the frequency
+                 * in use on one side of 300 MHz and, on the other side, the
+                 * APRS VFO of the second receiver */
+                freq_t rx  = state.channel.rx_frequency;
+                freq_t sec = rt950_aprsVfoFreq(&state, NULL);
+                freq_t fv  = (rx < 300000000u) ? rx : (((sec != 0) && (sec < 300000000u)) ? sec : 145000000u);
+                freq_t fu  = (rx >= 300000000u) ? rx : ((sec >= 300000000u) ? sec : 435000000u);
+                rtx_cfg.rssiCalVhf = rt950_rssiCal(&state.settings, rt950_rssiBand(fv));
+                rtx_cfg.rssiCalUhf = rt950_rssiCal(&state.settings, rt950_rssiBand(fu));
+            }
+#else
             rtx_cfg.rssiCalVhf  = state.settings.rssi_cal_vhf;
             rtx_cfg.rssiCalUhf  = state.settings.rssi_cal_uhf;
+#endif
             rtx_cfg.freqCal     = state.settings.freq_cal;
             rtx_cfg.dmrTxCal    = state.settings.dmr_txcal;
             rtx_cfg.rxAudioGain = 15 - ((state.settings.audio_atten > 15) ? 15

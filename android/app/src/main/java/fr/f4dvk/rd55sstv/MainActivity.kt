@@ -125,8 +125,9 @@ private fun Tabs(model: MainViewModel) {
         // bandeau : titre + bouton de connexion, hors des onglets
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            Text("RD-55", fontSize = 18.sp, fontWeight = FontWeight.Bold,
-                color = Color.White)
+            // le nom du poste connecté (son état l'annonce) ; RD-55 par défaut
+            Text(if (linkUi.status.at != 0L) linkUi.status.modelName else "RD-55",
+                fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Spacer(Modifier.weight(1f))
             val connected = linkUi.link == fr.f4dvk.rd55sstv.link.LinkState.Connected
             // fréquence + RSSI du poste, rafraîchis par les réponses de POLL ;
@@ -165,8 +166,11 @@ private fun Tabs(model: MainViewModel) {
                 }, fontWeight = FontWeight.Bold)
             }
         }
-        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = tab,
+        // l'onglet Écran (numéro 9) est le premier de la rangée
+        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = if (tab == 9) 0 else tab + 1,
             containerColor = Navy, edgePadding = 0.dp) {
+            androidx.compose.material3.Tab(selected = tab == 9, onClick = { tab = 9 },
+                text = { TabLabel("Écran") })
             androidx.compose.material3.Tab(selected = tab == 0, onClick = { tab = 0 },
                 text = { TabLabel("Photo") })
             androidx.compose.material3.Tab(selected = tab == 1, onClick = { tab = 1 },
@@ -202,6 +206,7 @@ private fun Tabs(model: MainViewModel) {
                 5 -> TrafficScreen(model)
                 6 -> LogScreen(model)
                 7 -> DecodeScreen(model)
+                9 -> RadioScreen(model)
                 else -> SstvRxScreen(model)
             }
         }

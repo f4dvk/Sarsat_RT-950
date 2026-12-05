@@ -146,7 +146,7 @@ fun StatusStrip(status: RadioStatus, connected: Boolean,
  * fréquence s'applique au mode en cours (FM ou décodeur).
  */
 @Composable
-private fun FreqPad(onDismiss: () -> Unit, onApply: (Long) -> Unit) {
+internal fun FreqPad(onDismiss: () -> Unit, onApply: (Long) -> Unit) {
     var s by remember { mutableStateOf("") }
     val mhz = s.toDoubleOrNull()
     val ok = mhz != null && mhz in 18.0..1300.0

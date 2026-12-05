@@ -13,6 +13,9 @@
 #include "rtx/aprsmsg.h"
 #include "rtx/decoders.h"
 #include "core/crc.h"
+#ifdef PLATFORM_RT950
+#include "drivers/display/display_RT950.h"
+#endif
 #include "core/state.h"
 #include "interfaces/delays.h"
 #include "protocols/DECODERS/declog.h"
@@ -58,6 +61,14 @@ static void sendFrame(uint8_t type, uint8_t seq, const uint8_t *payload, uint8_t
     out[4 + len] = (uint8_t) (crc >> 8);
     out[5 + len] = (uint8_t) crc;
     rd55bt_write(out, (size_t) len + 6);
+}
+
+/* Serial speed of the module: false where it is fixed (RD-55); the RT-950
+ * driver gives its own (bt_RT950.c) */
+__attribute__((weak)) bool rd55bt_speed(uint8_t sel, uint8_t *cur)
+{
+    (void) sel; (void) cur;
+    return false;
 }
 
 static void reply(uint8_t type, uint8_t seq, const uint8_t *payload, uint8_t len)
@@ -147,6 +158,7 @@ static uint32_t decStamp = 0;
 static volatile uint8_t  modeReqKind = 0xFE;     /* 0xFE = none */
 static uint32_t          modeReqFreq = 0;
 static uint8_t           modeReqRx   = 0xFF;     /* 0xFF = keep */
+static volatile uint8_t  vfoReq      = 0xFF;     /* VFO asked (BTL_VFOSEL), 0xFF = none */
 
 /* Radio status, the payload of an empty POLL reply: freq(4) rssi(2 s16)
  * kind(1) flags(1) sstvState(1) sstvPct(1). Reads of the shared state are
@@ -174,7 +186,12 @@ static uint8_t statusPayload(uint8_t *r)
                            | ((state.channel.bandwidth == BW_12_5) ? 0x10 : 0));
     else
         r[10] = 0xFF;
-    return 11;
+    #ifdef PLATFORM_RT950
+    r[11] = 2;                              /* model: RT-950 Pro */
+    #else
+    r[11] = 1;                              /* RD-55 Pro */
+    #endif
+    return 12;
 }
 
 static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
@@ -393,8 +410,17 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
              * rtx thread may be writing the row at the same moment -- a torn
              * pixel on a live image, repainted by the next pass */
             frame[4] = row;
+            #ifdef SSTV_PIX_332
             memcpy(frame + 5, v->pix + ((size_t) row * SSTV_VIEW_W),
                    SSTV_VIEW_W);
+            #else
+            /* the link carries RGB332 rows */
+            for(uint16_t i = 0; i < SSTV_VIEW_W; i++)
+            {
+                uint16_t c = v->pix[(size_t) row * SSTV_VIEW_W + i];
+                frame[5 + i] = (uint8_t) (((c >> 13) << 5) | (((c >> 8) & 7) << 2) | ((c >> 3) & 3));
+            }
+            #endif
             reply(type, seq, frame + 4, 1 + SSTV_VIEW_W);
             break;
         }
@@ -427,9 +453,64 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             reply(type, seq, r, 1);
             break;
 
+        #ifdef PLATFORM_RT950
+        case BTL_PANEL:
+        {
+            rt950Panel_t pn;
+            rt950_panelGet(&pn);
+            uint8_t *o = frame + 4;
+            uint8_t  k = 0;
+            o[k++] = pn.active;
+            o[k++] = pn.status;
+            o[k++] = (uint8_t) ((pn.dual ? 1 : 0) | (pn.spectrum ? 2 : 0));
+            o[k++] = pn.sql;
+            o[k++] = (uint8_t) pn.vbat;   o[k++] = (uint8_t) (pn.vbat >> 8);
+            o[k++] = pn.charge;
+            o[k++] = (uint8_t) pn.rssi;   o[k++] = (uint8_t) ((uint16_t) pn.rssi >> 8);
+            wr32(o + k, pn.stepHz); k += 4;
+            for(uint8_t i = 0; i < 3; i++)
+            {
+                const rt950Vfo_t *v = &pn.vfo[i];
+                wr32(o + k, v->rxHz); k += 4;
+                wr32(o + k, (uint32_t) v->txOffHz); k += 4;
+                o[k++] = v->mode;
+                o[k++] = (uint8_t) ((v->mr ? 1 : 0) | (v->wide ? 2 : 0) | (v->aprs ? 4 : 0));
+                o[k++] = (uint8_t) v->chan; o[k++] = (uint8_t) (v->chan >> 8);
+                o[k++] = (uint8_t) v->pwr;
+                memcpy(o + k, v->name, 12); k += 12;
+            }
+            reply(type, seq, o, k);
+            break;
+        }
+
+        case BTL_VFOSEL:
+            if((len < 1) || (p[0] > 2)) r[0] = BTL_BADREQ;
+            else { vfoReq = p[0]; r[0] = BTL_OK; }
+            reply(type, seq, r, 1);
+            break;
+        #endif
+
+        case BTL_SPEED:
+        {
+            uint8_t cur = 0;
+            if(!rd55bt_speed((len >= 1) ? p[0] : 0xFF, &cur)) break;    /* fixed speed: no answer */
+            r[0] = ((len >= 1) && ((p[0] == 0) || (p[0] == 2) || (p[0] == 0xFF))) ? BTL_OK : BTL_BADREQ;
+            r[1] = cur;
+            reply(type, seq, r, 2);
+            break;
+        }
+
         default:
             break;
     }
+}
+
+bool btlink_takeVfoRequest(uint8_t *vfo)
+{
+    if(vfoReq == 0xFF) return false;
+    *vfo   = vfoReq;
+    vfoReq = 0xFF;
+    return true;
 }
 
 bool btlink_takeModeRequest(uint8_t *kind, uint32_t *freq, uint8_t *rxmode)

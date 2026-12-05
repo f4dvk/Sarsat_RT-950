@@ -53,6 +53,10 @@ typedef struct {
     channel_t channel;
     channel_t vfo_channel;
     vfoMem_t  vfo_other;          // VFO A / B: the one not shown (settings.vfo_sel)
+#ifdef PLATFORM_RT950
+    vfoMem_t  vfo_third;          // RT-950, VFO A / B / C: the one after vfo_other
+                                  // (shown = vfo_sel, other = vfo_sel + 1, third = + 2)
+#endif
     bool bank_enabled;
     uint16_t bank;
     uint8_t rtxStatus;
@@ -82,6 +86,24 @@ static inline uint8_t dmr_chanMode(const channel_t *ch)
     if(d > 40960) return DMR_MODE_RPT;
     return ch->dmr.dcdm ? (uint8_t) DMR_MODE_DCDM : (uint8_t) DMR_MODE_DMO;
 }
+
+#ifdef PLATFORM_RT950
+/* RT-950, second receiver: receive frequency of the VFO chosen for APRS
+ * (settings.aprs_vfo) when it is not the VFO in use, 0 otherwise. *isActive:
+ * the VFO in use is the APRS one. Call with the state mutex held or on a
+ * copy of the state. */
+static inline freq_t rt950_aprsVfoFreq(const state_t *s, bool *isActive)
+{
+    if(isActive) *isActive = false;
+    uint8_t a = s->settings.aprs_vfo;
+    if((a < 1) || (a > 3)) return 0;
+    uint8_t sel = (s->settings.vfo_sel <= 2) ? s->settings.vfo_sel : 0;
+    uint8_t d   = (uint8_t) (((a - 1) + 3 - sel) % 3);
+    if(d == 0) { if(isActive) *isActive = true; return 0; }
+    const vfoMem_t *v = (d == 1) ? &s->vfo_other : &s->vfo_third;
+    return (v->ch.mode == OPMODE_FM) ? v->ch.rx_frequency : 0;
+}
+#endif
 
 extern const uint32_t freq_steps[];
 extern const size_t n_freq_steps;

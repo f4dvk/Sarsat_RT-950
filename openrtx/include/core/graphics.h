@@ -194,6 +194,9 @@ void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n);
  * on (the rows above go through the palette: something is drawn over them),
  * except the row `skip` (-1: none) left to what is drawn there.
  */
+/* The same from an RGB565 picture (RT-950) */
+void gfx_drawImage565Direct(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix,
+                            int16_t skip);
 void gfx_drawImage332Direct(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix,
                             uint16_t first, int16_t skip);
 

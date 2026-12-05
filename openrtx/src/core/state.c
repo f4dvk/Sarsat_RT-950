@@ -43,6 +43,22 @@ __attribute__((weak)) int nvm_writeSettingsAndVfos(const settings_t *settings,
     return nvm_writeSettingsAndVfo(settings, vfo);
 }
 
+#ifdef PLATFORM_RT950
+/* RT-950, VFO C: read at boot and written next to the settings by the NVM
+ * driver (nvmem_RT950.c); nothing on the other platforms */
+__attribute__((weak)) int nvm_readVfoThird(vfoMem_t *vfo)
+{
+    (void) vfo;
+    return -1;
+}
+
+__attribute__((weak)) int nvm_writeVfoThird(const vfoMem_t *vfo)
+{
+    (void) vfo;
+    return 0;
+}
+#endif
+
 /* the VFO not shown, as the VFO shown with its TX offset and step */
 static void vfoOtherFromShown(void)
 {
@@ -104,6 +120,10 @@ void state_init()
 
     /* VFO A / B: the one not shown (checked once the shown one is sane) */
     bool otherRead = (nvm_readVfoOther(&state.vfo_other) == 0);
+    #ifdef PLATFORM_RT950
+    vfoMem_t third;
+    bool thirdRead = (nvm_readVfoThird(&third) == 0);
+    #endif
 
     /* The DAC register test is a diagnostic: never start with the knob
      * ignored because a test value was left in the saved settings. */
@@ -140,13 +160,36 @@ void state_init()
     // VFO step persisted in the settings (v6 Step), 12.5 kHz by default
     state.step_index = (state.settings.vfo_step < n_freq_steps) ? state.settings.vfo_step : 4;
     if(state.settings.vfo_shift > 2) state.settings.vfo_shift = 0;
+    #ifdef PLATFORM_RT950
+    if(state.settings.vfo_sel > 2) state.settings.vfo_sel = 0;
+    #else
     if(state.settings.vfo_sel > 1) state.settings.vfo_sel = 0;
+    #endif
     if(state.settings.sqlLevel > 9) state.settings.sqlLevel = 9;   // v6 range 0..9
     if(state.channel.mode == OPMODE_FM)
     {
         if(state.channel.fm.rxDcs > DCS_SEL_MAX) state.channel.fm.rxDcs = 0;
         if(state.channel.fm.txDcs > DCS_SEL_MAX) state.channel.fm.txDcs = 0;
     }
+    #ifdef PLATFORM_RT950
+    /* VFO C: the same checks as the other one, through vfo_other */
+    if(thirdRead)
+    {
+        vfoMem_t keep = state.vfo_other;
+        state.vfo_other = third;
+        vfoOtherCheck();
+        third = state.vfo_other;
+        state.vfo_other = keep;
+    }
+    else
+    {
+        vfoMem_t keep = state.vfo_other;
+        vfoOtherFromShown();
+        third = state.vfo_other;
+        state.vfo_other = keep;
+    }
+    state.vfo_third = third;
+    #endif
     if(otherRead) vfoOtherCheck();
     else          vfoOtherFromShown();
     state.vfo_channel = state.channel;
@@ -183,6 +226,9 @@ static uint16_t state_hash()
     h ^= (uint16_t) (nvm_extraHash() * 7u);
     h ^= crc_ccitt(&state.channel, sizeof(channel_t));
     h ^= (uint16_t) (crc_ccitt(&state.vfo_other, sizeof(vfoMem_t)) * 3u);
+    #ifdef PLATFORM_RT950
+    h ^= (uint16_t) (crc_ccitt(&state.vfo_third, sizeof(vfoMem_t)) * 11u);
+    #endif
     h ^= (uint16_t) (crc_ccitt(&state.vfo_channel, sizeof(channel_t)) * 5u);
     return h;
 }
@@ -210,6 +256,9 @@ static void state_autoSave()
     settings_t settings;
     channel_t  channel;
     vfoMem_t   other;
+    #ifdef PLATFORM_RT950
+    vfoMem_t   third;
+    #endif
     long long  now = getTick();
 
     pthread_mutex_lock(&state_mutex);
@@ -242,6 +291,9 @@ static void state_autoSave()
         settings = state.settings;
         savedChannel(&channel);
         other    = state.vfo_other;
+        #ifdef PLATFORM_RT950
+        third    = state.vfo_third;
+        #endif
     }
     pthread_mutex_unlock(&state_mutex);
 
@@ -252,7 +304,12 @@ static void state_autoSave()
     if(settings.brightness == 0)
         settings.brightness = 5;
 
+    #ifdef PLATFORM_RT950
+    if((nvm_writeSettingsAndVfos(&settings, &channel, &other) == 0) &&
+       (nvm_writeVfoThird(&third) == 0))
+    #else
     if(nvm_writeSettingsAndVfos(&settings, &channel, &other) == 0)
+    #endif
     {
         savedHash  = hash;
         dirtySince = -1;
@@ -307,6 +364,9 @@ void state_terminate()
     channel_t ch;
     savedChannel(&ch);
     nvm_writeSettingsAndVfos(&state.settings, &ch, &state.vfo_other);
+    #ifdef PLATFORM_RT950
+    nvm_writeVfoThird(&state.vfo_third);
+    #endif
     declog_histNvmSave();
     pthread_mutex_destroy(&state_mutex);
 }

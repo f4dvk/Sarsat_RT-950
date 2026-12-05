@@ -35,6 +35,8 @@ class BleTransport(private val context: Context) : Transport {
         val SERVICE: UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
         val DATA: UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+        /** Commande du module du RT-950 Pro (absente de celui du RD-55). */
+        val CONTROL: UUID = UUID.fromString("0000ff31-0000-1000-8000-00805f9b34fb")
     }
 
     override val incoming = Channel<ByteArray>(Channel.UNLIMITED)
@@ -221,6 +223,65 @@ class BleTransport(private val context: Context) : Transport {
         }
         established = true
         delay(300)          // le temps que l'intervalle de connexion court soit en place
+        runCatching { speedUp(link) }
+    }
+
+    /** Vrai quand le module du poste a ete passe a 115200 bauds (RT-950 Pro). */
+    var fast = false
+        private set
+
+    /**
+     * RT-950 Pro : son module demarre a 9600 bauds cote poste. On demande au
+     * poste de passer a 115200 (trame SPEED), puis au module (20 octets sur
+     * sa caracteristique de commande : 3F 3F 3F 3F, le selecteur de vitesse,
+     * 15 valeurs de 0 a 98 -- il repond une cle sur FFE1, qu'on ignore). Un
+     * poste qui ne connait pas SPEED, ou un module sans cette caracteristique
+     * (RD-55), reste comme il est. Si le poste ne repond plus apres le
+     * changement, le module est remis a 9600 : le poste y revient de lui-meme.
+     */
+    private suspend fun speedUp(link: BluetoothGatt) {
+        val ctl = link.getService(SERVICE)?.getCharacteristic(CONTROL) ?: return
+        val parser = ReplyParser()
+        var seq = 0x40
+
+        suspend fun ask(sel: Int): Int? {
+            seq = (seq + 1) and 0xFF
+            while (incoming.tryReceive().isSuccess) { /* ce qui trainait */ }
+            write(Proto.frame(Proto.SPEED, seq, byteArrayOf(sel.toByte())))
+            return withTimeoutOrNull(700) {
+                while (true) {
+                    val chunk = incoming.receiveCatching().getOrNull() ?: return@withTimeoutOrNull null
+                    for (r in parser.feed(chunk))
+                        if (r.type == (Proto.SPEED or 0x80) && r.seq == seq && r.payload.size >= 2)
+                            return@withTimeoutOrNull r.payload[1].toInt() and 0xFF
+                }
+                @Suppress("UNREACHABLE_CODE") null
+            }
+        }
+
+        suspend fun module(sel: Int): Boolean {
+            val v = ByteArray(20) { i -> if (i < 4) 0x3F else if (i == 4) sel.toByte() else (0..98).random().toByte() }
+            val done = CompletableDeferred<Boolean>()
+            written = done
+            val started = if (Build.VERSION.SDK_INT >= 33) {
+                link.writeCharacteristic(ctl, v, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) ==
+                    BluetoothStatusCodes.SUCCESS
+            } else {
+                @Suppress("DEPRECATION") run {
+                    ctl.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
+                    ctl.value = v
+                    link.writeCharacteristic(ctl)
+                }
+            }
+            val ok = started && withTimeoutOrNull(3_000) { done.await() } == true
+            delay(250)      // le module change de vitesse, et repond sa cle
+            return ok
+        }
+
+        (ask(2) ?: ask(2)) ?: return            // le poste ne connait pas SPEED : 9600
+        if (module(2) && (ask(0xFF) ?: ask(0xFF)) == 2) { fast = true; return }
+        module(0)                               // retour : le poste suit de lui-meme
+        delay(1500)
     }
 
     override suspend fun write(bytes: ByteArray) {

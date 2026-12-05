@@ -359,6 +359,28 @@ void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n)
     directSend(row, offX, (int16_t) n);
 }
 
+void gfx_drawImage565Direct(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix,
+                            int16_t skip)
+{
+    uint16_t stride = w;
+    if((pos.x < 0) || (pos.x >= gfx_scrW)) return;
+    if(w > gfx_scrW - pos.x) w = (uint16_t) (gfx_scrW - pos.x);
+    for(uint16_t y = 0; y < h; y++)
+    {
+        int16_t sy = pos.y + y;
+        if((sy < 0) || (sy >= gfx_scrH) || ((int16_t) y == skip)) continue;
+        int16_t         row = sy + offY;
+        int16_t         x0  = pos.x + offX;
+        const uint16_t *src = &pix[y * stride];
+        uint8_t        *to  = &framebuffer[x0 + row * CONFIG_SCREEN_WIDTH];
+        /* the framebuffer gets the nearest indexes */
+        for(uint16_t i = 0; i < w; i++) to[i] = _word2fb(src[i]);
+        if(!display_directWanted((uint8_t) row, framebuffer, true)) continue;
+        for(uint16_t i = 0; i < w; i++) directLine[x0 + i] = src[i];
+        directSend(row, x0, (int16_t) w);
+    }
+}
+
 void gfx_drawImage332Direct(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix,
                             uint16_t first, int16_t skip)
 {

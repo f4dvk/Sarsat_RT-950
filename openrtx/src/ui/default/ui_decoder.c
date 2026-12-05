@@ -27,6 +27,85 @@
 
 #define MHZ(x) ((uint32_t) ((x) * 1000000.0 + 0.5))
 
+#ifdef PLATFORM_RT950
+/*
+ * RT-950: these screens are drawn again by the display driver, full screen
+ * at the panel resolution (display_RT950.h). Each drawing function below
+ * also describes what it shows; the SSTV picture and the ISM band scan stay
+ * on the enlarged RD-55 screen.
+ */
+#include "drivers/display/display_RT950.h"
+extern volatile uint8_t rt950_fbMode;
+static const char *rdTitle = "";
+static char        rdFreq[16];
+static color_t     lineColor(uint8_t c);
+
+static uint16_t rd565(color_t c)
+{
+    return (uint16_t) (((c.r >> 3) << 11) | ((c.g >> 2) << 5) | (c.b >> 3));
+}
+
+static rt950Dec_t *rdBegin(uint8_t view, bool header)
+{
+    rt950Dec_t *d = rt950_decBuf();
+    memset(d, 0, sizeof(*d));
+    d->view   = view;
+    d->accent = rd565(th_color());
+    d->selRow = 0xFF;
+    snprintf(d->title, sizeof(d->title), "%s", rdTitle);
+    if(header)
+    {
+        d->header = 1;
+        snprintf(d->freq, sizeof(d->freq), "%s", rdFreq);
+        d->live.rssi    = (int16_t) last_state.rssi;
+        d->live.carrier = rtx_rxSquelchOpen() ? 1 : 0;
+    }
+    rt950_fbMode = 4;
+    return d;
+}
+
+static void rdHint(rt950Dec_t *d, const char *l, const char *r)
+{
+    snprintf(d->hintL, sizeof(d->hintL), "%s", (l != NULL) ? l : "");
+    snprintf(d->hintR, sizeof(d->hintR), "%s", (r != NULL) ? r : "");
+}
+
+/* the card of an entry; ix, iy: where its APRS symbol is on the RD-55 screen */
+static void rdCard(rt950Dec_t *d, const declog_entry_t *e, uint8_t kind, int16_t ix, int16_t iy)
+{
+    d->nlines = e->nlines;
+    d->warn   = (e->color[0] == DL_WARN) ? 1 : 0;
+    d->count  = e->count;
+    d->hasGeo = e->hasGeo;
+    d->brg    = e->brg;
+    d->dist_m = e->dist_m;
+    if(kind == DEC_APRS)
+    {
+        d->icon  = 1;
+        d->iconX = (uint8_t) (ix - 1);
+        d->iconY = (uint8_t) (iy - 1);
+    }
+    for(uint8_t i = 0; (i < e->nlines) && (i < RT950_DEC_LINES); i++)
+    {
+        uint8_t c = e->color[i];
+        snprintf(d->line[i], sizeof(d->line[i]), "%s", e->line[i]);
+        d->color[i] = rd565(lineColor(c));
+        d->fmt[i]   = (c == DL_POS) ? 2 :
+                      ((c == DL_ALT) || (c == DL_MOVE) || (c == DL_METEO) || (c == DL_TIME)) ? 1 : 0;
+    }
+}
+
+/* a message under the header; listening: the marker and the input level */
+static rt950Dec_t *rdMessage(const char *msg, color_t c, bool listening)
+{
+    rt950Dec_t *d = rdBegin(0, true);
+    snprintf(d->msg, sizeof(d->msg), "%s", msg);
+    d->msgColor = rd565(c);
+    d->sweep    = listening ? 1 : 0;
+    return d;
+}
+#endif
+
 static const modeDef_t modeDefs[DEC_COUNT] =
 {
     [DEC_SARSAT] = {"SARSAT",  "406 MHz beacons",   MHZ(400), MHZ(480), MHZ(406.025)},
@@ -235,6 +314,9 @@ static void drawHeader(const modeDef_t *m)
     if(hdrEntry != NULL) snprintf(f, sizeof(f), "%s", hdrEntry);
     else fmtFreq(hdrFreq ? hdrFreq : last_state.channel.rx_frequency, f, sizeof(f));
     th_textL(7, HDR_BASE, FONT_SIZE_8PT, th_amber, f);
+    #ifdef PLATFORM_RT950
+    snprintf(rdFreq, sizeof(rdFreq), "%s", f);
+    #endif
     int16_t xe = (int16_t) (7 + gfx_getTextWidth(FONT_SIZE_8PT, f) + 3);
 
     /* carrier dot + RSSI with a 6 segment bar; with Marg H, "MHz" then the
@@ -471,6 +553,22 @@ static void drawList(ui_state_t *ui, bool flash)
     static const char *const hDef[]  = {"MENU 5:lvl", "MENU 5", "MENU"};
     hintFit(l, (snap.kind == DEC_ISM) ? hIsm :
                ((snap.kind == DEC_MARINE) || (snap.kind == DEC_ACARS)) ? hChan : hDef, 3);
+    #ifdef PLATFORM_RT950
+    {
+        rt950Dec_t *d = rdBegin(1, true);
+        d->flash = (flash && (sel == 0)) ? 1 : 0;
+        rdCard(d, &snap.e[sel], snap.kind, 6, BODY_Y + 3);
+        for(uint8_t i = 0; (i < n) && (d->nrows < RT950_DEC_ROWS); i++)
+        {
+            if(i == sel) continue;
+            snprintf(d->row[d->nrows], sizeof(d->row[0]), "%s", snap.e[i].line[0]);
+            d->nrows++;
+        }
+        snprintf(d->status, sizeof(d->status), "%s", snap.status);
+        rdHint(d, l, ((snap.kind == DEC_ISM) ? hIsm :
+                      ((snap.kind == DEC_MARINE) || (snap.kind == DEC_ACARS)) ? hChan : hDef)[0]);
+    }
+    #endif
 }
 
 /* Full-screen card for one entry, reused by the live detail view and by the
@@ -523,6 +621,14 @@ static void drawEntryDetail(const declog_entry_t *e, uint8_t kind,
     }
 
     th_hint(footL, footR);
+    #ifdef PLATFORM_RT950
+    {
+        rt950Dec_t *d = rdBegin(2, false);
+        rdCard(d, e, kind, 6, (int16_t) (y + 3));
+        d->count = 0;                       /* in the hint line */
+        rdHint(d, footL, footR);
+    }
+    #endif
 }
 
 static void drawDetail(ui_state_t *ui)
@@ -580,6 +686,18 @@ static void drawLevel(void)
     else                            { v = "OK level";              c = th_ok;    }
     th_textC(SCREEN_W / 2, y + 8, FONT_SIZE_6PT, c, v);
     th_hint("volume max, hiss", "^v:gain  5");
+    #ifdef PLATFORM_RT950
+    {
+        rt950Dec_t *d = rdBegin(3, true);
+        d->gain      = g;
+        d->live.rms  = snap.rms;
+        d->live.peak = snap.peak;
+        d->live.dc   = snap.dc;
+        d->live.clip = snap.clip;
+        snprintf(d->status, sizeof(d->status), "%s", snap.status);
+        rdHint(d, "volume au max, souffle", "haut/bas: gain   5");
+    }
+    #endif
 }
 
 static void drawSstv(ui_state_t *ui)
@@ -594,8 +712,36 @@ static void drawSstv(ui_state_t *ui)
         int16_t mark = -1;
         if((ui->dec_view == 0) && v->inProgress && (v->srcHeight != 0))
             mark = (int16_t) (((uint32_t) (v->srcLine + 1) * SSTV_VIEW_H) / v->srcHeight);
+        #ifdef PLATFORM_RT950
+        /* the status is above the picture on the panel: no chip over it */
+        gfx_drawImage565Direct(o, SSTV_VIEW_W, SSTV_VIEW_H, v->pix, mark);
+        {
+            fmtFreq(last_state.channel.rx_frequency, rdFreq, sizeof(rdFreq));
+            rdTitle = "SSTV";
+            rt950Dec_t *d = rdBegin(0, true);
+            snprintf(d->status, sizeof(d->status), "%s", snap.status);
+            if(v->inProgress && (v->srcHeight != 0))
+            {
+                d->sweep = 1;
+                d->gain  = (uint8_t) (((uint32_t) (v->srcLine + 1) * 100u) / v->srcHeight);
+            }
+            rdHint(d, "#: frequence", "EXIT");
+            rt950_fbMode = 5;
+        }
+        if(v->inProgress && (v->srcHeight != 0))
+        {
+            uint32_t oy = ((uint32_t) (v->srcLine + 1) * SSTV_VIEW_H) / v->srcHeight;
+            if(oy < SSTV_VIEW_H)
+            {
+                point_t m = {0, (int16_t) oy};
+                gfx_drawRect(m, SSTV_VIEW_W, 1, th_amber, true);
+            }
+        }
+        return;
+        #else
         gfx_drawImage332Direct(o, SSTV_VIEW_W, SSTV_VIEW_H, v->pix,
                                (ui->dec_view == 0) ? 14 : 0, mark);
+        #endif
 #else
         gfx_drawImage565(o, SSTV_VIEW_W, SSTV_VIEW_H, v->pix);
 #endif
@@ -622,6 +768,16 @@ static void drawSstv(ui_state_t *ui)
     else
         drawListening();
     th_hint("Martin Scottie PD Robot", "EXIT");
+    #ifdef PLATFORM_RT950
+    {
+        rdTitle = "SSTV";
+        rt950Dec_t *d = (v->pix == NULL) ? rdMessage("Memoire insuffisante", th_alert, false)
+                                         : rdMessage("EN ECOUTE", th_text, true);
+        d->live.rms = snap.rms;
+        snprintf(d->status, sizeof(d->status), "%s", snap.status);
+        rdHint(d, "Martin Scottie PD Robot", "#:freq  EXIT");
+    }
+    #endif
 }
 
 /*
@@ -729,11 +885,22 @@ void _ui_drawHistory(ui_state_t *ui)
     gfx_clearScreen();
     th_setColor(th_rgb(120, 180, 255));
     th_statusBar("HISTORIQUE", false);
+    #ifdef PLATFORM_RT950
+    rdTitle = "HISTORIQUE";
+    #endif
 
     if(n == 0)
     {
         th_textC(SCREEN_W / 2, SCREEN_H / 2, FONT_SIZE_8PT, th_dim, "aucune trame");
         th_hint("", "EXIT");
+        #ifdef PLATFORM_RT950
+        {
+            rt950Dec_t *d = rdBegin(0, false);
+            snprintf(d->msg, sizeof(d->msg), "aucune trame");
+            d->msgColor = rd565(th_dim);
+            rdHint(d, "", "EXIT");
+        }
+        #endif
         return;
     }
     if(ui->hist_sel >= n) ui->hist_sel = (uint8_t) (n - 1);
@@ -782,6 +949,28 @@ void _ui_drawHistory(ui_state_t *ui)
         snprintf(foot, sizeof(foot), "%u/%u  %s", ui->hist_sel + 1, n, age);
         th_hint(foot, "ENTER:voir");
     }
+    #ifdef PLATFORM_RT950
+    {
+        /* the panel shows the ten frames at once */
+        rt950Dec_t *d = rdBegin(4, false);
+        for(uint8_t i = 0; (i < n) && (i < RT950_DEC_ROWS); i++)
+        {
+            if(!declog_histAt(i, &it)) break;
+            color_t mc = (it.kind == DEC_APRS) ? th_rgb(40, 200, 90) : th_modeColor(it.kind);
+            d->tagColor[i] = rd565(mc);
+            snprintf(d->tag[i], sizeof(d->tag[i]), "%s", _ui_modeDef(it.kind)->name);
+            snprintf(d->row[i], sizeof(d->row[i]), "%s", it.e.line[0]);
+            d->nrows = (uint8_t) (i + 1);
+        }
+        d->selRow = ui->hist_sel;
+        if(declog_histAt(ui->hist_sel, &it))
+        {
+            histAge(&it, age, sizeof(age));
+            snprintf(foot, sizeof(foot), "%u/%u  %s", ui->hist_sel + 1, n, age);
+            rdHint(d, foot, "MENU: voir");
+        }
+    }
+    #endif
 }
 
 void _ui_drawDecoder(ui_state_t *ui)
@@ -806,13 +995,20 @@ void _ui_drawDecoder(ui_state_t *ui)
     }
     bool flash = (now < ui->sarsat_flash_until);
 
+    #ifdef PLATFORM_RT950
+    if((ui->dec_kind == DEC_SSTV) && !ui->dec_fin)      /* #: frequency entry below */
+    #else
     if(ui->dec_kind == DEC_SSTV)
+    #endif
     {
         drawSstv(ui);
         return;
     }
 
     const modeDef_t *m = _ui_modeDef(ui->dec_kind);
+    #ifdef PLATFORM_RT950
+    rdTitle = m->name;
+    #endif
 
     if(ui->dec_view == 2 && snap.n > 0)
     {
@@ -853,12 +1049,18 @@ void _ui_drawDecoder(ui_state_t *ui)
     {
         drawListening();
         th_hint("0-9 MHz.kHz MENU", "EXIT");
+        #ifdef PLATFORM_RT950
+        rdHint(rdMessage("Frequence MHz.kHz", th_text, false), "0-9   MENU: valider", "EXIT");
+        #endif
         return;
     }
     if(snap.noMemory)
     {
         th_textC(SCREEN_W / 2, 74, FONT_SIZE_8PT, th_alert, "Out of memory");
         th_hint(NULL, "EXIT");
+        #ifdef PLATFORM_RT950
+        rdHint(rdMessage("Memoire insuffisante", th_alert, false), "", "EXIT");
+        #endif
         return;
     }
     if(ui->dec_view == 1)
@@ -875,6 +1077,16 @@ void _ui_drawDecoder(ui_state_t *ui)
         hintFit(m->descr, (ui->dec_kind == DEC_ISM) ? lIsm :
                           ((ui->dec_kind == DEC_MARINE) || (ui->dec_kind == DEC_ACARS))
                                                        ? lChan : lDef, 2);
+        #ifdef PLATFORM_RT950
+        {
+            rt950Dec_t *d = rdMessage("EN ECOUTE", th_text, true);
+            d->live.rms = snap.rms;
+            snprintf(d->status, sizeof(d->status), "%s", snap.status);
+            rdHint(d, m->descr, ((ui->dec_kind == DEC_ISM) ? lIsm :
+                                 ((ui->dec_kind == DEC_MARINE) || (ui->dec_kind == DEC_ACARS))
+                                                              ? lChan : lDef)[0]);
+        }
+        #endif
         return;
     }
     drawList(ui, flash);

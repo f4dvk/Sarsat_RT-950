@@ -97,7 +97,26 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_MSGSTATE = 0x10, BTL_MSGSEND, BTL_RPTSEND, BTL_SARSEND,
                     BTL_MSGRX, BTL_STNRX, BTL_POLL, BTL_TRAFFIC,
                     BTL_DECRX, BTL_IMGINFO, BTL_IMGREAD, BTL_SSTVTX,
-                    BTL_MODESET };
+                    BTL_MODESET, BTL_SPEED, BTL_PANEL, BTL_VFOSEL };
+/* The POLL status ends with model(1): 1 = RD-55 Pro, 2 = RT-950 Pro (absent
+ * on older firmware: RD-55).
+ * BTL_PANEL (0x1E), RT-950: what its main screen shows, for the copy of the
+ * screen in the application ->
+ *   active(1: VFO in use, 0..2) status(1: 0 standby, 1 receiving, 2 TX)
+ *   flags(1: b0 second receiver running, b1 audio spectrum) sql(1)
+ *   vbat(2, mV) charge(1, %) rssi(2 s16 dBm) step(4, Hz), then three VFOs,
+ *   A B C, 25 bytes each: rx(4 Hz) txoff(4 s32 Hz) mode(1: 0 FM, 1 AM,
+ *   2 DISC, 3 decoder) flags(1: b0 memory channel, b1 25 kHz, b2 APRS VFO)
+ *   chan(2) pwr(1: 'L' 'M' 'H') name[12].
+ * A radio without this screen does not answer.
+ * BTL_VFOSEL (0x1F) vfo(1: 0..2) -> status(1): the VFO in use, as the A/B/C
+ * key of the radio (from its main screen only). */
+/* BTL_SPEED (0x1D), RT-950: serial speed between the radio and its Bluetooth
+ * module. sel(1: 0 = 9600 baud, 2 = 115200, FF = ask only) -> status(1)
+ * cur(1: the speed in use when the reply was sent). The radio changes its
+ * side once the reply is gone; the application then tells the module (20
+ * bytes on its FF31 characteristic: 3F 3F 3F 3F sel, then 15 values 0..98).
+ * A radio whose module has a fixed speed (RD-55) does not answer. */
 /* BTL_POLL (0x16): the app asks for the next pending item; the radio replies
  * with one -- a MSGSTATE change, then a heard station (STNRX), then a received
  * message (MSGRX), then an empty POLL reply when nothing waits. The app polls
@@ -130,6 +149,10 @@ void btlink_pushAprs(void);
  * 0 = the mode's own frequency; rxmode as in the POLL status (b0-1 FM/DISC/
  * AM, b4 narrow), 0xFF = keep. False when nothing is asked. */
 bool btlink_takeModeRequest(uint8_t *kind, uint32_t *freq, uint8_t *rxmode);
+
+/* VFO asked by the app (BTL_VFOSEL), consumed by the UI thread; false when
+ * nothing is asked. */
+bool btlink_takeVfoRequest(uint8_t *vfo);
 
 #ifdef __cplusplus
 }

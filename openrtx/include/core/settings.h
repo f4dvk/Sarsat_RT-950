@@ -101,6 +101,9 @@ typedef struct
     uint8_t  aprs_beacon;         // APRS TX: beacon period, index in aprsBeaconMin[] (0 = off), was spare
     uint8_t  aprs_lvl;            // APRS TX: audio level 1..15, 0 = default (APRS_LVL_DEF), was spare
     int8_t   tone_trim;           // Key function 1750: tone frequency - 1750 Hz (Service -> Tone), was spare
+#ifdef PLATFORM_RT950
+    uint8_t  aprs_vfo;            // RT-950: VFO kept on APRS by the second receiver, 0 none, 1..3 = A, B, C
+#endif
 }
 __attribute__((packed)) settings_t;
 
@@ -313,5 +316,60 @@ static inline void am_boostSet(settings_t *s, uint8_t steps)
     fm_txInit(s);
     s->fmtx.amGain = (uint8_t) (((steps > 15) ? 15 : steps) + 1);
 }
+
+#ifdef PLATFORM_RT950
+/*
+ * RT-950: correction of the level in dBm, one per band, the bands of the
+ * UV-K5 (asked by the user, 2026-12-05). The 137-174 MHz and 400-470 MHz
+ * bands keep the two settings there were (rssi_cal_vhf, rssi_cal_uhf); the
+ * five others are in the spare bytes of fmtx.
+ */
+#define RT950_RSSI_BANDS 7
+
+static inline uint8_t rt950_rssiBand(uint32_t hz)
+{
+    if(hz < 108000000u) return 0;
+    if(hz < 137000000u) return 1;
+    if(hz < 174000000u) return 2;
+    if(hz < 350000000u) return 3;
+    if(hz < 400000000u) return 4;
+    if(hz < 470000000u) return 5;
+    return 6;
+}
+
+static inline const char *rt950_rssiBandName(uint8_t band)
+{
+    static const char *const n[RT950_RSSI_BANDS] =
+        { "<108", "108-137", "137-174", "174-350", "350-400", "400-470", ">470" };
+    return n[(band < RT950_RSSI_BANDS) ? band : 0];
+}
+
+/* index in fmtx._spare of the bands 0, 1, 3, 4, 6 */
+static inline int8_t rt950_rssiSpare(uint8_t band)
+{
+    static const int8_t idx[RT950_RSSI_BANDS] = { 0, 1, -1, 2, 3, -1, 4 };
+    return idx[(band < RT950_RSSI_BANDS) ? band : 0];
+}
+
+static inline int8_t rt950_rssiCal(const settings_t *s, uint8_t band)
+{
+    if(band == 2) return s->rssi_cal_vhf;
+    if(band == 5) return s->rssi_cal_uhf;
+    if(s->fmtx.magic != FMTX_MAGIC) return 0;
+    int8_t v = (int8_t) s->fmtx._spare[rt950_rssiSpare(band)];
+    return ((v < -40) || (v > 40)) ? 0 : v;
+}
+
+static inline void rt950_rssiCalSet(settings_t *s, uint8_t band, int8_t v)
+{
+    if(band == 2)      s->rssi_cal_vhf = v;
+    else if(band == 5) s->rssi_cal_uhf = v;
+    else
+    {
+        fm_txInit(s);
+        s->fmtx._spare[rt950_rssiSpare(band)] = (uint8_t) v;
+    }
+}
+#endif
 
 #endif /* SETTINGS_H */

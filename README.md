@@ -1,3 +1,11 @@
+# Sarsat_RT-950
+
+> **Ce dépôt est le portage sur le Radtel RT-950 Pro** (AT32F403A, deux BK4829,
+> écran 240×320) du firmware **Sarsat_RD-55**, dont la description suit et reste
+> valable pour les menus et les décodeurs. L'écran principal montre les trois
+> VFO A/B/C à la résolution de la dalle. Matériel, état, construction et
+> flashage : **[README_RT950.md](README_RT950.md)**.
+
 # Sarsat_RD-55
 
 > **Ce dépôt est le portage sur le Baofeng RD-55 Pro** (BF-5RH, microcontrôleur
