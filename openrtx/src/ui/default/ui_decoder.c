@@ -659,7 +659,7 @@ static void drawLevel(void)
     y += 12;
 
     th_textL(4, y + 8, FONT_SIZE_6PT, th_dim, "peak");
-    lit = (uint8_t) ((snap.peak * 16) / 2048);
+    lit = (uint8_t) ((snap.peak * 16) / ADC_TAP_SWING);
     if(lit > 16) lit = 16;
     th_segBar(30, y + 1, SCREEN_W - 66, 7, 16, lit, true, th_color());
     snprintf(s, sizeof(s), "%u", snap.peak);
@@ -672,16 +672,20 @@ static void drawLevel(void)
     th_textR(SCREEN_W - 4, y + 8, FONT_SIZE_6PT, snap.clip ? th_alert : th_text, s);
     y += 13;
 
+    #ifdef PLATFORM_RT950
+    uint8_t g = rt950_decGain(&last_state.settings, dec_rawTap(snap.kind));
+    #else
     uint8_t g = last_state.settings.sarsat_gain;
+    #endif
     snprintf(s, sizeof(s), "gain %u", g);
     th_textL(4, y + 9, FONT_SIZE_8PT, th_amber, s);
     th_segBar(58, y + 3, SCREEN_W - 62, 7, 15, g, false, th_amber);
     y += 15;
 
     const char *v; color_t c;
-    int off = (int) snap.dc - 2048;
+    int off = (int) snap.dc - ADC_TAP_REST;
     if(snap.clip > 0)               { v = "CLIPPING: lower gain";  c = th_alert; }
-    else if((off > 700) || (off < -700)) { v = "ADC bias, check tap"; c = th_alert; }
+    else if((off > ADC_TAP_TOL) || (off < -ADC_TAP_TOL)) { v = "ADC bias, check tap"; c = th_alert; }
     else if(snap.rms < 40)          { v = "too weak: raise gain";  c = th_amber; }
     else                            { v = "OK level";              c = th_ok;    }
     th_textC(SCREEN_W / 2, y + 8, FONT_SIZE_6PT, c, v);

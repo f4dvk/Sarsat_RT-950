@@ -6,8 +6,8 @@ redessiné à la résolution de sa dalle. Il suit le dépôt Sarsat_RD-55 (remot
 `rd55`) : les évolutions du RD-55 se récupèrent par `git pull rd55 master`.
 
 > **Poste neuf** : le firmware fait passer la puce en mode 224 Ko de RAM à son
-> premier démarrage, puis redémarre. Cette bascule automatique **n'a pas encore
-> été essayée** sur un poste d'usine ; voir « Mémoire : mode 224 Ko ».
+> premier démarrage, puis redémarre de lui-même (validé sur un poste d'usine
+> le 5 décembre 2026).
 
 ## Matériel
 
@@ -50,6 +50,33 @@ en dBm par bande (Service → DbmCal).
 
 Non fait : réception HF par le SI4732.
 
+### Entrée audio du microcontrôleur
+
+Mesuré sur le poste : l'audio des puces radio arrive au microcontrôleur (PA2)
+avec un niveau de repos de 1208 points (pas le milieu d'échelle), plafonne
+vers 3100, et passe par un **filtre passe-haut de la carte vers 300 Hz** : un
+bit n'arrive pas en palier mais en impulsion à chaque transition. Le firmware
+en tient compte :
+
+- seuils d'alerte et d'écrêtage des écrans de niveau calés sur ces valeurs ;
+- filtre inverse (un étage, 350 Hz, arrêté sous 40 Hz) appliqué avant les
+  décodeurs SARSAT, sondes, ISM et Marine (`OpMode_Decoder.cpp`) ; POCSAG : le
+  1200 et le 2400 Bd et le FLEX reçoivent l'audio corrigé, le 512 Bd l'audio
+  brut (`dec_pocsag.c`). Validé en POCSAG aux trois débits ; pas encore sur
+  les autres modes ;
+- deux réglages « Gain dec » : sortie filtrée de la puce (SARSAT, APRS, SSTV,
+  ACARS) et sortie discriminateur brute (POCSAG, sondes, ISM, Marine). Vue
+  niveau du décodeur (touche 5), haut / bas.
+
+### Calcul flottant
+
+Le processeur est un Cortex-M4F. Les décodeurs qui calculent en simple
+précision sur chaque échantillon (`rt950_fpu_files` dans `meson.build`) sont
+compilés pour son unité de calcul flottant : en logiciel le décodeur POCSAG
+mettait 59 ms pour 50 ms d'audio, il en met 14. Le noyau (portage Cortex-M3)
+ne sauvegarde pas les registres de cette unité : ces fichiers ne doivent
+s'exécuter que dans le fil `rtx`.
+
 ### Second récepteur APRS
 
 Un des trois VFO peut être désigné « APRS » : l'autre puce radio y reste à
@@ -65,7 +92,9 @@ Android du RD-55 s'y connecte telle quelle. Il démarre à 9600 bauds ; l'appli
 de ce dépôt (`android/`) le fait passer à 115200 (trame SPEED, puis 20 octets
 sur la caractéristique FF31 du module), affiche le nom du poste connecté et
 offre un onglet « Écran » : la copie de l'écran à trois VFO, avec choix du VFO,
-de la fréquence et du mode. Protocole : `platform/drivers/BT/btlink_RD55.h`.
+de la fréquence et du mode, et un onglet « Canaux » pour lire, créer,
+modifier et supprimer les canaux mémoire. Protocole :
+`platform/drivers/BT/btlink_RD55.h`.
 
 ## Mémoire : mode 224 Ko
 
@@ -83,9 +112,8 @@ de redémarrer : le poste redémarre donc une fois de lui-même après le premie
 flash. Si l'écriture ne tient pas, il s'arrête là sans réessayer ; on le
 remet alors en mode UPDATE pour lui donner un autre firmware.
 
-**Cette bascule au démarrage n'a pas encore été essayée sur un poste en
-96 Ko** : le poste de développement avait été basculé par une version
-antérieure, depuis le firmware en fonctionnement.
+Bascule validée sur un poste d'usine le 5 décembre 2026. La version
+`rt950-v2026.12.05`, antérieure, ne démarre pas sur un poste en 96 Ko.
 
 Le firmware d'usine continue de fonctionner sur un poste en mode 224 Ko.
 
@@ -112,19 +140,31 @@ python3 firmware_upload.py upload /dev/ttyUSB0 release/sarsat_rt950.BTF
 ```
 
 Le firmware reconnaît la demande de mise à jour sur le câble et redémarre dans
-le chargeur. Si le poste ne démarre plus : l'éteindre, le rallumer en tenant
-les deux touches latérales du bas (mode UPDATE), puis la même commande avec
-`--ptt`. Le chargeur d'usine (12 Ko en 0x08000000) n'est jamais réécrit.
+le chargeur. Si le poste ne démarre plus : bouton laissé sur marche, retirer
+la batterie, tenir les deux touches latérales du bas, remettre la batterie en
+les tenant (mode UPDATE ; éprouvé sur un poste qui redémarrait en boucle),
+puis la même commande avec `--ptt`. Le chargeur d'usine (12 Ko en 0x08000000) n'est jamais réécrit.
 
 Retour au firmware d'usine : flasher son .BTF de la même façon. Il n'est pas
 dans ce dépôt (c'est le firmware de Radtel).
 
 ## Restes de mise au point
 
-`RT950_BOOTLOG` (hwconfig.h) laisse sur la console du câble : le journal de
-démarrage, les touches, l'étalonnage de puissance lu, la trace d'émission et
-des commandes de banc pour le module Bluetooth (ESC `!` `P0`/`P1` : son
-alimentation ; ESC `!` `B0`..`B5` : sonde série à 9600…115200 bauds).
+`RT950_BOOTLOG` (hwconfig.h) laisse sur la console du câble le journal de
+démarrage, les touches, l'étalonnage de puissance lu, la trace d'émission, et
+des commandes de banc (ESC `!` puis) :
+
+| Commande | Effet |
+|---|---|
+| `P0` / `P1` | alimentation du module Bluetooth |
+| `B0`..`B5` | sonde série du module : arrêt, 9600, 19200, 38400, 57600, 115200 bauds |
+| `Wrrvvvv` / `Rrr0000` | écrit / lit le registre `rr` de la puce radio en service (`F0`, `F1` : les deux fréquences du filtre correcteur, en Hz) |
+| `A0`..`A2` | entrée audio PA2 en analogique, tirage haut, tirage bas, puis son niveau |
+| `D0` | restitue 1,4 s de l'audio vu par le décodeur (8 bits, en hexadécimal) |
+| `T1` / `T0` | charge du décodeur affichée toutes les 5 s |
+
+`tools/pocsag_libresdr.py` émet des trames POCSAG d'essai à 512, 1200 et
+2400 Bd avec un LibreSDR ou un PlutoSDR.
 
 ## Sources
 

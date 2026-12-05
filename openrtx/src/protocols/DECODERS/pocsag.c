@@ -318,6 +318,16 @@ void pocsag_sample(pocsag_t* p, float x)
     for (k = 0; k < p->n; k++) sample(p, &p->d[k], y);
 }
 
+void pocsag_sample2(pocsag_t* p, float x512, float x)
+{
+    float y  = x - p->dc_x + 0.999f * p->dc_y;
+    float y5 = x512 - p->dc2_x + 0.999f * p->dc2_y;
+    int k;
+    p->dc_x  = x;    p->dc_y  = y;
+    p->dc2_x = x512; p->dc2_y = y5;
+    for (k = 0; k < p->n; k++) sample(p, &p->d[k], (p->d[k].baud == 512) ? y5 : y);
+}
+
 void pocsag_flush(pocsag_t* p)
 {
     int k;

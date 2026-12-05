@@ -69,7 +69,12 @@ bool sarsat_engine_feed(sarsat_engine_t *e, const int16_t *raw, int n)
         if (s < -32768) s = -32768;
 
         /* rails / extrema bookkeeping, per hop slot */
+        /* RT-950: its input stops at about 3100 counts, not at full scale */
+#ifdef PLATFORM_RT950
+        if (r <= 2 || r >= 3090) e->hop_clip[e->hop_slot]++;
+#else
         if (r == 0 || r == 4095) e->hop_clip[e->hop_slot]++;
+#endif
         if (r < e->hop_min[e->hop_slot]) e->hop_min[e->hop_slot] = (uint16_t)r;
         if (r > e->hop_max[e->hop_slot]) e->hop_max[e->hop_slot] = (uint16_t)r;
         if (++e->hop_pos >= e->hop) {

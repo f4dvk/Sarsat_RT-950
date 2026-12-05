@@ -13,6 +13,8 @@
 #include "rtx/aprsmsg.h"
 #include "rtx/decoders.h"
 #include "core/crc.h"
+#include "core/cps.h"
+#include "interfaces/cps_io.h"
 #ifdef PLATFORM_RT950
 #include "drivers/display/display_RT950.h"
 #endif
@@ -159,6 +161,66 @@ static volatile uint8_t  modeReqKind = 0xFE;     /* 0xFE = none */
 static uint32_t          modeReqFreq = 0;
 static uint8_t           modeReqRx   = 0xFF;     /* 0xFF = keep */
 static volatile uint8_t  vfoReq      = 0xFF;     /* VFO asked (BTL_VFOSEL), 0xFF = none */
+
+/* Channel change asked (BTL_CHWRITE / BTL_CHDEL), applied by the UI thread */
+static volatile uint8_t  chOp        = 0;        /* 0 none, 1 write, 2 delete */
+static uint16_t          chPos       = 0;
+static uint8_t           chWire[BTL_CH_WIRE];
+static volatile uint8_t  chResult    = BTL_OK;
+static volatile uint8_t  chSerial    = 0;
+
+static void chanToWire(const channel_t *c, uint8_t *w)
+{
+    wr32(w, c->rx_frequency);
+    wr32(w + 4, c->tx_frequency);
+    wr32(w + 8, c->power);
+    w[12] = (uint8_t) (((c->bandwidth == BW_25) ? 1 : 0) | (c->rx_only ? 4 : 0) |
+                       (c->discri ? 8 : 0) | (c->am ? 16 : 0));
+    w[13] = c->mode;
+    w[14] = (uint8_t) ((c->fm.rxToneEn ? 0x80 : 0) | c->fm.rxTone);
+    w[15] = (uint8_t) ((c->fm.txToneEn ? 0x80 : 0) | c->fm.txTone);
+    w[16] = c->fm.rxDcs;
+    w[17] = c->fm.txDcs;
+    memset(w + 18, 0, 16);
+    strncpy((char *) (w + 18), c->name, 16);
+}
+
+void btlink_chanFromWire(const uint8_t *w, void *channel)
+{
+    channel_t *c = (channel_t *) channel;
+    c->rx_frequency = rd32(w);
+    c->tx_frequency = rd32(w + 4);
+    c->power        = rd32(w + 8);
+    c->bandwidth    = (w[12] & 1) ? BW_25 : BW_12_5;
+    c->rx_only      = (w[12] & 4) ? 1 : 0;
+    c->discri       = (w[12] & 8) ? 1 : 0;
+    c->am           = (w[12] & 16) ? 1 : 0;
+    c->mode         = (w[13] == OPMODE_FM) ? OPMODE_FM : c->mode;
+    c->fm.rxToneEn  = (w[14] & 0x80) ? 1 : 0;
+    c->fm.rxTone    = (uint8_t) (((w[14] & 0x7F) < CTCSS_FREQ_NUM) ? (w[14] & 0x7F) : 0);
+    c->fm.txToneEn  = (w[15] & 0x80) ? 1 : 0;
+    c->fm.txTone    = (uint8_t) (((w[15] & 0x7F) < CTCSS_FREQ_NUM) ? (w[15] & 0x7F) : 0);
+    c->fm.rxDcs     = w[16];
+    c->fm.txDcs     = w[17];
+    memset(c->name, 0, sizeof(c->name));
+    memcpy(c->name, w + 18, 16);
+}
+
+bool btlink_takeChanRequest(uint8_t *op, uint16_t *pos, uint8_t wire[BTL_CH_WIRE])
+{
+    if(chOp == 0) return false;
+    *op  = chOp;
+    *pos = chPos;
+    memcpy(wire, chWire, BTL_CH_WIRE);
+    return true;
+}
+
+void btlink_chanDone(bool ok)
+{
+    chResult = ok ? BTL_OK : BTL_FLASH;
+    chSerial++;
+    chOp = 0;                                    /* last: frees the slot */
+}
 
 /* Radio status, the payload of an empty POLL reply: freq(4) rssi(2 s16)
  * kind(1) flags(1) sstvState(1) sstvPct(1). Reads of the shared state are
@@ -489,6 +551,52 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             reply(type, seq, r, 1);
             break;
         #endif
+
+        case BTL_CHLIST:
+        {
+            uint16_t n = cps_rd55_channelCount();
+            r[0] = (uint8_t) n;                  r[1] = (uint8_t) (n >> 8);
+            r[2] = (uint8_t) RD55_MAX_CHANNELS;  r[3] = (uint8_t) (RD55_MAX_CHANNELS >> 8);
+            r[4] = chResult;
+            r[5] = chSerial;
+            reply(type, seq, r, 6);
+            break;
+        }
+
+        case BTL_CHREAD:
+        {
+            uint8_t  *o   = frame + 4;
+            uint16_t  pos = (len >= 2) ? (uint16_t) (p[0] | (p[1] << 8)) : 0xFFFF;
+            channel_t ch;
+            o[1] = (uint8_t) pos; o[2] = (uint8_t) (pos >> 8);
+            if((len < 2) || (cps_readChannel(&ch, pos) < 0))
+            {
+                o[0] = BTL_BADREQ;
+                reply(type, seq, o, 3);
+                break;
+            }
+            o[0] = BTL_OK;
+            chanToWire(&ch, o + 3);
+            reply(type, seq, o, 3 + BTL_CH_WIRE);
+            break;
+        }
+
+        case BTL_CHWRITE:
+        case BTL_CHDEL:
+        {
+            uint8_t need = (type == BTL_CHWRITE) ? (2 + BTL_CH_WIRE) : 2;
+            if(len < need) r[0] = BTL_BADREQ;
+            else if(chOp != 0) r[0] = BTL_BUSY;
+            else
+            {
+                chPos = (uint16_t) (p[0] | (p[1] << 8));
+                if(type == BTL_CHWRITE) memcpy(chWire, p + 2, BTL_CH_WIRE);
+                chOp  = (type == BTL_CHWRITE) ? 1 : 2;      /* last: it arms */
+                r[0]  = BTL_OK;
+            }
+            reply(type, seq, r, 1);
+            break;
+        }
 
         case BTL_SPEED:
         {

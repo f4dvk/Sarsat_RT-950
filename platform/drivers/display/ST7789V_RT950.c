@@ -39,6 +39,7 @@
 #include "display_RT950.h"
 #include "core/afspec.h"
 #include "rtx/sarsat_rx.h"
+#include "rtx/decoders.h"
 
 #pragma GCC optimize("O2")
 
@@ -1611,16 +1612,16 @@ static void drawDecoder(bool full, const uint8_t *fb)
         meter(52, (uint16_t) (top + 10), 134, 10, dec.live.rms, 600, dec.accent);
         snprintf(s, sizeof(s), "%u", (unsigned) dec.live.rms);
         drawText(190, top + 6, 48, DEC_LH, decFont, DEC_LB, s, C_TEXT, C_BG);
-        meter(52, (uint16_t) (top + 36), 134, 10, dec.live.peak, 2048, 0x041F);
+        meter(52, (uint16_t) (top + 36), 134, 10, dec.live.peak, ADC_TAP_SWING, 0x041F);
         snprintf(s, sizeof(s), "%u", (unsigned) dec.live.peak);
         drawText(190, top + 32, 48, DEC_LH, decFont, DEC_LB, s, C_TEXT, C_BG);
         snprintf(s, sizeof(s), "dc %u    clip %u%%", (unsigned) dec.live.dc, (unsigned) dec.live.clip);
         drawText(8, top + 62, 228, DEC_LH, decFont, DEC_LB, s, dec.live.clip ? C_TX : C_TEXT, C_BG);
 
         const char *v; uint16_t c;
-        int off = (int) dec.live.dc - 2048;
+        int off = (int) dec.live.dc - ADC_TAP_REST;
         if(dec.live.clip > 0)                { v = "ECRETAGE: baisser gain";   c = C_TX;    }
-        else if((off > 700) || (off < -700)) { v = "polarisation ADC";         c = C_TX;    }
+        else if((off > ADC_TAP_TOL) || (off < -ADC_TAP_TOL)) { v = "polarisation ADC"; c = C_TX; }
         else if(dec.live.rms < 40)           { v = "trop faible: monter gain"; c = C_AMBER; }
         else                                 { v = "niveau OK";                c = C_GREEN; }
         centred((uint16_t) (top + 150), 22, &UbuntuRegular12pt7b, 17, v, c, C_BG);

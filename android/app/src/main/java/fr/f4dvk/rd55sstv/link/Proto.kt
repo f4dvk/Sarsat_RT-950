@@ -43,6 +43,10 @@ object Proto {
     const val SPEED = 0x1D     // RT-950 : vitesse série du module (0 = 9600, 2 = 115200, FF = lire)
     const val PANEL = 0x1E     // RT-950 : ce que montre son écran principal (3 VFO)
     const val VFOSEL = 0x1F    // RT-950 : VFO en service (0..2)
+    const val CHLIST = 0x20    // canaux mémoire : nombre, résultat du dernier changement
+    const val CHREAD = 0x21    // lire un canal (position)
+    const val CHWRITE = 0x22   // écrire un canal (position, FFFF = nouveau)
+    const val CHDEL = 0x23     // supprimer un canal
 
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1
@@ -147,7 +151,7 @@ class ReplyParser {
             // un octet de type hors protocole = pas un début de trame : on se
             // resynchronise tout de suite au lieu d'attendre une longueur fantôme
             val t = buf[i + 1].toInt() and 0x7F
-            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.VFOSEL) { i++; continue }
+            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.CHDEL) { i++; continue }
             val n = buf[i + 3].toInt() and 0xFF
             if (n > 168) { i++; continue }              // IMGREAD 161, DECRX ≤ 160
             if (buf.size - i < n + 6) break

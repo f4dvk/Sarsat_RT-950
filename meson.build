@@ -1115,10 +1115,39 @@ rd55_opts = {
   'link_args'          : ['-Wl,-T../platform/mcu/AIR32F103/linker_script.ld'],
 }
 
+# RT-950: its AT32F403A is a Cortex-M4F. The decoders that compute in single
+# precision on every sample are compiled for its FPU ("softfp": same calling
+# convention as the rest of the firmware, which stays soft-float): in software
+# the POCSAG decoder took 59 ms for 50 ms of audio and lost every other block
+# (measured 2026-12-05). They only ever run in the rtx thread, the only one to
+# touch the FPU registers: the kernel (a Cortex-M3 port) does not save them,
+# and the automatic saving on interrupts is switched off (system_at32f403a.c).
+rt950_fpu_files = ['openrtx/src/protocols/DECODERS/pocsag.c',
+                   'openrtx/src/protocols/DECODERS/flex.c',
+                   'openrtx/src/protocols/DECODERS/dec_pocsag.c',
+                   'openrtx/src/protocols/DECODERS/ookpulse.c',
+                   'openrtx/src/protocols/DECODERS/fskburst.c',
+                   'openrtx/src/protocols/DECODERS/dec_acars.c',
+                   'openrtx/src/protocols/DECODERS/sstv_decoder.cpp',
+                   'openrtx/src/protocols/DECODERS/cordic.cpp']
+rt950_main_src = []
+foreach f : rt950_src
+  if not rt950_fpu_files.contains(f)
+    rt950_main_src += f
+  endif
+endforeach
+rt950_fpu_args = rt950_args + ['-mcpu=cortex-m4', '-mfpu=fpv4-sp-d16', '-mfloat-abi=softfp']
+rt950_fpu_lib  = static_library('rt950_fpu', rt950_fpu_files,
+                                include_directories : rt950_inc,
+                                c_args              : rt950_fpu_args,
+                                cpp_args            : rt950_fpu_args,
+                                build_by_default    : false)
+rt950_fpu_dep  = declare_dependency(link_with : rt950_fpu_lib)
+
 rt950_opts = {
-  'sources'            : rt950_src,
+  'sources'            : rt950_main_src,
   'include_directories': rt950_inc,
-  'dependencies'       : [codec2_dep],
+  'dependencies'       : [codec2_dep, rt950_fpu_dep],
   'c_args'             : rt950_args,
   'cpp_args'           : rt950_args,
   'link_args'          : ['-Wl,-T../platform/mcu/AT32F403A/linker_script.ld',

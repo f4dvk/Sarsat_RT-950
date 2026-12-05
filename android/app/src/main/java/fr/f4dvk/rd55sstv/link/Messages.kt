@@ -114,6 +114,73 @@ data class RadioPanel(
     val at: Long = 0,
 )
 
+/** Un canal mémoire du poste (34 octets sur le lien, btlink_RD55.h). */
+data class MemChannel(
+    val pos: Int = NEW,           // position dans la liste ; 199 = canal APRS ; NEW = à créer
+    val rxHz: Long = 145_500_000,
+    val txHz: Long = 145_500_000,
+    val powerMw: Int = 1000,      // 1000 bas, 2500 moyen, 5000 haut
+    val wide: Boolean = true,     // 25 kHz, sinon 12,5
+    val rxOnly: Boolean = false,
+    val discri: Boolean = false,
+    val am: Boolean = false,
+    val mode: Int = 1,            // enum opmode du firmware, 1 = FM
+    val rxTone: Int = -1,         // indice dans la table CTCSS, -1 = aucun
+    val txTone: Int = -1,
+    val rxDcs: Int = 0,
+    val txDcs: Int = 0,
+    val name: String = "",
+) {
+    val isAprs: Boolean get() = pos == APRS
+
+    fun wire(): ByteArray {
+        val b = ByteArray(34)
+        fun w32(at: Int, v: Long) { for (i in 0 until 4) b[at + i] = (v shr (8 * i)).toByte() }
+        w32(0, rxHz); w32(4, txHz); w32(8, powerMw.toLong())
+        b[12] = ((if (wide) 1 else 0) or (if (rxOnly) 4 else 0) or (if (discri) 8 else 0) or
+                 (if (am) 16 else 0)).toByte()
+        b[13] = mode.toByte()
+        b[14] = (if (rxTone >= 0) 0x80 or rxTone else 0).toByte()
+        b[15] = (if (txTone >= 0) 0x80 or txTone else 0).toByte()
+        b[16] = rxDcs.toByte(); b[17] = txDcs.toByte()
+        val n = name.toByteArray(Charsets.ISO_8859_1)
+        System.arraycopy(n, 0, b, 18, minOf(n.size, 16))
+        return b
+    }
+
+    companion object {
+        const val NEW = 0xFFFF
+        const val APRS = 199
+        /** Table CTCSS du firmware, en dixièmes de Hz. */
+        val CTCSS = intArrayOf(670, 693, 719, 744, 770, 797, 825, 854, 885, 915, 948, 974, 1000, 1035,
+            1072, 1109, 1148, 1188, 1230, 1273, 1318, 1365, 1413, 1462, 1514, 1567,
+            1598, 1622, 1655, 1679, 1713, 1738, 1773, 1799, 1835, 1862, 1899, 1928,
+            1966, 1995, 2035, 2065, 2107, 2181, 2257, 2291, 2336, 2418, 2503, 2541)
+
+        fun parse(pos: Int, p: ByteArray, at: Int): MemChannel {
+            fun u8(a: Int) = p[at + a].toInt() and 0xFF
+            fun u32(a: Int) = u8(a).toLong() or (u8(a + 1).toLong() shl 8) or
+                (u8(a + 2).toLong() shl 16) or (u8(a + 3).toLong() shl 24)
+            val fl = u8(12)
+            fun tone(v: Int) = if (v and 0x80 != 0 && (v and 0x7F) < CTCSS.size) v and 0x7F else -1
+            return MemChannel(pos = pos, rxHz = u32(0), txHz = u32(4), powerMw = u32(8).toInt(),
+                wide = fl and 1 != 0, rxOnly = fl and 4 != 0, discri = fl and 8 != 0, am = fl and 16 != 0,
+                mode = u8(13), rxTone = tone(u8(14)), txTone = tone(u8(15)),
+                rxDcs = u8(16), txDcs = u8(17),
+                name = String(p, at + 18, 16, Charsets.ISO_8859_1).substringBefore('\u0000').trim())
+        }
+    }
+}
+
+/** La liste des canaux mémoire du poste, telle que l'appli l'a lue. */
+data class ChannelList(
+    val count: Int = -1,          // -1 : pas encore demandée, ou poste sans cette fonction
+    val max: Int = 200,
+    val items: Map<Int, MemChannel> = emptyMap(),
+    val loading: Boolean = false,
+    val note: String = "",
+)
+
 /** Une ligne d'une entrée décodée, avec sa couleur declog (DL_*). */
 data class DecLine(val color: Int, val text: String)
 
@@ -161,6 +228,7 @@ data class MsgUi(
     val decoded: List<DecEntry> = emptyList(), // miroir du journal des décodeurs, récent en tête
     val sstv: SstvRx = SstvRx(),               // l'image SSTV reçue par le poste
     val panel: RadioPanel = RadioPanel(),      // l'écran du RT-950 (onglet Écran)
+    val channels: ChannelList = ChannelList(), // canaux mémoire (onglet Canaux)
 )
 
 /**
@@ -339,6 +407,24 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
      * stations, messages et décodeurs continuent d'arriver).
      */
     private fun nextRequest(): ByteArray {
+        // Canaux mémoire : la liste (aussi pour savoir quand un changement
+        // est appliqué), puis les canaux un par un ; 1 POLL sur 3 est gardé
+        chanTick++
+        val nowC = System.currentTimeMillis()
+        if (chanListWanted && nowC - chanListAsked > 400) {
+            chanListAsked = nowC
+            return Proto.frame(Proto.CHLIST, nextSeq())
+        }
+        if (chanTick % 3 != 0) {
+            val pos = synchronized(chanQueue) {
+                val r = chanQueue.removeFirstOrNull()
+                if (r != null) chanQueue.addLast(r)      // retirée à la réponse seulement
+                r
+            }
+            if (pos != null)
+                return Proto.frame(Proto.CHREAD, nextSeq(),
+                    byteArrayOf(pos.toByte(), (pos shr 8).toByte()))
+        }
         if (panelWatch) {
             val now = System.currentTimeMillis()
             if (now - panelAsked > 500) {
@@ -365,6 +451,43 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         }
         return Proto.frame(Proto.POLL, nextSeq())
     }
+
+    /* Canaux mémoire : la liste est relue en entier à la demande et après
+     * chaque changement (le poste l'applique un instant après l'avoir pris :
+     * son compteur de changements, dans CHLIST, dit quand c'est fait). */
+    private val chanQueue = ArrayDeque<Int>()
+    @Volatile private var chanListWanted = false
+    @Volatile private var chanListAsked = 0L
+    @Volatile private var chanSerial = -1         // compteur vu avant le changement en cours
+    @Volatile private var chanSeen = -1           // dernier compteur lu dans une CHLIST
+    @Volatile private var chanWaitUntil = 0L      // changement en attente jusque-là
+    private var chanTick = 0
+
+    /** Relit la liste des canaux du poste. */
+    fun refreshChannels() {
+        chanWaitUntil = 0
+        chanSerial = -1
+        chanListAsked = 0
+        chanListWanted = true
+        _state.update { it.copy(channels = it.channels.copy(loading = true, note = "")) }
+    }
+
+    private suspend fun changeChannel(type: Int, payload: ByteArray): Boolean {
+        chanSerial = chanSeen                     // le compteur d'avant ; -1 : inconnu
+        chanWaitUntil = System.currentTimeMillis() + 6_000
+        chanListAsked = 0
+        chanListWanted = true                     // CHLIST jusqu'à voir le compteur bouger
+        _state.update { it.copy(channels = it.channels.copy(loading = true, note = "")) }
+        return send(type, payload)
+    }
+
+    /** Écrit un canal : à sa position, ou à la fin de la liste s'il est nouveau. */
+    suspend fun saveChannel(c: MemChannel): Boolean =
+        changeChannel(Proto.CHWRITE, byteArrayOf(c.pos.toByte(), (c.pos shr 8).toByte()) + c.wire())
+
+    /** Supprime un canal : les suivants remontent d'un rang. */
+    suspend fun deleteChannel(pos: Int): Boolean =
+        changeChannel(Proto.CHDEL, byteArrayOf(pos.toByte(), (pos shr 8).toByte()))
 
     /** L'onglet Écran est visible : demander au poste ce que montre le sien. */
     @Volatile private var panelWatch = false
@@ -445,6 +568,53 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     at = System.currentTimeMillis())) }
             }
             pollFast = false
+            return
+        }
+        // Canaux mémoire : nombre, puis résultat et compteur des changements
+        if (type == Proto.CHLIST) {
+            val p = r.payload
+            if (p.size < 6) return
+            val n = (p[0].toInt() and 0xFF) or ((p[1].toInt() and 0xFF) shl 8)
+            val max = (p[2].toInt() and 0xFF) or ((p[3].toInt() and 0xFF) shl 8)
+            val result = p[4].toInt() and 0xFF
+            val serial = p[5].toInt() and 0xFF
+            val now = System.currentTimeMillis()
+            chanSeen = serial
+            if (chanWaitUntil != 0L) {
+                // un changement est en cours : on attend que le compteur bouge
+                // (compteur d'avant inconnu : on laisse une seconde au poste)
+                if (chanSerial == -1) {
+                    if (now < chanWaitUntil - 5_000) return
+                } else if (serial == chanSerial && now < chanWaitUntil) return
+                val note = when {
+                    chanSerial != -1 && serial == chanSerial -> "Le poste n'a pas confirmé le changement."
+                    result != Proto.OK -> "Le poste n'a pas pu enregistrer (mémoire pleine ?)."
+                    else -> ""
+                }
+                chanWaitUntil = 0
+                chanSerial = -1
+                _state.update { it.copy(channels = it.channels.copy(note = note)) }
+            }
+            chanListWanted = false
+            synchronized(chanQueue) {
+                chanQueue.clear()
+                for (i in 0 until n) chanQueue.addLast(i)
+                chanQueue.addLast(MemChannel.APRS)
+            }
+            _state.update { it.copy(channels = it.channels.copy(count = n, max = max,
+                items = emptyMap(), loading = true)) }
+            return
+        }
+        if (type == Proto.CHREAD) {
+            val p = r.payload
+            if (p.size < 3) return
+            val pos = (p[1].toInt() and 0xFF) or ((p[2].toInt() and 0xFF) shl 8)
+            val left = synchronized(chanQueue) { chanQueue.remove(pos); chanQueue.size }
+            if ((p[0].toInt() and 0xFF) == Proto.OK && p.size >= 3 + 34) {
+                val c = MemChannel.parse(pos, p, 3)
+                _state.update { it.copy(channels = it.channels.copy(
+                    items = it.channels.items + (pos to c), loading = left > 0)) }
+            } else _state.update { it.copy(channels = it.channels.copy(loading = left > 0)) }
             return
         }
         // L'écran du RT-950 : état commun (13 octets) puis trois VFO de 25 octets

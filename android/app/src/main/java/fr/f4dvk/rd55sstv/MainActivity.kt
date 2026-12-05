@@ -166,11 +166,13 @@ private fun Tabs(model: MainViewModel) {
                 }, fontWeight = FontWeight.Bold)
             }
         }
-        // l'onglet Écran (numéro 9) est le premier de la rangée
-        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = if (tab == 9) 0 else tab + 1,
+        // les onglets Écran (9) et Canaux (10) sont les premiers de la rangée
+        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = when (tab) { 9 -> 0; 10 -> 1; else -> tab + 2 },
             containerColor = Navy, edgePadding = 0.dp) {
             androidx.compose.material3.Tab(selected = tab == 9, onClick = { tab = 9 },
                 text = { TabLabel("Écran") })
+            androidx.compose.material3.Tab(selected = tab == 10, onClick = { tab = 10 },
+                text = { TabLabel("Canaux") })
             androidx.compose.material3.Tab(selected = tab == 0, onClick = { tab = 0 },
                 text = { TabLabel("Photo") })
             androidx.compose.material3.Tab(selected = tab == 1, onClick = { tab = 1 },
@@ -207,6 +209,7 @@ private fun Tabs(model: MainViewModel) {
                 6 -> LogScreen(model)
                 7 -> DecodeScreen(model)
                 9 -> RadioScreen(model)
+                10 -> ChannelsScreen(model)
                 else -> SstvRxScreen(model)
             }
         }

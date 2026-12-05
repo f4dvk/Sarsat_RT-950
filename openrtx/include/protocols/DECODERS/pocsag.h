@@ -78,6 +78,7 @@ typedef struct {
     pocsag_demod_t d[3];
     int            n;               /* debits actifs */
     float          dc_x, dc_y;      /* passe-haut d'entree */
+    float          dc2_x, dc2_y;    /* le meme pour la seconde entree (pocsag_sample2) */
     int            force;           /* 0 auto, 1 texte, 2 numerique */
     bool           show_partial;    /* sortir aussi les messages douteux */
     pocsag_cb_t    cb;
@@ -98,6 +99,10 @@ void pocsag_init(pocsag_t* p, float rate_hz, uint8_t baud_mask, pocsag_cb_t cb, 
 void pocsag_set_force(pocsag_t* p, int force);            /* 0 auto, 1 texte, 2 numerique */
 void pocsag_set_show_partial(pocsag_t* p, bool on);
 void pocsag_sample(pocsag_t* p, float x);
+/* Deux entrees : x512 pour le demodulateur a 512 Bd, x pour les autres
+ * (RT-950 : l'audio corrige du passe-haut de la carte sert au 1200 et au
+ * 2400 Bd, le 512 Bd se decode sur l'audio tel qu'il arrive). */
+void pocsag_sample2(pocsag_t* p, float x512, float x);
 void pocsag_flush(pocsag_t* p);                           /* fin de reception : livre les messages en cours */
 bool pocsag_synced(const pocsag_t* p);                    /* un des debits est calé sur une rafale */
 

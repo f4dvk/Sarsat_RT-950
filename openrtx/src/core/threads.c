@@ -179,7 +179,13 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.txFrequency = state.channel.tx_frequency;
             rtx_cfg.txPower     = state.channel.power;
             rtx_cfg.sqlLevel    = state.monitor ? 0 : state.settings.sqlLevel;
+#ifdef PLATFORM_RT950
+            rtx_cfg.sarsatGain  = rt950_decGain(&state.settings,
+                                      (state.channel.mode == OPMODE_DECODER) &&
+                                      dec_rawTap(state.decoder));
+#else
             rtx_cfg.sarsatGain  = state.settings.sarsat_gain;
+#endif
             rtx_cfg.decoder     = state.decoder;
             rtx_cfg.ismScan     = state.ism_scan && (state.channel.mode == OPMODE_DECODER) &&
                                   (state.decoder == DEC_ISM);

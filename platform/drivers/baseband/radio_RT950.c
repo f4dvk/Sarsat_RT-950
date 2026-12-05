@@ -1015,6 +1015,31 @@ rssi_t radio_getRssi()
     int8_t cal = (config->rxFrequency < 300000000) ? config->rssiCalVhf
                                                    : config->rssiCalUhf;
     if(!ready) return -127;
+    #ifdef RT950_BOOTLOG
+    /* bench: a register of the chip in use written or read from the console
+     * (bt_RT950.c), done here, in the thread that owns the bus */
+    {
+        extern volatile uint32_t rt950_pokeReq;
+        uint32_t rq = rt950_pokeReq;
+        if(rq != 0)
+        {
+            rt950_pokeReq = 0;
+            uint8_t reg = (uint8_t) (rq >> 16);
+            if((reg == 0xF0) || (reg == 0xF1))
+            {
+                /* not a register: the corners of the input equaliser, Hz */
+                void rt950_eqSet(uint8_t which, uint16_t hz);
+                rt950_eqSet((uint8_t) (reg - 0xF0), (uint16_t) rq);
+                rt950_log("RT950 eq %u = %u Hz", (unsigned) (reg - 0xF0), (unsigned) (rq & 0xFFFF));
+            }
+            else
+            {
+                if(rq & 0x01000000u) writeReg(reg, (uint16_t) rq);
+                rt950_log("RT950 bk %c reg %02X = %04X", (cur == CHIP_A) ? 'A' : 'B', reg, readReg(reg));
+            }
+        }
+    }
+    #endif
     /* (A trace of the audio level, every ~3 s, was here for a while: its 600
      * conversions and its long line held the rtx thread long enough for the
      * decoders to lose a block of samples each time -- torn SSTV pictures,

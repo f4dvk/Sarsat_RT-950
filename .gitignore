@@ -94,3 +94,5 @@ tools/dmr_rptsim/logs/
 release/*.apk
 # firmware du RT-950 : construit depuis le commit etiquete, joint a la release
 release/sarsat_rt950.*
+release/*.zip
+release/sarsat_rd55_build*.dat

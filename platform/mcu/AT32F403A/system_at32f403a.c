@@ -37,6 +37,19 @@ void SystemInit(void)
     /* The image is linked after the 12 kB bootloader. */
     SCB->VTOR = 0x08003000;
 
+    /*
+     * FPU of the Cortex-M4F: on (CPACR, full access to CP10 and CP11), for
+     * the decoders compiled for it (meson.build, rt950_fpu_files). The
+     * kernel is the Cortex-M3 port: it knows the short exception frame only,
+     * so the automatic and lazy saving of the FPU state on exceptions is
+     * switched off (FPCCR ASPEN and LSPEN) -- the FPU registers are then the
+     * business of the one thread that uses them, the rtx thread.
+     */
+    *(volatile uint32_t *) 0xE000ED88u |= (0xFu << 20);
+    *(volatile uint32_t *) 0xE000EF34u &= ~(3u << 30);
+    __DSB();
+    __ISB();
+
     /* Nothing the bootloader may have left enabled must fire here. */
     SysTick->CTRL = 0;
     for (int i = 0; i < 3; i++) {

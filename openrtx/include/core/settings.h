@@ -319,6 +319,28 @@ static inline void am_boostSet(settings_t *s, uint8_t steps)
 
 #ifdef PLATFORM_RT950
 /*
+ * RT-950: audio gain of the decoders ("Gain dec", 0..15), one for those on
+ * the filtered output of the chip (sarsat_gain: SARSAT, APRS, SSTV, ACARS)
+ * and one for those on its raw discriminator output (POCSAG, sondes, ISM,
+ * Marine), whose level is very different (user, 2026-12-05). The second one
+ * is kept in keyfn2[3], a key slot of the DM-1701 this radio does not have,
+ * as value + 1; unset, it follows the first.
+ */
+static inline uint8_t rt950_decGain(const settings_t *s, bool raw)
+{
+    uint8_t v = s->keyfn2[3];
+    if(raw && (v >= 1) && (v <= 16)) return (uint8_t) (v - 1);
+    return (s->sarsat_gain <= 15) ? s->sarsat_gain : 15;
+}
+
+static inline void rt950_decGainSet(settings_t *s, bool raw, uint8_t g)
+{
+    if(g > 15) g = 15;
+    if(raw) s->keyfn2[3] = (uint8_t) (g + 1);
+    else    s->sarsat_gain = g;
+}
+
+/*
  * RT-950: correction of the level in dBm, one per band, the bands of the
  * UV-K5 (asked by the user, 2026-12-05). The 137-174 MHz and 400-470 MHz
  * bands keep the two settings there were (rssi_cal_vhf, rssi_cal_uhf); the

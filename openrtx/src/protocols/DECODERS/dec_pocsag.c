@@ -66,6 +66,10 @@ static void onFlex(const flex_msg_t *m, void *user)
     declog_push(&e);
 }
 
+#ifdef PLATFORM_RT950
+static float eqA, eqB, eqPx, eqPy;         /* input equaliser, see feed() */
+#endif
+
 static bool start(uint32_t rate)
 {
     pg = (pocsag_t *) dec_alloc(sizeof(pocsag_t));
@@ -74,10 +78,31 @@ static bool start(uint32_t rate)
     fx = (flex_t *) dec_alloc(sizeof(flex_t));
     if(fx != NULL) flex_init(fx, (float) rate, onFlex, NULL);
     memset(&dc, 0, sizeof(dc));
+    #ifdef PLATFORM_RT950
+    /* exp(-2 pi f / rate), to the first order: the rate is 32 kHz */
+    eqA  = 1.0f - 6.2831853f * 300.0f / (float) rate;
+    eqB  = 1.0f - 6.2831853f * 40.0f  / (float) rate;
+    eqPx = 0.0f;
+    eqPy = 0.0f;
+    #endif
     blocks = 0;
     declog_status(fx ? "POCSAG + FLEX" : "POCSAG (no memory: FLEX)");
     return true;
 }
+
+#ifdef PLATFORM_RT950
+/*
+ * RT-950: the audio reaches the MCU through a high-pass of the board (see
+ * OpMode_Decoder.cpp): every bit change comes out as a spike. Its inverse
+ * (one stage, 300 Hz, stopped under 40 Hz) gives the bits back for 1200 and
+ * 2400 Bd and for FLEX. At 512 Bd the correction of one stage is not enough
+ * for bits that long (the response of the board has a second, slower part)
+ * and spoils the decoding, while the demodulator reads the spikes as they
+ * are: it keeps the uncorrected audio. Checked on the radio with frames at
+ * the three speeds (2026-12-05).
+ */
+static float eqA = 0.0f, eqB = 0.0f, eqPx = 0.0f, eqPy = 0.0f;
+#endif
 
 static void feed(const int16_t *adc, size_t n)
 {
@@ -85,8 +110,15 @@ static void feed(const int16_t *adc, size_t n)
     for(size_t i = 0; i < n; i++)
     {
         float v = (float) dec_sample(&dc, adc[i]);
+        #ifdef PLATFORM_RT950
+        eqPy = eqB * eqPy + v - eqA * eqPx;
+        eqPx = v;
+        pocsag_sample2(pg, v, eqPy);
+        if(fx != NULL) flex_sample(fx, eqPy);
+        #else
         pocsag_sample(pg, v);
         if(fx != NULL) flex_sample(fx, v);
+        #endif
     }
 
     if((++blocks % 10) == 0)

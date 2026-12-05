@@ -2189,6 +2189,55 @@ void ui_updateFSM(bool *sync_rtx)
             }
             redraw_needed = true;
         }
+        {
+            /* memory channel written or removed by the app: done here, in
+             * the thread that owns the list and the channel on screen */
+            uint8_t  chOp, chWire[BTL_CH_WIRE];
+            uint16_t chPos;
+            if(btlink_takeChanRequest(&chOp, &chPos, chWire))
+            {
+                bool      ok  = false;
+                bool      mem = (state.ui_screen == MAIN_MEM) ||
+                                (ui_state.last_main_state == MAIN_MEM);
+                uint16_t  n   = cps_rd55_channelCount();
+                channel_t ch  = cps_getDefaultChannel();
+                if(chOp == 1)
+                {
+                    if(chPos == 0xFFFF)
+                    {
+                        btlink_chanFromWire(chWire, &ch);
+                        ok = (cps_insertChannel(ch, 0) >= 0);
+                    }
+                    else if((chPos < n) || (chPos == RD55_APRS_POS))
+                    {
+                        (void) cps_readChannel(&ch, chPos);     /* what the link does not carry */
+                        btlink_chanFromWire(chWire, &ch);
+                        ok = (cps_writeChannel(ch, chPos) == 0);
+                        if(ok && mem && (state.channel_index == chPos))
+                        {
+                            (void) ui_loadChannel((int16_t) chPos, sync_rtx);
+                            *sync_rtx = true;
+                        }
+                    }
+                }
+                else if((chOp == 2) && (chPos < n))
+                {
+                    ok = (cps_deleteChannel(ch, chPos) == 0);
+                    if(ok && mem && (state.channel_index != RD55_APRS_POS) &&
+                       (state.channel_index >= chPos))
+                    {
+                        uint16_t left = cps_rd55_channelCount();
+                        if(state.channel_index > chPos) state.channel_index--;
+                        if(state.channel_index >= left)
+                            state.channel_index = (left > 0) ? (uint16_t) (left - 1) : RD55_APRS_POS;
+                        (void) ui_loadChannel((int16_t) state.channel_index, sync_rtx);
+                        *sync_rtx = true;
+                    }
+                }
+                btlink_chanDone(ok);
+                redraw_needed = true;
+            }
+        }
         #ifdef PLATFORM_RT950
         {
             /* VFO asked by the app: the A/B/C key, until it is the one */
@@ -2646,7 +2695,15 @@ void ui_updateFSM(bool *sync_rtx)
                 {
                     if((ui_state.dec_view == 1) && (ui_state.dec_kind != DEC_SSTV))
                     {
+                        #ifdef PLATFORM_RT950
+                        {
+                            bool    raw = dec_rawTap(ui_state.dec_kind);
+                            uint8_t g   = rt950_decGain(&state.settings, raw);
+                            if(g < 15) rt950_decGainSet(&state.settings, raw, (uint8_t) (g + 1));
+                        }
+                        #else
                         if(state.settings.sarsat_gain < 15) state.settings.sarsat_gain++;
+                        #endif
                         *sync_rtx = true;
                     }
                     else if(ui_state.dec_scroll > 0)
@@ -2656,7 +2713,15 @@ void ui_updateFSM(bool *sync_rtx)
                 {
                     if((ui_state.dec_view == 1) && (ui_state.dec_kind != DEC_SSTV))
                     {
+                        #ifdef PLATFORM_RT950
+                        {
+                            bool    raw = dec_rawTap(ui_state.dec_kind);
+                            uint8_t g   = rt950_decGain(&state.settings, raw);
+                            if(g > 0) rt950_decGainSet(&state.settings, raw, (uint8_t) (g - 1));
+                        }
+                        #else
                         if(state.settings.sarsat_gain > 0) state.settings.sarsat_gain--;
+                        #endif
                         *sync_rtx = true;
                     }
                     else

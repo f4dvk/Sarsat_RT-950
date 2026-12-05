@@ -116,9 +116,19 @@ void __attribute__((used)) USART1_IRQHandler(void)
  * Bring-up of the module from the PC, without the keypad: ESC '!' then
  *   'P' '0' / '1'   supply of the module (PB9) off / on
  *   'B' '0'..'5'    probe off, 9600, 19200, 38400, 57600, 115200 baud
- * The probe is started by rd55bt_task(), in its thread.
+ *   'A' '0'..'2'    audio input PA2: analog, input with pull-up, input with
+ *                   pull-down; then its level is measured and printed
+ * The probe and the measure are done by rd55bt_task(), in its thread.
  */
 static volatile int8_t probeReq = -1;
+static volatile int8_t adcReq   = -1;
+/* 'W' rr vvvv (hex): writes register rr of the radio chip in use; 'R' rr 0000:
+ * reads it. Bit 31 = pending, bit 24 = write, bits 23:16 = register. */
+volatile uint32_t rt950_pokeReq = 0;
+/* 'D' '0': the decoder keeps and prints its samples (OpMode_Decoder.cpp) */
+volatile uint8_t  rt950_dumpReq = 0;
+/* 'T' '1' / '0': the load of the decoder printed every 5 s, or not */
+volatile uint8_t  rt950_traceOn = 0;
 static bool consoleCommand(char c)
 {
     static uint8_t st = 0;
@@ -127,12 +137,33 @@ static bool consoleCommand(char c)
     {
         case 0: if(c == 0x1B) { st = 1; return true; } return false;
         case 1: if(c == '!')  { st = 2; return true; } st = 0; return false;
-        case 2: cmd = c; st = 3; return true;
+        case 2:
+            cmd = c;
+            st  = ((c == 'W') || (c == 'R')) ? 10 : 3;
+            return true;
+        case 10: case 11: case 12: case 13: case 14: case 15:
+        {
+            static uint32_t acc;
+            uint8_t v = (c >= '0' && c <= '9') ? (uint8_t) (c - '0')
+                      : (c >= 'a' && c <= 'f') ? (uint8_t) (c - 'a' + 10)
+                      : (c >= 'A' && c <= 'F') ? (uint8_t) (c - 'A' + 10) : 0;
+            if(st == 10) acc = 0;
+            acc = (acc << 4) | v;
+            if(++st == 16)
+            {
+                st = 0;
+                rt950_pokeReq = 0x80000000u | ((cmd == 'W') ? 0x01000000u : 0u) | (acc & 0x00FFFFFFu);
+            }
+            return true;
+        }
         default:
             st = 0;
             if((cmd == 'P') && (c == '0')) gpio_clearPin(GPIOB, 9);
             if((cmd == 'P') && (c == '1')) gpio_setPin(GPIOB, 9);
             if((cmd == 'B') && (c >= '0') && (c <= '5')) probeReq = (int8_t) (c - '0');
+            if((cmd == 'A') && (c >= '0') && (c <= '2')) adcReq = (int8_t) (c - '0');
+            if((cmd == 'D') && (rt950_dumpReq == 0)) rt950_dumpReq = 1;
+            if(cmd == 'T') rt950_traceOn = (c == '1') ? 1 : 0;
             return true;
     }
 }
@@ -265,6 +296,26 @@ void rd55bt_task(void)
         static const uint32_t bauds[6] = { 0, 9600, 19200, 38400, 57600, 115200 };
         rd55bt_probe(bauds[probeReq]);
         probeReq = -1;
+    }
+    #endif
+
+    #ifdef RT950_BOOTLOG
+    if(adcReq >= 0)
+    {
+        int8_t m = adcReq;
+        adcReq = -1;
+        gpio_setMode(GPIOA, 2, (m == 1) ? INPUT_PULL_UP : ((m == 2) ? INPUT_PULL_DOWN : ANALOG));
+        sleepFor(0u, 300u);
+        uint32_t sum = 0;
+        uint16_t mn = 4095, mx = 0;
+        for(uint16_t i = 0; i < 2000; i++)
+        {
+            uint16_t v = rt950_adc(2);
+            sum += v;
+            if(v < mn) mn = v;
+            if(v > mx) mx = v;
+        }
+        rt950_log("RT950 PA2 mode %d: mean %lu min %u max %u", m, (unsigned long) (sum / 2000u), mn, mx);
     }
     #endif
 

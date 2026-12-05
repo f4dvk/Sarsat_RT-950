@@ -3,6 +3,9 @@
  *
  * OpMode_Decoder.cpp -- see OpMode_Decoder.hpp.
  */
+#ifdef PLATFORM_RT950
+#include <hwconfig.h>
+#endif
 #include "protocols/DECODERS/dec_mem.h"
 #include "interfaces/platform.h"
 #include "interfaces/delays.h"
@@ -14,6 +17,12 @@
 #include "protocols/DECODERS/declog.h"
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef PLATFORM_RT950
+/* equaliser of the audio input, defined below */
+static void eqStart(uint8_t kind, uint32_t rate);
+static void eqBlock(stream_sample_t *s, size_t n);
+#endif
 
 OpMode_Decoder::OpMode_Decoder() : enterRx(true), rfSqlOpen(false), spkOpen(false),
                                    spkPath(-1), basebandPath(-1), basebandId(-1),
@@ -176,6 +185,10 @@ void OpMode_Decoder::startCapture(uint8_t k)
     if(k == DEC_APRS) declog_attach(k);   // keep the frames heard in FM
     else              declog_begin(k);
 
+    #ifdef PLATFORM_RT950
+    eqStart(k, dec->rate);
+    #endif
+
     // 50 ms halves of a circular double buffer
     streamHalf = dec->rate / 20;
     streamBuf  = (stream_sample_t *) dec_alloc(2 * streamHalf * sizeof(stream_sample_t));
@@ -212,6 +225,73 @@ void OpMode_Decoder::stopCapture()
     declog_end();
 }
 
+#ifdef PLATFORM_RT950
+/*
+ * RT-950: the audio of the radio chips reaches the MCU through a high-pass
+ * of the board, first order, near 350 Hz (measured on the radio 2026-12-05:
+ * a POCSAG frame came out as a spike at every bit change, the level falling
+ * back to rest in half a millisecond; both the raw and the filtered output
+ * of the chip). The decoders were written for the flat input of the RD-55:
+ * at 1200 Bd nothing decoded. The inverse filter is applied to the samples
+ * before the decoder: y[n] = b y[n-1] + x[n] - a x[n-1], with a for 350 Hz
+ * and b for 15 Hz (below it the correction stops, or the rest level would
+ * be amplified without end). Corner found by decoding recordings of the
+ * radio on the PC: clean from 250 to 450 Hz.
+ * Not for APRS, SSTV and ACARS: their tones are above the corner. Not here
+ * for POCSAG either, which applies it to its faster speeds only.
+ */
+#include <math.h>
+static bool    eqOn = false;
+static int32_t eqA = 0, eqB = 0;            /* Q16 */
+static int32_t eqPx = 0, eqPy = 0;          /* Q8  */
+static int32_t eqDc = ADC_TAP_REST << 8;    /* Q8, rest level followed slowly */
+
+static uint16_t eqF0 = 350, eqF1 = 40;      /* Hz */
+static uint32_t eqRate = 0;
+static uint8_t  eqKind = 0xFF;
+
+static void eqStart(uint8_t kind, uint32_t rate)
+{
+    eqKind = kind;
+    eqRate = rate;
+    /* POCSAG does it itself: its 512 Bd demodulator wants the audio as it
+     * comes (dec_pocsag.c) */
+    eqOn = (dec_rawTap(kind) || (kind == DEC_SARSAT)) && (kind != DEC_POCSAG) && (eqF0 != 0);
+    if(!eqOn || (rate == 0)) { eqOn = false; return; }
+    eqA  = (int32_t) (65536.0f * expf(-6.2831853f * (float) eqF0 / (float) rate));
+    eqB  = (int32_t) (65536.0f * expf(-6.2831853f * (float) eqF1 / (float) rate));
+    eqPx = 0;
+    eqPy = 0;
+    eqDc = ADC_TAP_REST << 8;
+}
+
+#ifdef RT950_BOOTLOG
+/* bench: the two corners from the console (0 for the first: no correction) */
+extern "C" void rt950_eqSet(uint8_t which, uint16_t hz)
+{
+    if(which == 0) eqF0 = hz; else eqF1 = (hz > 0) ? hz : 1;
+    eqStart(eqKind, eqRate);
+}
+#endif
+
+static void eqBlock(stream_sample_t *s, size_t n)
+{
+    if(!eqOn) return;
+    for(size_t i = 0; i < n; i++)
+    {
+        int32_t raw = ((int32_t) s[i]) << 8;
+        eqDc += (raw - eqDc) >> 12;
+        int32_t x = raw - eqDc;
+        eqPy = (int32_t) (((int64_t) eqB * eqPy) >> 16) + x - (int32_t) (((int64_t) eqA * eqPx) >> 16);
+        eqPx = x;
+        int32_t y = (eqPy >> 8) + ADC_TAP_REST;
+        if(y < 0)    y = 0;
+        if(y > 4095) y = 4095;
+        s[i] = (stream_sample_t) y;
+    }
+}
+#endif
+
 /* Input level of a block, ADC counts: RMS and peak around the block mean,
  * mean (DC), and the share of samples at the converter rails. */
 void OpMode_Decoder::measureLevel(const stream_sample_t *s, size_t n)
@@ -230,7 +310,7 @@ void OpMode_Decoder::measureLevel(const stream_sample_t *s, size_t n)
         sq += (uint64_t) ((int64_t) d * d);
         if(d < 0) d = -d;
         if(d > pk) pk = d;
-        if((s[i] <= 8) || (s[i] >= 4087)) clip++;
+        if((s[i] <= 8) || (s[i] >= (ADC_TAP_TOP - 8))) clip++;
     }
     uint32_t ms = (uint32_t) (sq / n), r = 0;
     while((r + 1) * (r + 1) <= ms) r++;          // integer square root, small
@@ -319,7 +399,77 @@ void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
         if(block.data != NULL)
         {
             measureLevel(block.data, block.len);
-            dec->feed(block.data, block.len);
+            #if defined(PLATFORM_RT950) && defined(RT950_BOOTLOG)
+            {
+                /* bench: time taken by the decoder for a block (50 ms of
+                 * audio) and longest wait between two blocks, every 5 s.
+                 * Above 50 ms, samples are lost. */
+                static long long last = 0;
+                static uint32_t  n = 0, sum = 0, worst = 0, gap = 0;
+                /* bench: the samples the decoder gets, 8 bits each, kept for
+                 * ~1.4 s then printed in hex (console command ESC ! D 0) */
+                {
+                    extern volatile uint8_t rt950_dumpReq;
+                    static uint8_t *dump = NULL;
+                    static uint32_t dn = 0;
+                    const uint32_t DUMP_N = 44800;
+                    if(rt950_dumpReq == 1)
+                    {
+                        if(dump == NULL) { dump = (uint8_t *) malloc(DUMP_N); dn = 0; }
+                        if(dump == NULL) { rt950_log("RT950 dump: no memory"); rt950_dumpReq = 0; }
+                        else
+                        {
+                            for(size_t i = 0; (i < block.len) && (dn < DUMP_N); i++)
+                                dump[dn++] = (uint8_t) (block.data[i] >> 4);
+                            if(dn >= DUMP_N) rt950_dumpReq = 2;
+                        }
+                    }
+                    else if((rt950_dumpReq == 2) && (dump != NULL))
+                    {
+                        rt950_log("RT950 dump begin %lu", (unsigned long) dn);
+                        static const char hx[] = "0123456789abcdef";
+                        char line[72];
+                        for(uint32_t i = 0; i < dn; i += 32)
+                        {
+                            uint8_t k = 0;
+                            for(uint32_t j = i; (j < i + 32) && (j < dn); j++)
+                            {
+                                line[k++] = hx[dump[j] >> 4];
+                                line[k++] = hx[dump[j] & 15];
+                            }
+                            line[k] = 0;
+                            rt950_log("D%s", line);
+                        }
+                        rt950_log("RT950 dump end");
+                        free(dump); dump = NULL; rt950_dumpReq = 0;
+                        last = 0;
+                    }
+                }
+                long long t0 = getTick();
+                if((last != 0) && ((uint32_t) (t0 - last) > gap)) gap = (uint32_t) (t0 - last);
+                last = t0;
+                #ifdef PLATFORM_RT950
+                eqBlock(const_cast<stream_sample_t *>(block.data), block.len);
+                #endif
+                dec->feed(block.data, block.len);
+                uint32_t dt = (uint32_t) (getTick() - t0);
+                sum += dt;
+                if(dt > worst) worst = dt;
+                extern volatile uint8_t rt950_traceOn;
+                if(++n >= 100)
+                {
+                    if(rt950_traceOn) rt950_log("RT950 dec %u: feed %lu ms mean, %lu worst, gap %lu, len %u",
+                              (unsigned) kind, (unsigned long) (sum / n), (unsigned long) worst,
+                              (unsigned long) gap, (unsigned) block.len);
+                    n = 0; sum = 0; worst = 0; gap = 0;
+                }
+                return;
+            }
+            #endif
+            #ifdef PLATFORM_RT950
+                eqBlock(const_cast<stream_sample_t *>(block.data), block.len);
+                #endif
+                dec->feed(block.data, block.len);
             return;
         }
     }
