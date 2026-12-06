@@ -731,14 +731,19 @@ bool sonde_m10_rx_sample(sonde_m10_rx_t *rx, int32_t sample, m10_gps_t *out)
     if (rx->sq > 0 && c2 > rx->thrN * (float)rx->sq)
         score = c2 / (rx->normN * (float)rx->sq);
     if (score > rx->max_score) rx->max_score = score;
-    bool peak = rx->prevScore > 0.0f && score < rx->prevScore;
+    float pk = rx->prevScore;                  /* le pic, s'il y en a un */
+    bool peak = pk > 0.0f && score < pk;
     rx->prevScore = score;
     /* Le pic était à l'échantillon précédent : données à partir d'ici. Pendant
      * une capture, seul un pic NETTEMENT meilleur la relance (un faux pic ne
-     * doit pas jeter la vraie trame en cours). */
-    if (peak && (!rx->capturing || rx->prevScore > rx->cap_score + 0.05f)) {
-        rx->last_score = rx->prevScore;
-        rx->cap_score  = rx->prevScore;
+     * doit pas jeter la vraie trame en cours). La référence est le score du
+     * pic qui a lancé la capture -- c'était celui de l'échantillon suivant,
+     * souvent nul : n'importe quel pic relançait, même au milieu des données
+     * de la trame (banc simulé 2026-12-06, 10 trames/s par point : 9 dB C/B
+     * 27/30 -> 30/30, 1 dB 20/30 -> 30/30 ; 0 dB 13/30). */
+    if (peak && (!rx->capturing || pk > rx->cap_score + 0.05f)) {
+        rx->last_score = pk;
+        rx->cap_score  = pk;
         m10_rx_start_capture(rx);
     }
     if (!rx->capturing) return false;

@@ -244,49 +244,102 @@ static int decode_slice(const int16_t *samples, int n, int rate,
  * toutes les salves completes decodees, contre une sur trois du premier coup
  * par le trancheur. Tampon de travail : Y1 normalise sur 16 bits.
  */
-static int16_t *bsWork = NULL;
-static int      bsLen  = 0;
+/* Y1 n'est garde qu'un echantillon sur SARSAT_BS_DECIM, sur 8 bits : la
+ * phase des bits est cherchee par pas de SARSAT_BS_DECIM echantillons (7 a
+ * 10 phases par bit au lieu de 30 a 40), Y1 etant une somme sur deux bits,
+ * lisse a cette echelle ; banc simule : aussi bon que la copie complete.
+ * 2,7 Ko a 12 kHz au lieu de 21,6 : l'arene du RD-55 n'a que ~4 Ko a cote du
+ * moteur, le tas du C62 refusait 28,8 Ko d'un bloc (2026-12-06). Le RT-950,
+ * ou la copie complete a ete validee sur l'air, la garde. */
+#ifndef SARSAT_BS_DECIM
+#if defined(PLATFORM_RT950)
+#define SARSAT_BS_DECIM 1
+#else
+#define SARSAT_BS_DECIM 4
+#endif
+#endif
+#if SARSAT_BS_DECIM > 1
+typedef int8_t  bs_t;
+#define BS_FULL 127
+#else
+typedef int16_t bs_t;
+#define BS_FULL 32767
+#endif
 
-void sarsat_decoder_set_work(int16_t *buf, int len)
+#define BS_MAXBITS 400
+
+/* Tout le travail du second decodeur est dans son tampon, rien sur la pile :
+ * avec ses tableaux locaux (~1,7 Ko) puis le decodage de la trame appele de
+ * l'interieur (~1,6 Ko), il frolait les 4 Ko de la pile du fil rtx, et le
+ * DM-1701 (registres flottants sauves en plus a chaque interruption) cessait
+ * de decoder des que le second decodeur tournait (2026-12-06). Disposition :
+ * en-tete, Y (2 bits d'echantillons, entiers 32 bits), une decision signee
+ * par bit (BS_MAXBITS), puis Y1 reduit. Un seul pointeur statique (le tas du
+ * RD-55 est compte au plus juste). */
+typedef struct { int32_t nwork, ny; } bs_hdr_t;
+static bs_hdr_t *bsBuf = NULL;
+#define bsLen  ((bsBuf != NULL) ? (int)bsBuf->nwork : 0)
+#define bsY    ((int32_t *)(bsBuf + 1))
+#define bsBits ((bs_t *)(bsY + bsBuf->ny))
+#define bsWork (bsBits + BS_MAXBITS)
+
+int sarsat_decoder_work_bytes(int nsamples, int rate)
 {
-    bsWork = buf;
-    bsLen  = (buf != NULL) ? len : 0;
+    return (int)sizeof(bs_hdr_t) + 2 * (rate / 400) * (int)sizeof(int32_t) +
+           (BS_MAXBITS + nsamples / SARSAT_BS_DECIM + 1) * (int)sizeof(bs_t);
 }
 
-static int32_t bs_scale(int16_t v, int32_t num, int32_t den)
+void *sarsat_decoder_set_work(void *buf, int nsamples, int rate)
 {
-    if (num == den) return v;
-    int64_t x = (int64_t)v * num / den;
-    if (x >  32767) x =  32767;
-    if (x < -32768) x = -32768;
-    return (int32_t)x;
+    void *old = bsBuf;
+    bsBuf = (bs_hdr_t *)buf;
+    if (bsBuf != NULL) {
+        bsBuf->ny    = 2 * (rate / 400);
+        bsBuf->nwork = nsamples / SARSAT_BS_DECIM + 1;
+    }
+    return old;
 }
 
-/* Y1 de chaque echantillon dans bsWork, normalise a +-32767 */
-static void bs_y1(const int16_t *s, int n, int nb, int32_t gnum, int32_t gden)
+/* Y1 de chaque echantillon (un sur SARSAT_BS_DECIM) dans bsWork, normalise.
+ * Ni gain d'entree ni division 64 bits par echantillon : Y1 est renormalise
+ * par son maximum, le gain n'y changeait rien (sauf a ecreter), et sur le
+ * DM-1701 ces 32 000 divisions par fenetre la faisaient durer 90 a 175 ms,
+ * plus que les blocs audio de 50 ms : les salves arrivaient trouees et plus
+ * rien ne decodait (trace USB, 2026-12-06). */
+static void bs_y1(const int16_t *s, int n, int nb)
 {
     const int M = 2 * nb;
     const int64_t MM = (int64_t)M * M;
-    int32_t Y[2 * 120];
+    int32_t *Y = bsY;
     int64_t mx = 1;
+    int sh = 0;
+    int32_t den = 1;
     for (int pass = 0; pass < 2; pass++) {
-        memset(Y, 0, sizeof(Y));
-        int64_t P = 0, Ysum = 0;
-        int k = 0;
+        memset(Y, 0, (size_t)M * sizeof(int32_t));
+        int64_t P = 0;
+        int32_t Ysum = 0;
+        int k = 0, kmid = nb;
         for (int i = 0; i < n; i++) {
-            k = (k + 1) % M;
-            const int32_t old = Y[k], mid = Y[(k + nb) % M];
-            const int32_t nw  = bs_scale(s[i], gnum, gden);
-            P    += (int64_t)nw * mid - (int64_t)mid * old;
-            Ysum += (int64_t)nw - old;
+            if (++k >= M) k = 0;
+            if (++kmid >= M) kmid = 0;
+            const int32_t old = Y[k], mid = Y[kmid];
+            const int32_t nw  = s[i];
+            P    += (int64_t)mid * (nw - old);
+            Ysum += nw - old;
             Y[k]  = nw;
-            int64_t y1 = MM * P - (int64_t)nb * Ysum * Ysum;
+            int64_t y1 = MM * P - (int64_t)nb * ((int64_t)Ysum * Ysum);
             if (pass == 0) {
                 int64_t a = (y1 < 0) ? -y1 : y1;
                 if (a > mx) mx = a;
-            } else {
-                bsWork[i] = (int16_t)((y1 * 32767) / mx);
+            } else if ((i % SARSAT_BS_DECIM) == 0) {
+                /* division 32 bits : |y1| et mx ramenes sous 2^31 / BS_FULL */
+                bsWork[i / SARSAT_BS_DECIM] = (bs_t)((int32_t)(y1 >> sh) * BS_FULL / den);
             }
+        }
+        if (pass == 0) {
+            while ((mx >> sh) > (int64_t)(0x7FFFFFFF / BS_FULL)) sh++;
+            den = (int32_t)(mx >> sh);
+            if (den < 1) den = 1;
         }
     }
 }
@@ -302,52 +355,53 @@ static uint32_t bs_pattern(const char *sync9)
     return p;
 }
 
-#define BS_MAXBITS 400
 typedef struct { int64_t q; int nbq8, ph, conv, st; } bs_cand_t;
 
-static int bs_eq(int nbq8, int ph, int conv, int n, uint8_t *eq, int16_t *mag)
+/* decision signee de chaque bit : > 0 = bit egal au precedent */
+static int bs_eq(int nbq8, int ph, int conv, int n)
 {
+    bs_t *bv = bsBits;
     int K = 0;
     for (int k = 0; k < BS_MAXBITS; k++) {
-        int idx = ph + (int)(((int64_t)k * nbq8) >> 8);
+        int idx = ph + ((k * nbq8) >> 8);
         if (idx >= n) break;
-        int v = conv * bsWork[idx];
-        eq[k]  = (uint8_t)(v > 0);
-        mag[k] = (int16_t)((v < 0) ? -v : v);
+        bv[k] = (bs_t)(conv * bsWork[idx / SARSAT_BS_DECIM]);
         K = k + 1;
     }
     return K;
 }
 
+#define BS_MAG(v) ((v) < 0 ? -(int32_t)(v) : (int32_t)(v))
+
 static int bitsync_try(const int16_t *s, int n, int rate, int32_t gnum, int32_t gden,
                        sarsat_result_t *out)
 {
-    if (bsWork == NULL || n > bsLen || n < rate) return 0;
+    if (bsBuf == NULL || (n - 1) / SARSAT_BS_DECIM >= bsLen || n < rate) return 0;
     const int nb = rate / 400;
-    if (nb < 12 || nb > 120) return 0;
-    bs_y1(s, n, nb, gnum, gden);
+    if (nb < 12 || 2 * nb > bsBuf->ny) return 0;
+    (void)gnum; (void)gden;
+    bs_y1(s, n, nb);
 
     const uint32_t pn = bs_pattern("000101111"), pt = bs_pattern("011010000");
     const uint32_t m23 = (1u << 23) - 1;
     static const int ppm[5] = { 0, -5, 5, -10, 10 };      /* pour mille */
     bs_cand_t c[3];
     int nc = 0;
-    uint8_t eq[BS_MAXBITS];
-    int16_t mag[BS_MAXBITS];
+    const bs_t *bv = bsBits;
     for (int r = 0; r < 5; r++) {
         int nbq8 = (int)(((int64_t)rate * 256 * (1000 + ppm[r])) / (400 * 1000));
-        for (int ph = 0; ph < nb; ph++) {
+        for (int ph = 0; ph < nb; ph += SARSAT_BS_DECIM) {
             for (int conv = -1; conv <= 1; conv += 2) {
-                int K = bs_eq(nbq8, ph, conv, n, eq, mag);
+                int K = bs_eq(nbq8, ph, conv, n);
                 uint32_t w = 0;
                 for (int k = 1; k < K; k++) {
-                    w = ((w << 1) | eq[k]) & m23;
+                    w = ((w << 1) | (uint32_t)(bv[k] > 0)) & m23;
                     int st = k - 23;                     /* bit 0 de la trame */
                     if (st < 0 || st + 112 > K) continue;
                     if (w != pn && w != pt) continue;
                     int len = (st + 144 <= K) ? 144 : 112;
                     int64_t q = 0;
-                    for (int j = 1; j < len; j++) q += mag[st + j];
+                    for (int j = 1; j < len; j++) q += BS_MAG(bv[st + j]);
                     int slot = -1;
                     if (nc < 3) slot = nc++;
                     else {
@@ -370,13 +424,13 @@ static int bitsync_try(const int16_t *s, int n, int rate, int32_t gnum, int32_t 
         bs_cand_t cb = c[best];
         c[best].q = -1;
         if (cb.q < 0) break;
-        int K = bs_eq(cb.nbq8, cb.ph, cb.conv, n, eq, mag);
+        int K = bs_eq(cb.nbq8, cb.ph, cb.conv, n);
         uint8_t bits[SLICER_MAX_BITS];
         bits[0] = 1;
         int len = 144;
         for (int k = 1; k < 144; k++) {
             if (cb.st + k >= K) { len = 0; break; }
-            bits[k] = eq[cb.st + k] ? bits[k - 1] : (uint8_t)(1 - bits[k - 1]);
+            bits[k] = (bv[cb.st + k] > 0) ? bits[k - 1] : (uint8_t)(1 - bits[k - 1]);
             if (k == 24 && bits[24] == 0) { len = 112; }   /* drapeau de format : trame courte */
             if (len == 112 && k == 111) break;
         }

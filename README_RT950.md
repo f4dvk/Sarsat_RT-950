@@ -72,12 +72,15 @@ Décodeurs, 6 décembre 2026 (essais au LibreSDR sur 434,2 MHz, outils
   numériques vérifiés ;
 - **sondes M10 / M20** : corrélateur d'en-tête normalisé, écrêtage de la
   capture, essai des bits les moins sûrs contre la somme de contrôle
-  (« n bit(s) corrected » sur la fiche) : environ 2,5 dB gagnés au banc ;
+  (« n bit(s) corrected » sur la fiche), et plus de relance de la capture
+  sur un faux pic au milieu d'une trame : au banc simulé, 30 trames sur 30
+  jusqu'à 1 dB de rapport signal / bruit (3 sur 30 à 3 dB avant) ;
 - **SARSAT** : moteur de détection corrigé (le continu partait de 2048 au lieu
   du niveau de repos 1208 : le plancher de bruit était faux et la première
   salve bloquait la suite) et **second décodeur** synchrone au bit, essayé sur
   toute la fenêtre quand le découpeur échoue ; décodé à −119 dBm (essai de
-  l'utilisateur). Si la mémoire manque pour le second décodeur, l'écran le dit
+  l'utilisateur). Son travail est dans son propre tampon, pas sur la pile
+  du fil radio, et sans division 64 bits par échantillon. Si la mémoire manque pour le second décodeur, l'écran le dit
   en rouge (« 2e decodeur saute : memoire ») ;
 - **AIS** : une trame refusée par le CRC est reprise en retournant les
   décisions les moins sûres du découpeur (une, ou deux sur les comptes rendus
