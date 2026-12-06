@@ -27,6 +27,7 @@ typedef struct
     char     pwr;           /* power: 'L', 'M', 'H'                       */
     char     name[12];      /* channel name, "" in VFO                    */
     char     input[8];      /* frequency being typed ("433.9--"), else "" */
+    uint8_t  heard;         /* the watch plays it (not the VFO in use)    */
 }
 rt950Vfo_t;
 
@@ -44,6 +45,9 @@ typedef struct
     uint16_t   vbat;        /* mV                                         */
     uint8_t    charge;      /* %                                          */
     bool       dual;        /* the second receiver is running             */
+    int8_t     rxRow;       /* the watch plays this VFO (not the one in
+                             * use): its row shows the reception (level,
+                             * spectrum, the tab of the bar), -1 none     */
     uint32_t   stepHz;      /* tuning step of the VFO in use              */
     uint8_t    sql;         /* squelch level                              */
     bool       locked;      /* keypad locked                              */
@@ -169,6 +173,45 @@ typedef struct
 rt950Dec_t;
 
 rt950Dec_t *rt950_decBuf(void);
+
+/*
+ * The HF receiver (SI4732) screen, drawn full screen at the panel resolution
+ * (rt950_fbMode 6): mode, band and filter, the frequency, S-meter and level,
+ * then the audio spectrum and its waterfall (core/afspec.h), the hint lines.
+ * Filled by the user interface (ui_hf.c) at each frame.
+ */
+typedef struct
+{
+    uint16_t accent;        /* colour of the mode, RGB565                  */
+    uint16_t statusColor;
+    char     mode[6];       /* "USB"                                       */
+    char     band[6];       /* "20m"                                       */
+    char     filt[8];       /* "3k"                                        */
+    char     top[12];       /* right of the title band                     */
+    char     freq[12];      /* "14.074", or the digits being typed         */
+    char     sub[4];        /* "00": 10 Hz digits, after the frequency     */
+    char     unit[4];       /* "MHz", "kHz"                                */
+    uint8_t  input;         /* the frequency is being typed                */
+    char     step[10];      /* "100 Hz"                                    */
+    char     vol[4];        /* "63"                                        */
+    char     status[40];
+    char     hint1[44], hint2[44];
+    uint8_t  dec;           /* decoder: 0 none (audio spectrum), 1 FT8,
+                             * 2 SSTV (the picture of protocols/DECODERS/
+                             * sstv_view.h drawn by the driver), 3 CW,
+                             * 4 RTTY (text, as FT8)                       */
+    uint16_t markA, markB;  /* CW / RTTY: tones on the scale, Hz, 0 none   */
+    uint8_t  nlines;        /* FT8: the last messages, newest first        */
+    uint16_t lineColor[5];
+    char     line[5][34];
+    /* what moves: drawn on its own */
+    uint8_t  on;            /* receiving: meter and waterfall run          */
+    uint8_t  rssi, snr;     /* dBuV, dB                                    */
+    uint8_t  valid;         /* the receiver calls it a station             */
+}
+rt950Hf_t;
+
+void rt950_hfSet(const rt950Hf_t *h);
 
 /* Called by the user interface with its copy of the state (ui_saveState);
  * drawn at the next display_render(). */

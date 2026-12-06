@@ -171,6 +171,7 @@ ui_src_default = ['openrtx/src/ui/default/ui.c',
                   'openrtx/src/ui/default/ui_aprs.c',
                   'openrtx/src/ui/default/ui_v6.c',
                   'openrtx/src/ui/default/ui_decoder.c',
+                  'openrtx/src/ui/default/ui_hf.c',
                   'openrtx/src/ui/default/ui_menu.c',
                   'openrtx/src/ui/default/ui_strings.c']
 
@@ -858,8 +859,19 @@ rt950_src = ['platform/targets/RT-950/platform.c',
              'platform/drivers/BT/btlink_RD55.c',
              'openrtx/src/protocols/DECODERS/sstv_tx.c',
              'platform/drivers/GPS/nmea_rbuf.c',
-             'platform/drivers/baseband/radio_RT950.c']
-rt950_inc = ['platform/targets/RT-950']
+             'platform/drivers/baseband/radio_RT950.c',
+             'platform/drivers/baseband/si4732_RT950.c',
+             'openrtx/src/protocols/DECODERS/dec_ft8.c',
+             'openrtx/src/protocols/DECODERS/dec_ft8_ui.c',
+             'openrtx/src/protocols/DECODERS/dec_hftext.c',
+             'openrtx/src/protocols/DECODERS/hfspec.c',
+             'openrtx/src/protocols/DECODERS/dec_cw.c',
+             'openrtx/src/protocols/DECODERS/dec_rtty.c',
+             'lib/ft8_lib/ft8/constants.c',
+             'lib/ft8_lib/ft8/crc.c',
+             'lib/ft8_lib/ft8/message.c',
+             'lib/ft8_lib/ft8/text.c']
+rt950_inc = ['platform/targets/RT-950', 'lib/ft8_lib']
 rt950_def = {'PLATFORM_RD55': '', 'PLATFORM_RT950': '', 'timegm': 'mktime'}
 
 rt950_src += openrtx_src_nodmr + at32f403a_src + ui_src_default
@@ -1135,6 +1147,10 @@ rt950_fpu_files = ['openrtx/src/protocols/DECODERS/pocsag.c',
                    'openrtx/src/protocols/DECODERS/sonde_rs41.c',
                    'openrtx/src/protocols/DECODERS/sonde_m10.c',
                    'openrtx/src/protocols/DECODERS/sstv_decoder.cpp',
+                   'openrtx/src/protocols/DECODERS/dec_ft8.c',
+                   'openrtx/src/protocols/DECODERS/hfspec.c',
+                   'openrtx/src/protocols/DECODERS/dec_cw.c',
+                   'openrtx/src/protocols/DECODERS/dec_rtty.c',
                    'openrtx/src/protocols/DECODERS/cordic.cpp']
 rt950_main_src = []
 foreach f : rt950_src

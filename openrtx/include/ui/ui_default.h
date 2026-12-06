@@ -67,6 +67,7 @@ enum uiScreen
     MENU_ADRASEC,                 /* PCT_Report position request, sticky  */
     MENU_RPTWIZ,                  /* "Send report" wizard: signal, bearing */
     MENU_MSGDIR,                  /* callsign directory + free messages   */
+    MAIN_HF,                      /* RT-950: HF receiver, the SI4732 (ui_hf.c) */
     LOW_BAT
 };
 
@@ -392,6 +393,12 @@ bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg);
 /* ui.c services used by ui_v6.c */
 bool _ui_freqValid(freq_t freq);
 void _ui_openMode(uint8_t kind, bool *sync_rtx);
+#ifdef PLATFORM_RT950
+/* the HF receiver (ui_hf.c) */
+void hf_open(ui_state_t *ui, bool *sync_rtx);
+void hf_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
+void hf_draw(ui_state_t *ui);
+#endif
 void _ui_closeMode(bool *sync_rtx);
 
 /* decoder screens (ui_decoder.c) */

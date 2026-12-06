@@ -42,6 +42,7 @@
 #include "protocols/DECODERS/dec_mem.h"
 #include "protocols/DECODERS/declog.h"
 #include "rtx/sarsat_rx.h"
+#include "drivers/baseband/si4732_RT950.h"
 #include <malloc.h>
 
 uint16_t rt950_adc(uint8_t channel);        /* platform.c */
@@ -137,6 +138,14 @@ volatile uint8_t  rt950_dumpReq = 0;
 volatile uint8_t  rt950_traceOn = 0;
 static volatile uint8_t ramCheckReq = 0;
 static volatile uint8_t memReq = 0;
+volatile int8_t rt950_capChan = -1;          /* bench: console S */
+/* bench: SI4732 (console H + 6 hex digits: mode in the top 4 bits, value in
+ * the 20 others): 0 off, 1 FM, 2 AM, 3 LSB, 4 USB (value = kHz), 5 volume,
+ * 6 BFO (signed Hz), 7 filter, 8 level, 9 tune only (kHz) */
+static volatile uint32_t hfReq = 0;
+static bool     hfWait = false;             /* an H waits for its answer */
+static uint8_t  hfOp;
+static uint32_t hfVal, hfKhz, hfSeq, hfRsq0, hfLimit;
 static bool consoleCommand(char c)
 {
     static uint8_t st = 0;
@@ -147,7 +156,7 @@ static bool consoleCommand(char c)
         case 1: if(c == '!')  { st = 2; return true; } st = 0; return false;
         case 2:
             cmd = c;
-            st  = ((c == 'W') || (c == 'R')) ? 10 : 3;
+            st  = ((c == 'W') || (c == 'R') || (c == 'H') || (c == 'K')) ? 10 : 3;
             return true;
         case 10: case 11: case 12: case 13: case 14: case 15:
         {
@@ -160,7 +169,20 @@ static bool consoleCommand(char c)
             if(++st == 16)
             {
                 st = 0;
-                rt950_pokeReq = 0x80000000u | ((cmd == 'W') ? 0x01000000u : 0u) | (acc & 0x00FFFFFFu);
+                if(cmd == 'H') hfReq = 0x80000000u | (acc & 0x00FFFFFFu);
+                else if(cmd == 'K')
+                {
+                    /* bench: K + port (0A..0E) + pin (hex) + 00 / 01 */
+                    static GPIO_TypeDef *const P[5] = { GPIOA, GPIOB, GPIOC, GPIOD, GPIOE };
+                    uint8_t port = (uint8_t) ((acc >> 16) & 0xFF), pin = (uint8_t) ((acc >> 8) & 0x0F);
+                    if((port >= 0x0A) && (port <= 0x0E))
+                    {
+                        gpio_setMode(P[port - 0x0A], pin, OUTPUT);
+                        if(acc & 1) gpio_setPin(P[port - 0x0A], pin);
+                        else        gpio_clearPin(P[port - 0x0A], pin);
+                    }
+                }
+                else rt950_pokeReq = 0x80000000u | ((cmd == 'W') ? 0x01000000u : 0u) | (acc & 0x00FFFFFFu);
             }
             return true;
         }
@@ -173,6 +195,24 @@ static bool consoleCommand(char c)
             if((cmd == 'D') && (rt950_dumpReq == 0)) rt950_dumpReq = 1;
             if(cmd == 'C') ramCheckReq = 1;
             if(cmd == 'M') memReq = 1;
+            /* bench (2026-12-06), the radio microphone: G0 / G1 = PB8 low
+             * (radio microphone selected) / high; S0 = the decoders capture
+             * PA0 instead of PA2 (from the next start of a decoder), S- back */
+            if((cmd == 'G') && (c == '0')) gpio_clearPin(GPIOB, 8);
+            if((cmd == 'G') && (c == '1')) gpio_setPin(GPIOB, 8);
+            /* G2 / G3: speaker amplifier on and unmuted / off (SI4732 bench) */
+            if((cmd == 'G') && (c == '2')) { gpio_setPin(AUDIO_AMP_PWR); gpio_clearPin(AUDIO_MUTE); }
+            if((cmd == 'G') && (c == '3')) { gpio_clearPin(AUDIO_AMP_PWR); gpio_setPin(AUDIO_MUTE); }
+            if((cmd == 'S') && (c >= '0') && (c <= '3'))
+            {
+                /* the capture under way switches at once (SQR3 is read at
+                 * every conversion), and the next ones start on it */
+                gpio_setMode(GPIOA, (uint8_t) (c - '0'), ANALOG);
+                rt950_capChan = (int8_t) (c - '0');
+                ADC2->SMPR2 |= 3u << (3 * (c - '0'));
+                ADC2->SQR3   = (uint32_t) (c - '0');
+            }
+            if((cmd == 'S') && (c == '-')) { rt950_capChan = -1; ADC2->SQR3 = 2; }
             if(cmd == 'T') rt950_traceOn = ((c >= '1') && (c <= '9')) ? (uint8_t) (c - '0') : 0;   /* T2: trace, and no FSK analysis in ISM */
             return true;
     }
@@ -344,6 +384,69 @@ void rd55bt_task(void)
         rt950_log("RT950 ramcode %08lx-%08lx: %lu words differ, first at %08lx",
                   (unsigned long) &_ramcode, (unsigned long) &_eramcode,
                   (unsigned long) bad, (unsigned long) first);
+    }
+    if(hfReq)
+    {
+        uint32_t r = hfReq;
+        hfReq = 0;
+        uint8_t  op = (uint8_t) ((r >> 20) & 0x0Fu);
+        uint32_t v  = r & 0x000FFFFFu;
+        /* through the SI4732 service, whose thread owns the chip: the
+         * request in force with one field changed, then the first reading
+         * made after it is applied (2026-12-06, the HF screen) */
+        si4732_req_t q;
+        si4732_getRequest(&q);
+        if(op == 0) q.on = 0;
+        else if(op <= 4)
+        {
+            if(!q.on) q.vol = 63;
+            q.on = 1; q.mode = op; q.khz = v; q.bfo = 0;
+        }
+        else if(op == 5) q.vol = (uint8_t) v;
+        else if(op == 6) q.bfo = (int16_t) (uint16_t) v;
+        else if(op == 7) q.bw  = (uint8_t) v;
+        else if(op == 8)
+        {
+            /* seek: 1 up, 0 down */
+            bool fm = (q.mode == SI4732_FM);
+            q.seekUp   = (v != 0);
+            q.seekLo   = fm ? 87500u : 520u;
+            q.seekHi   = fm ? 108000u : 30000u;
+            q.seekStep = fm ? 100u : 5u;
+            q.seekSeq++;
+        }
+        else if(op == 9) q.khz = v;
+        si4732_stat_t st;
+        si4732_getStatus(&st);
+        hfRsq0  = st.rsqSeq;
+        hfSeq   = si4732_request(&q);
+        hfOp    = op;
+        hfVal   = v;
+        hfKhz   = q.khz;
+        hfLimit = (uint32_t) getTick() + ((op == 8) ? 32000u : 4000u);
+        hfWait  = true;
+    }
+    /* the answer of the last H: logged when the service has applied it, the
+     * thread not held meanwhile (a wait here froze the screen, whose redraws
+     * come from this thread, 2026-12-06) */
+    if(hfWait)
+    {
+        si4732_stat_t st;
+        si4732_getStatus(&st);
+        bool done = (st.state == SI4732_ST_ERR) ||
+                    ((hfOp == 0) && (st.state == SI4732_ST_OFF) && (st.done == hfSeq)) ||
+                    ((st.done == hfSeq) && (st.rsqSeq != hfRsq0) && (st.state == SI4732_ST_ON));
+        if(done || ((int32_t) ((uint32_t) getTick() - hfLimit) >= 0))
+        {
+            hfWait = false;
+            bool patch = (si4732_patch(NULL) != NULL);
+            rt950_log("RT950 si4732 op %u val %lu: %s, st %u, mode %u, rssi %u dBuV, snr %u dB, off %d kHz%s, f %lu, patch %s",
+                      (unsigned) hfOp, (unsigned long) hfVal,
+                      ((st.state == SI4732_ST_ON) || ((hfOp == 0) && (st.state == SI4732_ST_OFF))) ? "ok" : "ECHEC",
+                      (unsigned) st.state, (unsigned) st.mode, st.rssi, st.snr, (int) st.off,
+                      st.valid ? " valid" : "", (unsigned long) ((hfOp == 8) ? st.seekKhz : hfKhz),
+                      patch ? "present" : "absent");
+        }
     }
     if(adcReq >= 0)
     {

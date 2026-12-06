@@ -1536,10 +1536,16 @@ static void rt950Panel(void)
     rt950Vfo(&p.vfo[(sel + 2) % 3], &last_state.vfo_third.ch,
              last_state.vfo_third.mr == 1, last_state.vfo_third.chan);
     {
-        extern bool radio_rt950SecondRxOn(void);
+        extern bool   radio_rt950WatchOn(void);
+        extern freq_t radio_rt950Heard(void);
         uint8_t a = last_state.settings.aprs_vfo;
         if((a >= 1) && (a <= 3)) p.vfo[a - 1].aprs = 1;
-        p.dual = radio_rt950SecondRxOn();
+        p.dual = radio_rt950WatchOn();
+        /* the watch plays another VFO than the one in use: marked */
+        freq_t h = radio_rt950Heard();
+        p.rxRow = -1;
+        for(uint8_t i = 0; (i < 3) && (h != 0); i++)
+            if((i != sel) && (p.vfo[i].rxHz == h)) { p.vfo[i].heard = 1; p.rxRow = (int8_t) i; }
     }
     p.stepHz = freq_steps[(last_state.step_index < n_freq_steps) ? last_state.step_index : 4];
     p.sql    = last_state.settings.sqlLevel;
@@ -2358,7 +2364,8 @@ void ui_updateFSM(bool *sync_rtx)
             extern volatile uint8_t rt950_knobLast;
             keyboard_t ud = msg.keys & (KEY_UP | KEY_DOWN);
             if(rt950_knobLast && ((ud == KEY_UP) || (ud == KEY_DOWN)) &&
-               ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+               ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM) ||
+                (state.ui_screen == MAIN_HF)))
                 msg.keys ^= (KEY_UP | KEY_DOWN);
         }
         #endif
@@ -3139,6 +3146,12 @@ void ui_updateFSM(bool *sync_rtx)
             case MENU_TOP:
                 v6_menuKey(&ui_state, msg, sync_rtx);
                 break;
+            #ifdef PLATFORM_RT950
+            // HF receiver (SI4732)
+            case MAIN_HF:
+                hf_key(&ui_state, msg, sync_rtx);
+                break;
+            #endif
             // Zone menu screen
             case MENU_BANK:
             // Channel menu screen
@@ -4124,6 +4137,11 @@ bool ui_updateGUI()
         case MENU_TOP:
             v6_menuDraw(&ui_state);
             break;
+        #ifdef PLATFORM_RT950
+        case MAIN_HF:
+            hf_draw(&ui_state);
+            break;
+        #endif
         // Zone menu screen
         case MENU_BANK:
             _ui_drawMenuBank(&ui_state);

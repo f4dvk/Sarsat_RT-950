@@ -40,6 +40,8 @@
 #include "core/afspec.h"
 #include "rtx/sarsat_rx.h"
 #include "rtx/decoders.h"
+#include "protocols/DECODERS/dec_ft8.h"
+#include "protocols/DECODERS/sstv_view.h"
 
 #pragma GCC optimize("O2")
 
@@ -551,19 +553,35 @@ static uint32_t fnv(uint32_t h, const void *d, size_t n)
 }
 
 /* what a VFO block shows, the level left out: it has its own drawing */
+static uint8_t meterRow(void);
+
 static uint32_t rowSig(uint8_t i)
 {
     uint32_t h = fnv(2166136261u, &panel.vfo[i], sizeof(rt950Vfo_t));
     uint32_t x = panel.dual ? 0x200u : 0u;
+    if(i == meterRow()) x |= 0x400u | ((uint32_t) panel.status << 28);
     if(i == panel.active)
         x |= 0x100u | ((panel.status == 2) ? 1u : 0u) | (panel.spectrum ? 2u : 0u)
            | ((uint32_t) panel.sql << 12) | (panel.stepHz << 16);
     return fnv(h, &x, sizeof(x));
 }
 
+/* the row that shows the reception: the VFO the watch plays, else the VFO
+ * in use; and its background */
+static uint8_t meterRow(void)
+{
+    return ((panel.rxRow >= 0) && (panel.rxRow < 3)) ? (uint8_t) panel.rxRow : panel.active;
+}
+
+static uint16_t meterBg(void)
+{
+    return (meterRow() == panel.active) ? C_ROW : C_BG;
+}
+
 static uint32_t barSig(void)
 {
     uint32_t x = panel.status | ((uint32_t) panel.active << 4) | (panel.locked ? 0x80u : 0u)
+               | ((uint32_t) (panel.rxRow & 3) << 24) | ((panel.rxRow >= 0) ? 0x40000000u : 0u)
                | ((uint32_t) panel.charge << 8) | ((uint32_t) (panel.vbat / 100) << 16);
     return fnv(2166136261u, &x, sizeof(x));
 }
@@ -705,11 +723,13 @@ static void drawBar(void)
     fill(0, 0, PANEL_W, BAR_H, C_BG);
 
     /* tab: cyan plate with a slanted end, dark text */
-    fill(0, 2, 74, 20, C_CYAN);
+    /* the tab: the VFO in use, or in green the one the watch plays */
+    uint16_t tc = (meterRow() != panel.active) ? C_GREEN : C_CYAN;
+    fill(0, 2, 74, 20, tc);
     for(uint16_t r = 0; r < 20; r++)
-        fill(74, (uint16_t) (2 + r), (uint16_t) ((19 - r) / 2 + 1), 1, C_CYAN);
-    snprintf(s, sizeof(s), "VFO %c", 'A' + panel.active);
-    drawText(4, 3, 68, 18, &UbuntuRegular12pt7b, 16, s, C_BG, C_CYAN);
+        fill(74, (uint16_t) (2 + r), (uint16_t) ((19 - r) / 2 + 1), 1, tc);
+    snprintf(s, sizeof(s), "VFO %c", 'A' + meterRow());
+    drawText(4, 3, 68, 18, &UbuntuRegular12pt7b, 16, s, C_BG, tc);
 
     /* state, with its lamp; LOCK in its place while the keypad is locked
      * (the lamp keeps the state) */
@@ -765,7 +785,7 @@ static uint16_t meterColor(uint8_t i)
 /* S-meter of the VFO in use; from..to: only the segments that changed */
 static void drawMeter(uint8_t lit, uint8_t from, uint8_t to)
 {
-    uint16_t y = (uint16_t) (VFO_Y0 + panel.active * VFO_ROW_H + METER_Y);
+    uint16_t y = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + METER_Y);
     for(uint8_t i = from; i < to; i++)
     {
         uint16_t c = meterColor(i);
@@ -783,14 +803,15 @@ static bool      dbmOn    = false;
 
 static void drawDbm(void)
 {
-    uint16_t y = (uint16_t) (VFO_Y0 + panel.active * VFO_ROW_H + 62);
+    uint16_t y = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + 62);
+    uint16_t bg = meterBg();
     char t[12];
     dbmOn    = (panel.status != 0);
     shownDbm = panel.rssi;
     dbmAt    = getTick();
     if(!dbmOn)
     {
-        fill(154, y, 82, 16, C_ROW);
+        fill(154, y, 82, 16, bg);
         return;
     }
     snprintf(t, sizeof(t), "%d dBm", (int) panel.rssi);
@@ -798,9 +819,9 @@ static void drawDbm(void)
      * in a 70 pixel box the m was cut), the rest of the box in background */
     uint16_t w = textW(&UbuntuRegular9pt7b, t);
     if(w > 82) w = 82;
-    fill(154, y, (uint16_t) (82 - w), 16, C_ROW);
+    fill(154, y, (uint16_t) (82 - w), 16, bg);
     drawText((uint16_t) (236 - w), y, w, 16, &UbuntuRegular9pt7b, 13, t,
-             (panel.status == 2) ? C_TX : C_GREEN, C_ROW);
+             (panel.status == 2) ? C_TX : C_GREEN, bg);
     shownDbm = panel.rssi;
     dbmAt    = getTick();
 }
@@ -810,7 +831,8 @@ static void drawSpectrum(void)
     uint8_t  bars[AFSPEC_BARS], peaks[AFSPEC_BARS];
     uint16_t hz;
     bool     live = afspec_get(bars, peaks, &hz);
-    uint16_t y0   = (uint16_t) (VFO_Y0 + panel.active * VFO_ROW_H + SPEC_Y);
+    uint16_t y0   = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + SPEC_Y);
+    uint16_t bg   = meterBg();
 
     window(SPEC_X, y0, (uint16_t) (SPEC_X + AFSPEC_BARS * SPEC_P - 1),
            (uint16_t) (y0 + SPEC_H - 1));
@@ -821,12 +843,12 @@ static void drawSpectrum(void)
         {
             uint16_t h  = live ? (uint16_t) ((bars[b]  * SPEC_H + 127) / 255) : 0;
             uint16_t pk = live ? (uint16_t) ((peaks[b] * SPEC_H + 127) / 255) : 0;
-            uint16_t c  = C_ROW;
+            uint16_t c  = bg;
             if(lvl <= h)                 c = (lvl > 7) ? C_MAGENTA : ((lvl > 4) ? C_CYAN : 0x041F);
             else if((lvl == pk) && pk)   c = C_TEXT;
             else if(lvl == 1)            c = C_LINE;
             pixel(c); pixel(c); pixel(c);
-            pixel(C_ROW);
+            pixel(bg);
         }
     }
 }
@@ -875,6 +897,13 @@ static void drawVfo(uint8_t i)
     {
         fill(6, (uint16_t) (y + 10), 22, 30, ac);
         drawText(8, (uint16_t) (y + 12), 18, 26, &UbuntuRegular16pt7b, 23, s, C_BG, ac);
+    }
+    else if(v->heard)
+    {
+        /* the watch plays this VFO: a green plate and side accent */
+        fill(0, (uint16_t) (y + 12), 3, 30, C_GREEN);
+        fill(6, (uint16_t) (y + 10), 22, 30, C_GREEN);
+        drawText(8, (uint16_t) (y + 12), 18, 26, &UbuntuRegular16pt7b, 23, s, C_BG, C_GREEN);
     }
     else
     {
@@ -973,7 +1002,8 @@ static void drawVfo(uint8_t i)
     if(v->aprs && act)
         drawText(208, (uint16_t) (y + 4), 29, 12, &UbuntuRegular6pt7b, 9, "APRS", C_MAGENTA, bg);
 
-    if(!act) return;
+    /* the reception: on the VFO in use, or on the one the watch plays */
+    if(i != meterRow()) return;
 
     drawDbm();
 
@@ -1968,6 +1998,405 @@ static void drawSplash(void)
     centred(288, 14, &UbuntuRegular6pt7b, 10, splVer, C_LABEL, C_BG);
 }
 
+/* ------------------------------------------------------------------------
+ * HF receiver (SI4732), rt950_fbMode 6 (2026-12-06)
+ *
+ *   rows   0..28   title band: mode, band and filter chips; "SI4732"
+ *   rows  32..69   frequency, 24 pt, the 10 Hz digits in 12 pt
+ *   rows  74..89   S-meter (18 slanted segments) and S reading
+ *   rows  92..107  level in dBm, SNR
+ *   rows 110..125  step and volume
+ *   rows 128..141  status
+ *   no decoder:
+ *   rows 144..183  audio spectrum, 0..4 kHz (core/afspec.h)
+ *   rows 184..195  its scale
+ *   rows 196..289  waterfall, newest row on top
+ *   FT8 (dec_ft8.h):
+ *   rows 144..155  scale, 200..2950 Hz
+ *   rows 156..211  the waterfall of the decoder, a row per symbol
+ *   rows 214..289  the last five messages
+ *   SSTV (sstv_view.h): rows 110..301 the picture, 160 x 128 enlarged 1.5
+ *   times (two pixels give three, the middle one blended), its mode and
+ *   progress right of the title; row 304 one hint line
+ *   rows 292..319  two hint lines
+ * --------------------------------------------------------------------- */
+
+#define HF_SP_Y   144
+#define HF_SP_H   40
+#define HF_SC_Y   184
+#define HF_WF_Y   196
+#define HF_WF_H   94
+#define HF_HINT_Y 292
+#define HF_M_N    18
+#define F8_SC_Y   144
+#define F8_WF_Y   156
+#define F8_WF_H   56
+#define F8_MSG_Y  214
+
+static rt950Hf_t hf;
+static uint32_t  shownHf;
+static uint8_t   shownHfLive[4];
+static uint8_t  *wf = NULL;                         /* waterfall rows, a ring */
+static uint8_t   wfW, wfH, wfDec = 0xFF;
+static uint8_t   wfHead, wfCount;
+static long long wfAt;
+static uint32_t  wfSeq;
+static uint16_t  wfLut[64];
+
+void rt950_hfSet(const rt950Hf_t *h)
+{
+    hf = *h;
+}
+
+/* level 0..255 -> colour: black, navy, blue, cyan, yellow, red, white */
+static uint16_t wfColor(uint8_t v)
+{
+    if(wfLut[63] == 0)
+    {
+        static const uint8_t st[7][3] = { {0, 0, 0}, {0, 0, 80}, {0, 60, 255}, {0, 255, 255},
+                                          {255, 255, 0}, {255, 30, 0}, {255, 255, 255} };
+        for(uint8_t i = 0; i < 64; i++)
+        {
+            uint16_t pos = (uint16_t) (i * 6u * 16u / 63u);            /* 0..96 */
+            uint8_t  k   = (uint8_t) (pos >> 4), f = (uint8_t) (pos & 15);
+            if(k >= 6) { k = 5; f = 16; }
+            uint16_t c[3];
+            for(uint8_t j = 0; j < 3; j++)
+                c[j] = (uint16_t) ((st[k][j] * (16 - f) + st[k + 1][j] * f) / 16);
+            wfLut[i] = (uint16_t) (((c[0] >> 3) << 11) | ((c[1] >> 2) << 5) | (c[2] >> 3));
+        }
+        if(wfLut[63] == 0) wfLut[63] = 1;
+    }
+    return wfLut[v >> 2];
+}
+
+/* levels to the colours of the waterfall: the median (the noise inside the
+ * filter) goes to blue, 10 dB above it to cyan / yellow, what is outside
+ * the filter to black. The first version took the ten weakest levels as
+ * the floor, outside the SSB filter: the whole passband was white
+ * (2026-12-06). gain: units of a level per dB, times two. */
+static void wfRow(const uint8_t *in, uint8_t *row, uint8_t n, uint8_t gain)
+{
+    uint16_t cnt[64];
+    memset(cnt, 0, sizeof(cnt));
+    for(uint8_t b = 0; b < n; b++) cnt[in[b] >> 2]++;
+    uint16_t acc = 0, med = 0;
+    for(uint8_t k = 0; k < 64; k++)
+    {
+        acc = (uint16_t) (acc + cnt[k]);
+        if(acc * 2u >= n) { med = (uint16_t) (k * 4u + 2u); break; }
+    }
+    for(uint8_t b = 0; b < n; b++)
+    {
+        int16_t v = (int16_t) (((in[b] - (int16_t) med) * gain) / 2 + 80);
+        row[b] = (uint8_t) ((v < 0) ? 0 : ((v > 255) ? 255 : v));
+    }
+}
+
+/* the waterfall from wfY, wfH rows; the newest on top */
+static void hfWfDraw(uint16_t y0)
+{
+    window(0, y0, PANEL_W - 1, (uint16_t) (y0 + wfH - 1));
+    for(uint16_t r = 0; r < wfH; r++)
+    {
+        if((wf == NULL) || (r >= wfCount))
+        {
+            for(uint16_t x = 0; x < PANEL_W; x++) pixel(C_BG);
+            continue;
+        }
+        const uint8_t *row = wf + (uint16_t) (((wfHead + wfH - r) % wfH) * wfW);
+        for(uint16_t x = 0; x < PANEL_W; x++)
+            pixel(wfColor(row[(x * wfW) / PANEL_W]));
+    }
+}
+
+/* the audio spectrum */
+static void hfSpectrum(const uint8_t *bars, bool live)
+{
+    window(0, HF_SP_Y, PANEL_W - 1, HF_SP_Y + HF_SP_H - 1);
+    for(uint16_t r = 0; r < HF_SP_H; r++)
+    {
+        uint16_t lvl = (uint16_t) (HF_SP_H - r);
+        for(uint16_t x = 0; x < PANEL_W; x++)
+        {
+            uint8_t  b = (uint8_t) ((x * AFSPEC_BARS) / PANEL_W);
+            uint16_t h = live ? (uint16_t) ((bars[b] * HF_SP_H + 127) / 255) : 0;
+            uint16_t c = C_BG;
+            if(lvl <= h)        c = (lvl > 28) ? C_MAGENTA : ((lvl > 14) ? C_CYAN : 0x041F);
+            else if(lvl == 1)   c = C_LINE;
+            pixel(c);
+        }
+    }
+}
+
+static void hfMeter(void)
+{
+    char s[16];
+    uint8_t r = hf.on ? hf.rssi : 0;
+    /* the slanted segments leave gaps: the zone is cleared first (the
+     * drawing is composed before it goes out, nothing blinks) */
+    fill(0, 72, 152, 20, C_BG);
+    fill(0, 92, PANEL_W, 16, C_BG);
+    /* HF S-meter: S9 = 34 dBuV (50 uV on 50 ohms), 6 dB per S unit; over
+     * S9 by 5 dB */
+    for(uint8_t i = 0; i < HF_M_N; i++)
+    {
+        int16_t thr = (i < 9) ? (int16_t) (34 - 6 * (8 - i)) : (int16_t) (34 + 5 * (i - 8));
+        uint16_t c = (i < 6) ? C_CYAN : ((i < 9) ? C_GREEN : ((i < 13) ? 0xFFE0 : C_TX));
+        if(!hf.on || ((int16_t) r < thr)) c = (uint16_t) ((c >> 2) & 0x39E7);
+        slant((uint16_t) (6 + i * 8), 76, 6, 10, 3, c);
+    }
+    if(!hf.on) s[0] = '\0';
+    else if(r >= 34) snprintf(s, sizeof(s), "S9+%u", (unsigned) (r - 34));
+    else
+    {
+        int16_t su = (int16_t) (9 - (34 - r + 5) / 6);
+        snprintf(s, sizeof(s), "S%d", (su < 0) ? 0 : su);
+    }
+    uint16_t w = textW(&UbuntuRegular12pt7b, s);
+    if(w > 84) w = 84;
+    fill(152, 72, (uint16_t) (84 - w), 20, C_BG);
+    drawText((uint16_t) (236 - w), 72, w, 20, &UbuntuRegular12pt7b, 16, s,
+             (r >= 34) ? 0xFFE0 : C_GREEN, C_BG);
+
+    if(hf.on) snprintf(s, sizeof(s), "%d dBm", (int) r - 107);
+    else      s[0] = '\0';
+    drawText(6, 92, 100, 16, &UbuntuRegular9pt7b, 13, s, C_GREEN, C_BG);
+    if(hf.on) snprintf(s, sizeof(s), "SNR %u dB", (unsigned) hf.snr);
+    else      s[0] = '\0';
+    drawText(110, 92, 90, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, C_BG);
+    fill(222, 94, 12, 12, (hf.on && hf.valid) ? C_GREEN : C_LINE);
+    if(!(hf.on && hf.valid)) fill(224, 96, 8, 8, C_BG);
+}
+
+static void hfChip(uint16_t x, uint16_t w, const char *t, uint16_t bg, uint16_t fg)
+{
+    fill(x, 4, w, 20, bg);
+    uint16_t tw = textW(&UbuntuRegular9pt7b, t);
+    if(tw > w - 4) tw = (uint16_t) (w - 4);
+    drawText((uint16_t) (x + (w - tw) / 2), 6, tw, 16, &UbuntuRegular9pt7b, 13, t, fg, bg);
+}
+
+/* a scale: ticks each `step` Hz from lo to hi across the panel, labels on
+ * the multiples of `lab` */
+static void hfScale(uint16_t y, uint16_t lo, uint16_t hi, uint16_t step, uint16_t lab)
+{
+    fill(0, y, PANEL_W, 12, C_BG);
+    for(uint16_t f = (uint16_t) (((lo + step - 1) / step) * step); f <= hi; f = (uint16_t) (f + step))
+    {
+        uint16_t x = (uint16_t) (((uint32_t) (f - lo) * PANEL_W) / (hi - lo));
+        if(x >= PANEL_W) break;
+        bool big = ((f % lab) == 0);
+        fill(x, y, 1, big ? 5 : 3, C_LABEL);
+        if(big && (f > lo) && (x + 22 < PANEL_W))
+        {
+            char t[6];
+            if(f % 1000) snprintf(t, sizeof(t), "%u.%uk", (unsigned) (f / 1000), (unsigned) ((f % 1000) / 100));
+            else         snprintf(t, sizeof(t), "%uk", (unsigned) (f / 1000));
+            drawText((uint16_t) (x + 2), (uint16_t) (y + 1), 22, 11, &UbuntuRegular6pt7b, 9, t, C_LABEL, C_BG);
+        }
+    }
+}
+
+/* SSTV: view rows [from, to) of the picture, by pairs (three panel rows) */
+#define SV_Y 110
+static int16_t  svShown  = 0;
+static uint32_t svImages = 0xFFFFFFFFu;
+
+static void svLine(const uint16_t *a, const uint16_t *b)
+{
+    for(uint16_t x = 0; x < SSTV_VIEW_W; x += 2)
+    {
+        uint16_t p0 = b ? avg565(a[x], b[x]) : a[x];
+        uint16_t p1 = b ? avg565(a[x + 1], b[x + 1]) : a[x + 1];
+        pixel(p0);
+        pixel(avg565(p0, p1));
+        pixel(p1);
+    }
+}
+
+static void hfSstvRows(int16_t from, int16_t to)
+{
+    const sstv_view_t *v = sstv_getView();
+    from &= ~1;
+    if(to > SSTV_VIEW_H) to = SSTV_VIEW_H;
+    if(from >= to) return;
+    uint16_t y0 = (uint16_t) (SV_Y + (3 * from) / 2), y1 = (uint16_t) (SV_Y + (3 * ((to + 1) & ~1)) / 2);
+    if(v->pix == NULL)
+    {
+        fill(0, y0, PANEL_W, (uint16_t) (y1 - y0), C_BG);
+        return;
+    }
+    window(0, y0, PANEL_W - 1, (uint16_t) (y1 - 1));
+    for(int16_t r = from; r < to; r += 2)
+    {
+        const uint16_t *a = (const uint16_t *) v->pix + (uint32_t) r * SSTV_VIEW_W;
+        const uint16_t *b = a + SSTV_VIEW_W;
+        svLine(a, NULL);
+        svLine(a, b);
+        svLine(b, NULL);
+    }
+}
+
+static void drawHf(bool full)
+{
+    /* the waterfall of the view: rows of 51 bars (audio spectrum) or of
+     * FT8_UI_BINS (FT8), its memory taken again when the view changes */
+    if(hf.dec != wfDec)
+    {
+        free(wf);
+        wfDec   = hf.dec;
+        bool text = (hf.dec == 1) || (hf.dec >= 3);
+        wfW     = text ? FT8_UI_BINS : AFSPEC_BARS;
+        wfH     = text ? F8_WF_H : HF_WF_H;
+        wf      = (hf.dec == 2) ? NULL : malloc((size_t) wfW * wfH);
+        wfHead  = 0;
+        wfCount = 0;
+        full    = true;
+    }
+
+    uint32_t sig = fnv(2166136261u, &hf, offsetof(rt950Hf_t, on));
+    if(full || (sig != shownHf))
+    {
+        shownHf = sig;
+        memset(shownHfLive, 0xFF, sizeof(shownHfLive));
+        uint16_t dim = (uint16_t) ((hf.accent >> 2) & 0x39E7);
+
+        /* everything above the spectrum is cleared: what the screen before
+         * left between the zones showed through (user photo, 2026-12-06) */
+        fill(0, 0, PANEL_W, (hf.dec == 2) ? SV_Y : HF_SP_Y, C_BG);
+
+        /* title band: chips */
+        hfChip(4, 52, hf.mode, hf.accent, C_BG);
+        hfChip(60, 48, hf.band, dim, C_TEXT);
+        hfChip(112, 52, hf.filt, C_ROW, C_TEXT);
+        uint16_t tw = textW(&UbuntuRegular6pt7b, hf.top);
+        if(tw > 64) tw = 64;
+        drawText((uint16_t) (236 - tw), 9, tw, 12, &UbuntuRegular6pt7b, 9, hf.top, C_LABEL, C_BG);
+        fill(0, 28, PANEL_W, 1, hf.accent);
+
+        /* frequency */
+        uint16_t fc = hf.input ? C_AMBER : C_FREQ;
+        uint16_t w  = drawText(6, 32, 190, 38, &UbuntuRegular24pt7b, 35, hf.freq, fc, C_BG);
+        if(hf.sub[0] != '\0')
+            drawText((uint16_t) (8 + w), 48, 30, 22, &UbuntuRegular12pt7b, 19, hf.sub, C_FREQ2, C_BG);
+        drawText(206, 52, 30, 12, &UbuntuRegular6pt7b, 9, hf.unit, C_LABEL, C_BG);
+
+        if(hf.dec == 2)
+        {
+            /* SSTV: the picture from row SV_Y, one hint line under it */
+            fill(0, SV_Y + 192, PANEL_W, PANEL_H - SV_Y - 192, C_BG);
+            drawText(6, SV_Y + 194, 228, 14, &UbuntuRegular6pt7b, 10, hf.hint2, C_LABEL, C_BG);
+            svShown  = 0;
+            svImages = 0xFFFFFFFFu;
+        }
+        else
+        {
+        /* step, volume, status */
+        uint16_t x = labelValue(6, 110, "PAS", hf.step, C_AMBER, C_BG);
+        (void) labelValue(x, 110, "VOL", hf.vol, C_AMBER, C_BG);
+        drawText(6, 128, 228, 14, &UbuntuRegular6pt7b, 10, hf.status, hf.statusColor, C_BG);
+        }
+
+        if(hf.dec == 2) { }
+        else if((hf.dec == 1) || (hf.dec >= 3))
+        {
+            hfScale(F8_SC_Y, FT8_LO_HZ, FT8_HI_HZ, 250, 500);
+            /* CW / RTTY: the tones followed, on the scale */
+            uint16_t mk[2] = { hf.markA, hf.markB };
+            for(uint8_t i = 0; i < 2; i++)
+                if((mk[i] > FT8_LO_HZ) && (mk[i] < FT8_HI_HZ))
+                {
+                    uint16_t xm = (uint16_t) (((uint32_t) (mk[i] - FT8_LO_HZ) * PANEL_W) / (FT8_HI_HZ - FT8_LO_HZ));
+                    fill((uint16_t) ((xm > 0) ? xm - 1 : 0), F8_SC_Y, 3, 12, (i == 0) ? C_AMBER : C_MAGENTA);
+                }
+            fill(0, F8_WF_Y + F8_WF_H, PANEL_W, HF_HINT_Y - 1 - F8_WF_Y - F8_WF_H, C_BG);
+            for(uint8_t i = 0; i < hf.nlines; i++)
+                drawText(4, (uint16_t) (F8_MSG_Y + i * 15), 232, 15, &UbuntuRegular9pt7b, 12,
+                         hf.line[i], hf.lineColor[i], C_BG);
+        }
+        else
+        {
+            hfScale(HF_SC_Y, 0, 3960, 500, 1000);
+            fill(0, HF_WF_Y + HF_WF_H, PANEL_W, HF_HINT_Y - 1 - HF_WF_Y - HF_WF_H, C_BG);
+        }
+
+        /* hints */
+        if(hf.dec != 2)
+        {
+            fill(0, HF_HINT_Y - 1, PANEL_W, 1, C_LINE);
+            drawText(6, HF_HINT_Y + 1, 228, 13, &UbuntuRegular6pt7b, 10, hf.hint1, C_LABEL, C_BG);
+            drawText(6, HF_HINT_Y + 15, 228, 13, &UbuntuRegular6pt7b, 10, hf.hint2, C_LABEL, C_BG);
+        }
+    }
+
+    /* meter and level */
+    uint8_t live[4] = { hf.on, hf.rssi, hf.snr, hf.valid };
+    if(memcmp(live, shownHfLive, sizeof(live)) != 0)
+    {
+        memcpy(shownHfLive, live, sizeof(live));
+        hfMeter();
+    }
+
+    long long now = getTick();
+    if(hf.dec == 2)
+    {
+        /* SSTV: the rows received since the last frame; all of them for a
+         * new picture or a new view */
+        const sstv_view_t *v = sstv_getView();
+        int16_t cur = SSTV_VIEW_H;
+        if(v->inProgress && (v->srcHeight != 0))
+            cur = (int16_t) (((uint32_t) (v->srcLine + 1) * SSTV_VIEW_H) / v->srcHeight);
+        if(cur > SSTV_VIEW_H) cur = SSTV_VIEW_H;
+        if(full || (v->images != svImages) || (cur < svShown))
+        {
+            hfSstvRows(0, SSTV_VIEW_H);
+            svImages = v->images;
+            svShown  = cur;
+        }
+        else if(cur > svShown)
+        {
+            hfSstvRows((int16_t) (svShown - 2), cur);
+            svShown = cur;
+        }
+        return;
+    }
+    if((hf.dec == 1) || (hf.dec >= 3))
+    {
+        /* FT8: a row of the decoder for each symbol; CW / RTTY: their
+         * spectrum, ~100 ms a row */
+        uint8_t  in[FT8_UI_BINS];
+        uint32_t seq = ft8_uiRow(in);
+        bool     add = (seq != 0) && (seq != wfSeq) && (wf != NULL);
+        if(add)
+        {
+            wfSeq  = seq;
+            wfHead = (uint8_t) ((wfHead + 1) % wfH);
+            wfRow(in, wf + (uint16_t) (wfHead * wfW), wfW, 9);
+            if(wfCount < wfH) wfCount++;
+        }
+        if(full || add) hfWfDraw(F8_WF_Y);
+        return;
+    }
+
+    /* spectrum and waterfall: a new row every 120 ms */
+    if(full || ((now - wfAt) >= 120))
+    {
+        uint8_t  bars[AFSPEC_BARS], peaks[AFSPEC_BARS];
+        uint16_t hz;
+        bool     ok = hf.on && afspec_get(bars, peaks, &hz);
+        if(ok && (wf != NULL) && ((now - wfAt) >= 120))
+        {
+            wfHead = (uint8_t) ((wfHead + 1) % wfH);
+            wfRow(bars, wf + (uint16_t) (wfHead * wfW), wfW, 4);
+            if(wfCount < wfH) wfCount++;
+        }
+        wfAt = now;
+        hfSpectrum(bars, ok);
+        hfWfDraw(HF_WF_Y);
+    }
+}
+
 static void drawNative(bool full)
 {
     uint32_t sig = barSig();
@@ -1984,7 +2413,7 @@ static void drawNative(bool full)
             drawVfo(i);
             shownRow[i] = sig;
         }
-        else if(i == panel.active)
+        else if(i == meterRow())
         {
             /* only what moves: the segments of the meter that changed, and
              * the spectrum */
@@ -2095,7 +2524,7 @@ void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
     static uint8_t shownKind = 0xFF, shownMode = 0;
     uint8_t mode = rt950_fbMode;
     uint8_t kind = panel.popup ? 3 : (panel.native ? 0 : ((mode == 3) ? 4 : ((mode == 4) ? 6 :
-                   ((mode == 5) ? 7 : ((mode != 0) ? 2 : 1)))));
+                   ((mode == 5) ? 7 : ((mode == 6) ? 8 : ((mode != 0) ? 2 : 1))))));
     if(splashOn) kind = 5;
 
     lcdSelect();
@@ -2129,6 +2558,18 @@ void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
     {
         free(sarRep);                       /* the SARSAT screen was left */
         sarRep = NULL;
+    }
+    if((kind != 8) && (wf != NULL))
+    {
+        free(wf);                           /* the HF screen was left */
+        wf    = NULL;
+        wfDec = 0xFF;
+    }
+    if(kind == 8)
+    {
+        drawHf(full);
+        lcdDeselect();
+        return;
     }
     if(kind == 0)
     {

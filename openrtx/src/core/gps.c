@@ -112,6 +112,16 @@ void gps_task(const struct gpsDevice *dev)
                 if(frame.valid)
                     syncRtc(gps_data.timestamp);
                 #endif
+                #ifdef PLATFORM_RT950
+                // FT8 slots (dec_ft8.h): the time of the module, also before
+                // a fix once it has seen a satellite (a year set)
+                if((frame.valid || (frame.date.year >= 24)) && (frame.time.hours >= 0))
+                {
+                    extern void ft8_clockGps(uint32_t sod);
+                    ft8_clockGps((uint32_t) (frame.time.hours * 3600 + frame.time.minutes * 60 +
+                                             frame.time.seconds));
+                }
+                #endif
                 // time of the decoded frames (declog.h), no RTC needed
                 if(frame.valid)
                 {

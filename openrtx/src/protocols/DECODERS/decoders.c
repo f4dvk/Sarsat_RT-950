@@ -14,6 +14,11 @@ extern const decoder_t dec_sstv;
 extern const decoder_t dec_ism;
 extern const decoder_t dec_marine;
 extern const decoder_t dec_acars;
+#ifdef PLATFORM_RT950
+extern const decoder_t dec_ft8;
+extern const decoder_t dec_cw;
+extern const decoder_t dec_rtty;
+#endif
 
 const decoder_t *decoder_get(uint8_t kind)
 {
@@ -27,6 +32,11 @@ const decoder_t *decoder_get(uint8_t kind)
         case DEC_ISM:    return &dec_ism;
         case DEC_MARINE: return &dec_marine;
         case DEC_ACARS:  return &dec_acars;
+#ifdef PLATFORM_RT950
+        case DEC_FT8:    return &dec_ft8;
+        case DEC_CW:     return &dec_cw;
+        case DEC_RTTY:   return &dec_rtty;
+#endif
         default:         return &dec_sarsat;
     }
 }

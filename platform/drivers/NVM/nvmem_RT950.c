@@ -34,6 +34,7 @@
  * radio starts with default settings. Every write is read back.
  */
 
+#include "core/hfmem.h"
 #include "interfaces/nvmem.h"
 #include "interfaces/delays.h"
 #include "core/nvmem_access.h"
@@ -99,6 +100,8 @@ _Static_assert(RD55_IMG_SIZE == (IMG_MARK - IMG_START), "RD55_IMG_SIZE");
 #define REC_OLD_HISTN 0x000B
 /* RT-950: VFO C (state.vfo_third) */
 #define REC_VFO_C    0x000C
+/* RT-950: the HF screen (core/hfmem.h) */
+#define REC_HF       0x000D
 
 /* Sizes of the stored structures: records of another firmware version with a
  * different layout are ignored instead of being read into the wrong fields */
@@ -116,6 +119,7 @@ struct layout
 _Static_assert(sizeof(settings_t) < 255, "settings_t does not fit an EEEP record");
 _Static_assert(sizeof(channel_t)  < 255, "channel_t does not fit an EEEP record");
 _Static_assert(sizeof(vfoMem_t)   < 255, "vfoMem_t does not fit an EEEP record");
+_Static_assert(sizeof(hfMem_t)    < 255, "hfMem_t does not fit an EEEP record");
 
 static const struct spiConfig spiFlashCfg =
 {
@@ -776,6 +780,33 @@ int nvm_writeVfoThird(const vfoMem_t *vfo)
     if(crc == vfoCCrc) return 0;
     if(nvm_write(1, 0, REC_VFO_C, vfo, sizeof(vfoMem_t)) < 0) return -1;
     vfoCCrc = crc;
+    return 0;
+}
+
+/* RT-950, the HF screen: its own record, checked by its magic, version
+ * and number of bands */
+static uint16_t hfCrc = 0;
+
+int nvm_readHf(hfMem_t *m)
+{
+    if(!storageOk || !layoutOk) return -1;
+
+    memset(m, 0x00, sizeof(hfMem_t));
+    if(nvm_read(1, 0, REC_HF, m, sizeof(hfMem_t)) < 0) return -1;
+    if((m->magic != HFMEM_MAGIC) || (m->version != HFMEM_VERSION) || (m->nbands != HFMEM_BANDS))
+        return -1;
+    hfCrc = crc_ccitt(m, sizeof(hfMem_t));
+    return 0;
+}
+
+int nvm_writeHf(const hfMem_t *m)
+{
+    if(!storageOk || !layoutOk) return -1;
+
+    uint16_t crc = crc_ccitt(m, sizeof(hfMem_t));
+    if(crc == hfCrc) return 0;
+    if(nvm_write(1, 0, REC_HF, m, sizeof(hfMem_t)) < 0) return -1;
+    hfCrc = crc;
     return 0;
 }
 

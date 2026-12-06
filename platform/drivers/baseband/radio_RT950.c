@@ -40,6 +40,7 @@
 static const rtxStatus_t *config;
 static enum opstatus      radioStatus = OFF;
 static bool               ready       = false;
+static volatile bool      hfHold      = false; /* SI4732 heard, see radio_rt950HfAudio */
 static bool               chipOk[2]   = { false, false };
 static uint8_t            cur         = CHIP_A;     /* chip in use */
 static int8_t             pathOn      = -1;         /* 0 VHF, 1 UHF, 2 HF, -1 none */
@@ -91,6 +92,7 @@ static void shiftOut(uint32_t value, uint8_t bits)
 
 static void bkWrite(uint8_t chip, uint8_t reg, uint16_t value)
 {
+    if(hfHold && (reg == 0x47)) value = 0x6042;    /* AF muted: SI4732 heard */
     pthread_mutex_lock(&busMutex);
     gpio_clearPin(BK_CLK);
     csLow(chip);
@@ -186,52 +188,148 @@ static uint8_t chipFor(freq_t f) { return (f < VHF_TOP) ? CHIP_A : CHIP_B; }
 static int8_t  pathFor(freq_t f) { return (f < HF_TOP) ? 2 : ((f < VHF_TOP) ? 0 : 1); }
 
 /*
- * Second receiver. Each band has its own chip: while the VFO in use listens
- * on one, the other can stay on the VFO chosen for APRS (Modes -> AprsVFO),
- * when the two are on different bands (VHF / UHF). The audio outputs of the
- * two chips are summed on the MCU input and on the speaker (measured
- * 2026-12-05), so they take turns: the APRS chip is heard by the decoder
- * while the squelch of the VFO in use is closed, and muted while it is open.
+ * Second receiver and watch (2026-12-06). Each band has its own chip (A:
+ * VHF, B: UHF and HF): the VFO in use (X) is received by the chip of its
+ * band, the "main" chip. When a VFO is chosen for APRS (Modes -> AprsVFO),
+ * the APRS frequency (P) and the other VFO(s) (Y) are watched too, each by
+ * the chip of its band:
+ *   - a chip with one frequency stays on it;
+ *   - a chip with several takes turns, 100 ms each, as the full watch of the
+ *     F4HWN firmware of the UV-K5 (App/app/app.c, App/misc.c: 100 ms a
+ *     toggle, 1 s after a signal, 4.2 s after a transmission); on the main
+ *     chip X comes back every other slot, it has the priority;
+ *   - a VFO with a signal (squelch open there) keeps its chip until 1 s
+ *     after the end of the signal; a carrier on P keeps it until 300 ms
+ *     after (the end of the frame).
+ * The audio outputs of the two chips are summed on the MCU input and on the
+ * speaker (measured 2026-12-05), so one of them is heard at a time: the VFO
+ * with a signal (speaker on), else the chip on P (decoder only, speaker
+ * off). The squelch of OpMode_FM sees the noise of the VFO heard
+ * (radio_getNoise): of X on the main chip, of a Y held, closed during the
+ * looks and on P. The tone squelch, the bandwidth and the mode of a Y are
+ * not applied while it is looked at: carrier squelch, the settings of X.
  */
-static volatile freq_t secWant = 0;     /* asked by the UI thread, 0 = none   */
-static freq_t          secHz   = 0;     /* applied: frequency of the 2nd chip */
-static bool            secOn   = false; /* the second chip is receiving       */
-static bool            afOpen  = false; /* speaker on: squelch of the VFO open */
+#define W_VFO      1
+#define W_APRS     2
+#define W_SLOT     100          /* a look, ms                           */
+#define W_SETTLE   60           /* from the tuning to the first reading */
+#define W_HOLD     1000         /* a VFO after the end of its signal    */
+#define W_AHOLD    300          /* P after the end of its carrier       */
+#define W_AFTERTX  4200         /* no watch after a transmission        */
+
+typedef struct { freq_t hz; uint8_t role; } wMem_t;
+
+static bool amRx(void);
+
+static volatile freq_t   wWant[3] = { 0, 0, 0 };   /* UI: P, Y, Y (0: none) */
+static volatile uint32_t wWantSeq = 1;
+static uint32_t          wSeq     = 0;             /* applied               */
+static wMem_t            wMain[2], wOth[2];        /* besides X: main chip, other chip */
+static uint8_t           wMainN = 0, wOthN = 0;
+static int8_t            mAt = -1;                 /* main chip: -1 on X, else a member */
+static bool              mHold = false;            /* ...held by its signal */
+static uint8_t           mNext = 0;
+static long long         mT = 0, mQ = -100000;     /* arrived, last busy    */
+static int8_t            oAt = -1;                 /* other chip: its member, -1 asleep */
+static bool              oHold = false;
+static uint8_t           oNext = 0;
+static long long         oT = 0, oQ = 0;
+static long long         txEnd = -100000;
+static int8_t            src = 0;                  /* heard: 0 X, 1 a member of the
+                                                    * main chip, 2 the other chip,
+                                                    * -1 nothing for the speaker */
+static bool            secOn   = false; /* the other chip is receiving        */
+static freq_t          secHz   = 0;     /* its frequency                      */
+static bool            afOpen  = false; /* speaker on: squelch of OpMode_FM open */
+/* The SI4732 is heard (si4732_RT950.c): its audio reaches the speaker through
+ * the shared amplifier (PB8 and PE4 high, PE1 low), the BK4829s keep
+ * receiving with their AF output muted, and the squelch no longer switches
+ * the amplifier (FerriteFW notes; 2026-12-06) */
+static uint16_t afSelect(void);
+static void     applyAf(void);
+
+void radio_rt950HfAudio(bool on)
+{
+    hfHold = on;
+    if(on)
+    {
+        if(ready)
+        {
+            bkWrite(CHIP_A, 0x47, 0x6042);
+            bkWrite(CHIP_B, 0x47, 0x6042);
+        }
+        gpio_setPin(AUDIO_MIC_SEL);
+        gpio_clearPin(AUDIO_MUTE);
+        gpio_setPin(AUDIO_AMP_PWR);
+    }
+    else
+    {
+        if(ready && (radioStatus == RX)) applyAf();
+        if(afOpen) gpio_setPin(AUDIO_AMP_PWR);
+        else       gpio_clearPin(AUDIO_AMP_PWR);
+    }
+}
 
 static freq_t calFreq(freq_t f);
 
-/* the second receiver can run next to a reception on mainHz */
-static bool secPossible(freq_t sec, freq_t mainHz)
+/* a frequency the watch can take: not on the HF path (the relay), on a
+ * chip that answered */
+static bool wOk(freq_t f)
 {
-    if((sec == 0) || (mainHz == 0)) return false;
-    if((pathFor(sec) == 2) || (pathFor(mainHz) == 2)) return false;    /* HF relay */
-    if(chipFor(sec) == chipFor(mainHz)) return false;
-    return chipOk[chipFor(sec)];
+    return (f != 0) && (pathFor(f) != 2) && chipOk[chipFor(f)];
 }
 
-/* UI thread: the frequency wanted (0 = none); true when it can run next to
- * mainHz. Applied by the rtx thread (radio_getRssi, radio_enableRx). */
-bool radio_rt950SecondRx(freq_t hz, freq_t mainHz)
+/* UI thread: the frequencies watched beside the VFO in use: the APRS one
+ * (0: none, or it is the VFO in use) and the other VFOs (0: none); true
+ * when the APRS frequency is in the watch. Applied by the rtx thread
+ * (radio_getRssi, radio_enableRx). */
+bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz)
 {
-    bool ok = secPossible(hz, mainHz);
-    secWant = ok ? hz : 0;
-    return ok;
+    if((wWant[0] != aprs) || (wWant[1] != y1) || (wWant[2] != y2))
+    {
+        wWant[0] = aprs;
+        wWant[1] = y1;
+        wWant[2] = y2;
+        wWantSeq++;
+    }
+    return wOk(aprs) && wOk(mainHz) && (aprs != mainHz);
 }
 
+/* the APRS frequency is watched (on either chip) */
 bool radio_rt950SecondRxOn(void)
 {
-    return secOn;
+    for(uint8_t i = 0; i < wMainN; i++) if(wMain[i].role == W_APRS) return true;
+    for(uint8_t i = 0; i < wOthN; i++)  if(wOth[i].role == W_APRS)  return true;
+    return false;
 }
 
-/* Level on the second receiver: the highest reading of the last ~1.5 s
- * (48 calls of radio_getRssi()), the level of a frame just decoded. 0 when
- * the decoder is not listening to it. */
+/* a watch runs: more than the VFO in use is received */
+bool radio_rt950WatchOn(void)
+{
+    return (wMainN + wOthN) > 0;
+}
+
+/* the frequency the speaker plays (0: none), for the screen */
+freq_t radio_rt950Heard(void)
+{
+    if(!afOpen) return 0;
+    int8_t  sa = src, ma = mAt, oa = oAt;
+    if(sa == 0) return config->rxFrequency;
+    if((sa == 1) && (ma >= 0)) return wMain[ma].hz;
+    if((sa == 2) && (oa >= 0)) return wOth[oa].hz;
+    return 0;
+}
+
+/* Level of the APRS frequency: the highest reading of the last ~1.5 s (48
+ * calls of radio_getRssi()) while a chip is on it, the level of a frame
+ * just decoded. 0 when the decoder is not listening to it. */
 static int16_t secPeak    = 0;
 static uint8_t secPeakAge = 0;
 
 int16_t radio_rt950SecondRssi(void)
 {
-    if(!secOn || afOpen) return 0;
+    bool onP = ((oAt >= 0) && (wOth[oAt].role == W_APRS)) || ((mAt >= 0) && (wMain[mAt].role == W_APRS));
+    if(!onP || afOpen) return 0;
     return secPeak;
 }
 
@@ -260,29 +358,90 @@ static void selectRx(freq_t f)
     }
 }
 
-/* Second receiver on or off, after the main one is set (cur, pathOn) */
-static void secApply(freq_t mainHz)
+static uint8_t otherChip(void) { return (cur == CHIP_A) ? CHIP_B : CHIP_A; }
+
+/* squelch figure of a chip, as radio_getNoise */
+static uint8_t noiseOf(uint8_t chip)
 {
-    freq_t  want  = secWant;
-    uint8_t other = (cur == CHIP_A) ? CHIP_B : CHIP_A;
+    uint16_t g = bkRead(chip, 0x63) & 0xFF;
+    return (g > 31) ? 127 : (uint8_t) (g * 4);
+}
 
-    if(!secPossible(want, mainHz))
+uint8_t rtx_squelchThreshold(uint8_t level);
+static int wThr(void)
+{
+    return rtx_squelchThreshold((config->sqlLevel != 0) ? config->sqlLevel : 1);
+}
+
+/* what the speaker would play now: see src */
+static int8_t pickSrc(void)
+{
+    if(mAt >= 0) return (mHold && (wMain[mAt].role == W_VFO)) ? 1 : -1;
+    bool oVoice = (oAt >= 0) && oHold && (wOth[oAt].role == W_VFO);
+    if(oVoice && !(afOpen && (src == 0))) return 2;
+    return 0;
+}
+
+/*
+ * Audio outputs of the two chips: the one heard on the speaker; when
+ * nothing is, the chip on P for the decoder, else X (background APRS on
+ * the VFO in use). Muted while a chip looks at a VFO.
+ */
+static void applyAf(void)
+{
+    if(!ready || (radioStatus == TX)) return;
+    uint16_t m = 0x6042, o = 0x6042;
+    int8_t   sh = pickSrc();
+    if(afOpen && ((sh == 0) || (sh == 1))) m = afSelect();
+    else if(afOpen && (sh == 2))           o = 0x6142;
+    else if((mAt >= 0) && (wMain[mAt].role == W_APRS)) m = afSelect();
+    else if((oAt >= 0) && (wOth[oAt].role == W_APRS))  o = 0x6142;
+    else if(mAt < 0) m = afSelect();
+    writeReg(0x47, m);
+    if(secOn) bkWrite(otherChip(), 0x47, o);
+}
+
+/* the main chip to another frequency of its band (same path, settings of X) */
+static void setFrequency(freq_t freq);
+static void mainTune(freq_t hz)
+{
+    setFrequency(hz);
+    writeReg(0x30, 0x0000);
+    writeReg(0x30, 0xBFF1);
+}
+
+static void mainHome(long long now)
+{
+    if(mAt >= 0) mainTune(config->rxFrequency);
+    mAt   = -1;
+    mHold = false;
+    mT    = now;
+    applyAf();
+}
+
+/* The audio of the other chip: a VFO as the main chip in FM (speech
+ * filters, de-emphasis, its level); the APRS frequency flat (no 300 Hz
+ * high-pass, no de-emphasis), at the level of the decoders ("Gain dec") */
+static void othProfile(uint8_t role)
+{
+    uint8_t other = otherChip();
+    if(role == W_VFO)
     {
-        if(secOn)
-        {
-            bkWrite(other, 0x47, 0x6042);
-            bkWrite(other, 0x30, 0x0000);
-            if(pathOn != 0) gpio_clearPin(RF_VHF_RX);
-            if(pathOn != 1) gpio_clearPin(RF_UHF_RX);
-        }
-        secOn = false;
-        secHz = 0;
-        return;
+        bkWrite(other, 0x2B, 0x0000);
+        bkWrite(other, 0x48, 0xB3B2);
     }
+    else
+    {
+        bkWrite(other, 0x2B, 0x0500);
+        bkWrite(other, 0x48, DEC_AF_BASE | (config->sarsatGain & 0x0F));
+    }
+}
 
-    /* FM, wide filter, flat audio for the decoder (no 300 Hz high-pass, no
-     * de-emphasis), same audio level as the decoders of the main chip */
-    uint32_t f = calFreq(want) / 10;
+/* The other chip: FM, wide filter, on hz with the profile of its role */
+static void othSetup(freq_t hz, uint8_t role)
+{
+    uint8_t  other = otherChip();
+    uint32_t f = calFreq(hz) / 10;
     bkWrite(other, 0x13, gainIdle);
     bkWrite(other, 0x78, 0x0000);
     bkWrite(other, 0x4F, 0x2A29);
@@ -293,19 +452,148 @@ static void secApply(freq_t mainHz)
     bkWrite(other, 0x43, 0x3028);
     bkWrite(other, 0x3D, fmReg3D);
     bkWrite(other, 0x73, fmReg73);
-    bkWrite(other, 0x2B, 0x0500);
-    bkWrite(other, 0x48, DEC_AF_BASE | (config->sarsatGain & 0x0F));   /* "Gain dec" */
+    othProfile(role);
     bkWrite(other, 0x51, 0x0000);
     bkWrite(other, 0x52, 0x0292);
     bkWrite(other, 0x37, 0x9F1F);
+    bkWrite(other, 0x47, 0x6042);
     bkWrite(other, 0x30, 0x0000);
     bkWrite(other, 0x30, 0xBFF1);
-    bkWrite(other, 0x47, afOpen ? 0x6042 : 0x6142);
-    if(pathFor(want) == 0) gpio_setPin(RF_VHF_RX);
-    else                   gpio_setPin(RF_UHF_RX);
-    if(!secOn || (secHz != want)) secPeak = 0;
+    if(pathFor(hz) == 0) gpio_setPin(RF_VHF_RX);
+    else                 gpio_setPin(RF_UHF_RX);
     secOn = true;
-    secHz = want;
+    secHz = hz;
+}
+
+static void othTune(freq_t hz, uint8_t role)
+{
+    uint8_t  other = otherChip();
+    uint32_t f = calFreq(hz) / 10;
+    bkWrite(other, 0x47, 0x6042);
+    othProfile(role);
+    bkWrite(other, 0x39, (uint16_t) (f >> 16));
+    bkWrite(other, 0x38, (uint16_t) f);
+    bkWrite(other, 0x30, 0x0000);
+    bkWrite(other, 0x30, 0xBFF1);
+    secHz = hz;
+}
+
+static void othOff(void)
+{
+    if(secOn)
+    {
+        uint8_t other = otherChip();
+        bkWrite(other, 0x47, 0x6042);
+        bkWrite(other, 0x30, 0x0000);
+        if(pathOn != 0) gpio_clearPin(RF_VHF_RX);
+        if(pathOn != 1) gpio_clearPin(RF_UHF_RX);
+    }
+    secOn = false;
+    secHz = 0;
+    oAt   = -1;
+    oHold = false;
+}
+
+/* The members of the watch from what the UI asked, the main chip on X, the
+ * other on its first member. After the main chip is set (cur, pathOn). */
+static void wReset(freq_t mainHz)
+{
+    long long now = getTick();
+    wSeq   = wWantSeq;
+    wMainN = 0;
+    wOthN  = 0;
+    bool ok = (opMode == OPMODE_FM) && !hfHold && wOk(mainHz) && !amRx();
+    for(uint8_t i = 0; ok && (i < 3); i++)
+    {
+        freq_t hz = wWant[i];
+        if(!wOk(hz) || (hz == mainHz)) continue;
+        bool dup = false;
+        for(uint8_t k = 0; k < wMainN; k++) if(wMain[k].hz == hz) dup = true;
+        for(uint8_t k = 0; k < wOthN; k++)  if(wOth[k].hz == hz)  dup = true;
+        if(dup) continue;
+        wMem_t mb = { hz, (uint8_t) ((i == 0) ? W_APRS : W_VFO) };
+        if(chipFor(hz) == cur) { if(wMainN < 2) wMain[wMainN++] = mb; }
+        else                   { if(wOthN < 2)  wOth[wOthN++]   = mb; }
+    }
+    mAt   = -1;
+    mHold = false;
+    mNext = 0;
+    mT    = now;
+    if(wOthN == 0) othOff();
+    else
+    {
+        bool same = secOn && (secHz == wOth[0].hz);
+        if(!same) othSetup(wOth[0].hz, wOth[0].role);
+        oAt   = 0;
+        oNext = (wOthN > 1) ? 1 : 0;
+        oHold = false;
+        oT    = now;
+        if(!same) secPeak = 0;
+    }
+    applyAf();
+}
+
+/* The main chip: on X, a look at a member every other slot */
+static void mainStep(long long now)
+{
+    if(wMainN == 0) return;
+    int thr = wThr();
+    if(mAt < 0)
+    {
+        bool busy = (afOpen && (src == 0)) || ((now - txEnd) < W_AFTERTX);
+        if(((now - mT) >= W_SETTLE) && (noiseOf(cur) <= thr - 1)) busy = true;
+        if(busy) { mQ = now; return; }
+        if((now - mQ) < W_HOLD) return;             /* X heard a moment ago */
+        if((now - mT) < W_SLOT) return;
+        mAt   = (int8_t) mNext;
+        mNext = (uint8_t) ((mNext + 1u) % wMainN);
+        mHold = false;
+        mT    = now;
+        applyAf();
+        mainTune(wMain[mAt].hz);
+        return;
+    }
+    if((now - mT) < W_SETTLE) return;
+    uint8_t nz  = noiseOf(cur);
+    bool    vfo = (wMain[mAt].role == W_VFO);
+    if(!mHold)
+    {
+        if(nz <= thr - 1) { mHold = true; mQ = now; applyAf(); }
+        else if((now - mT) >= W_SLOT) mainHome(now);
+        return;
+    }
+    if(nz < thr + 2) mQ = now;
+    if((now - mQ) >= (vfo ? W_HOLD : W_AHOLD)) mainHome(now);
+}
+
+/* The other chip: on its member, or taking turns between two */
+static void othStep(long long now)
+{
+    if((wOthN == 0) || (oAt < 0)) return;
+    if((now - oT) < W_SETTLE) return;
+    int     thr = wThr();
+    uint8_t nz  = noiseOf(otherChip());
+    bool    vfo = (wOth[oAt].role == W_VFO);
+    if(!oHold)
+    {
+        if(nz <= thr - 1) { oHold = true; oQ = now; applyAf(); return; }
+        if((wOthN > 1) && ((now - oT) >= W_SLOT))
+        {
+            oAt   = (int8_t) oNext;
+            oNext = (uint8_t) ((oNext + 1u) % wOthN);
+            oT    = now;
+            applyAf();
+            othTune(wOth[oAt].hz, wOth[oAt].role);
+        }
+        return;
+    }
+    if(nz < thr + 2) oQ = now;
+    if((now - oQ) >= (vfo ? W_HOLD : W_AHOLD))
+    {
+        oHold = false;
+        oT    = now - W_SLOT;               /* the next one at once */
+        applyAf();
+    }
 }
 
 /* ------------------------------------------------------------------------
@@ -806,26 +1094,19 @@ bool radio_checkRxDigitalSquelch()
  */
 void radio_enableAfOutput()
 {
+    /* the speaker opens on what radio_getNoise() showed: src */
     afOpen = true;
-    if(secOn && ready && (radioStatus == RX))
-    {
-        /* the VFO in use is heard: the APRS chip steps aside */
-        bkWrite((cur == CHIP_A) ? CHIP_B : CHIP_A, 0x47, 0x6042);
-        writeReg(0x47, afSelect());
-    }
+    if(hfHold) return;
+    if(ready && (radioStatus == RX)) applyAf();
     gpio_setPin(AUDIO_AMP_PWR);
 }
 
 void radio_disableAfOutput()
 {
-    gpio_clearPin(AUDIO_AMP_PWR);
     afOpen = false;
-    if(secOn && ready && (radioStatus == RX))
-    {
-        /* silence on the VFO in use: the decoder listens to the APRS chip */
-        writeReg(0x47, 0x6042);
-        bkWrite((cur == CHIP_A) ? CHIP_B : CHIP_A, 0x47, 0x6142);
-    }
+    if(hfHold) return;
+    gpio_clearPin(AUDIO_AMP_PWR);
+    if(ready && (radioStatus == RX)) applyAf();
 }
 
 static void startRx(freq_t freq)
@@ -847,8 +1128,7 @@ static void startRx(freq_t freq)
     writeReg(0x37, 0x9F1F);
     writeReg(0x30, 0x0000);
     writeReg(0x30, 0xBFF1);
-    secApply(freq);
-    writeReg(0x47, (secOn && !afOpen) ? 0x6042 : afSelect());
+    wReset(freq);
     gpio_clearPin(AUDIO_MUTE);
 }
 
@@ -979,8 +1259,13 @@ void radio_enableTx()
         bkWrite(c, 0x47, 0x6042);
         bkWrite(c, 0x30, 0x0000);
     }
-    secOn = false;
-    secHz = 0;
+    secOn  = false;
+    secHz  = 0;
+    oAt    = -1;
+    oHold  = false;
+    mAt    = -1;
+    mHold  = false;
+    wSeq   = wWantSeq - 1u;                 /* the watch set again at the next reception */
     gpio_clearPin(AUDIO_AMP_PWR);
     gpio_setPin(AUDIO_MUTE);
     pathsOff();
@@ -1059,8 +1344,14 @@ void radio_disableRtx()
             bkWrite(other, 0x30, 0x0000);
         }
     }
+    if(radioStatus == TX) txEnd = getTick();     /* no watch for 4.2 s */
     secOn = false;
     secHz = 0;
+    oAt   = -1;
+    oHold = false;
+    mAt   = -1;
+    mHold = false;
+    wSeq  = wWantSeq - 1u;
     gpio_setPin(AUDIO_MUTE);
     pathsOff();
 
@@ -1107,24 +1398,40 @@ rssi_t radio_getRssi()
      * conversions and its long line held the rtx thread long enough for the
      * decoders to lose a block of samples each time -- torn SSTV pictures,
      * 2026-12-05. Nothing slow may be added in this function.) */
-    /* second receiver asked, changed or dropped by the UI: applied here, in
-     * the rtx thread */
-    if((radioStatus == RX) && (secWant != secHz))
+    /* the watch: asked, changed or dropped by the UI, applied here in the
+     * rtx thread, then a step of each chip (no wait: a few register
+     * accesses at most) */
+    if(radioStatus == RX)
     {
-        secApply(config->rxFrequency);
-        writeReg(0x47, (secOn && !afOpen) ? 0x6042 : afSelect());
+        long long now = getTick();
+        if(wWantSeq != wSeq) wReset(config->rxFrequency);
+        mainStep(now);
+        othStep(now);
     }
-    if(secOn)
+    /* the level of the APRS frequency, while a chip is on it */
     {
-        uint8_t other = (cur == CHIP_A) ? CHIP_B : CHIP_A;
-        int8_t  c2 = (secHz < 300000000) ? config->rssiCalVhf : config->rssiCalUhf;
-        int32_t r2 = bkRead(other, 0x67) & 0x01FF;
-        int16_t v = (int16_t) ((r2 / 2) - 160 + c2);
-        if((secPeak == 0) || (v >= secPeak) || (++secPeakAge >= 48))
+        int8_t onP = -1;
+        if((oAt >= 0) && (wOth[oAt].role == W_APRS))       onP = (int8_t) otherChip();
+        else if((mAt >= 0) && (wMain[mAt].role == W_APRS)) onP = (int8_t) cur;
+        if(onP >= 0)
         {
-            secPeak    = v;
-            secPeakAge = 0;
+            freq_t  ph = (onP == (int8_t) cur) ? wMain[mAt].hz : secHz;
+            int8_t  c2 = (ph < 300000000) ? config->rssiCalVhf : config->rssiCalUhf;
+            int32_t r2 = bkRead((uint8_t) onP, 0x67) & 0x01FF;
+            int16_t v  = (int16_t) ((r2 / 2) - 160 + c2);
+            if((secPeak == 0) || (v >= secPeak) || (++secPeakAge >= 48))
+            {
+                secPeak    = v;
+                secPeakAge = 0;
+            }
         }
+    }
+    /* the level of what the speaker plays: a VFO held by the other chip */
+    if((radioStatus == RX) && (pickSrc() == 2))
+    {
+        int8_t  c2 = (secHz < 300000000) ? config->rssiCalVhf : config->rssiCalUhf;
+        int32_t r2 = bkRead(otherChip(), 0x67) & 0x01FF;
+        return (rssi_t) ((r2 / 2) - 160 + c2);
     }
     if(RT950_AM_FIX && (radioStatus == RX) && amRx())
     {
@@ -1177,7 +1484,10 @@ bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr)
     setFrequency(config->rxFrequency);
     writeReg(0x30, 0x0000);
     writeReg(0x30, 0xBFF1);
-    writeReg(0x47, (secOn && !afOpen) ? 0x6042 : afSelect());
+    mAt   = -1;                                 /* the watch back on X */
+    mHold = false;
+    mT    = getTick();
+    applyAf();
 
     return (low == 3);
 }
@@ -1189,8 +1499,13 @@ bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr)
 uint8_t radio_getNoise()
 {
     if(!ready) return 127;
-    uint16_t glitch = readReg(0x63) & 0xFF;
-    return (glitch > 31) ? 127 : (uint8_t) (glitch * 4);
+    if(radioStatus != RX) return noiseOf(cur);
+    /* the watch: the noise of what the speaker would play (src); closed
+     * while a chip looks around or is on the APRS frequency */
+    src = pickSrc();
+    if(src < 0)  return 127;
+    if(src == 2) return noiseOf(otherChip());
+    return noiseOf(cur);
 }
 
 enum opstatus radio_getStatus()

@@ -16,6 +16,7 @@ redessiné à la résolution de sa dalle. Il suit le dépôt Sarsat_RD-55 (remot
 | Processeur | Artery AT32F403A, Cortex-M4F, 1 Mo de flash, 96 Ko de RAM (224 Ko par l'octet d'option EOPB0) | firmware d'usine, nicAI950, Hertzz58 |
 | Horloge | quartz 8 MHz × 15 = 120 MHz, comme l'usine (240 MHz plante) | V0.27 0x0801FA90 |
 | Radio | 2 × BK4829 (registres du BK4819) : A = VHF (< 280 MHz), B = UHF et HF (< 70 MHz, relais PC4) | nicAI950 `radio.c` |
+| Récepteur HF | SI4732 (I²C logiciel PB6/PB7, adresse 0x11, reset PA6 ; entrée PA7/PC5 : FM 0/0, AM-BLU 1/1) ; son audio passe par l'ampli partagé (PB8 et PE4 hauts, PE1 bas) et arrive sur PA2 | V0.27, notes de FerriteFW, mesuré |
 | Trajets RF | actifs à l'état **haut**, un seul à la fois | V0.27 0x0801CE68 |
 | Audio reçu → MCU | PA2 : les sorties BF des **deux** puces y arrivent additionnées | mesuré |
 | Audio MCU → modulateur | DAC 1 (PA4), PC12 haut ; entre par l'entrée micro de la puce | nicAI950 |
@@ -44,11 +45,13 @@ clignotement quand un écran se redessine (fond effacé puis texte).
 ## Ce qui fonctionne (6 décembre 2026)
 
 Essayé sur le poste : démarrage, écran, clavier et molette, réception FM/AM,
-décodage APRS, second récepteur APRS (menu Modes → AprsVFO), réception SSTV,
+décodage APRS, VFO APRS et triple veille (menu Modes → AprsVFO), réception SSTV,
+récepteur HF SI4732 (AM, BLU, FM ; signaux FT8 entendus sur 14,074 MHz),
 émission (porteuse, puissance d'étalonnage), Bluetooth avec l'appli (connexion,
 état, envoi de photo), mise à jour par le câble.
 
-Fait mais **pas encore validé sur l'air** : décodage SARSAT, sondes, POCSAG,
+Fait mais **pas encore validé sur l'air** : décodeurs FT8, SSTV, CW et RTTY de
+l'écran HF (validés au banc) ; décodage SARSAT, sondes, POCSAG,
 ISM, Marine, ACARS (réglages radio alignés sur le firmware f4hwn v6 de
 l'UV-K1) ; niveau des trames APRS émises ; émission SSTV ; correction du niveau
 en dBm par bande (Service → DbmCal).
@@ -91,7 +94,66 @@ Décodeurs, 6 décembre 2026 (essais au LibreSDR sur 434,2 MHz, outils
   dont 5 corrigées ;
 - chaque fiche de trame décodée porte le niveau reçu (« recu −87 dBm »).
 
-Non fait : réception HF par le SI4732.
+### Récepteur HF (SI4732)
+
+Menu Modes → **HF**. AM, LSB, USB de 150 kHz à 30 MHz, FM radiodiffusion
+de 64 à 108 MHz. Écran : pastilles mode / bande / filtre, fréquence (dizaines
+de Hz en BLU), S-mètre (S9 = 34 dBµV), niveau, SNR, puis le spectre audio de
+0 à 4 kHz et sa cascade. Le SI4732 a son propre fil d'exécution
+(`si4732_RT950.c`, `si4732_request()`) : la mise sous tension (0,5 s) et le
+chargement du patch BLU (1,5 s) ne bloquent rien. Les deux BK4829 restent en
+réception, muettes ; **l'émission est coupée** tant que l'écran est ouvert
+(l'antenne est sur l'entrée du SI4732).
+
+| Touche | Effet |
+|---|---|
+| molette, ↑ / ↓ | fréquence, d'un pas |
+| ← / → | pas plus fin / plus gros (AM 1-10 kHz, BLU 10 Hz-5 kHz, FM 10-100 kHz) |
+| 1 ou MENU | mode AM → LSB → USB → FM |
+| 2 | filtre (AM 6 à 1 kHz, BLU 0,5 à 4 kHz) |
+| 4 / 6 | bande précédente / suivante (20 bandes radiodiffusion et amateur ; les bandes amateur démarrent sur la fréquence FT8) |
+| 7 / 9 | volume du SI4732 |
+| 8 | recherche de station en AM / FM (maintenu : vers le bas) |
+| # | fréquence en kHz, MENU ou # pour valider |
+| 3 | décodeur : aucun → FT8 → SSTV → CW → RTTY |
+| 0 | FT8 : horloge calée sur :00 / :15 / :30 / :45 ; CW : nouvel accrochage ; RTTY : marque et espace inversés |
+| EXIT | sortie |
+
+La fréquence et le mode de chaque bande, la fréquence, le mode, les pas,
+les filtres et les volumes en cours sont gardés à l'arrêt (enregistrement
+de l'EEPROM émulée, `core/hfmem.h`).
+
+**BLU** : le SI4732 a besoin d'un patch de Silicon Labs, qui n'est **ni dans
+ce dépôt ni dans le firmware publié** (sans lui, LSB / USB l'affichent et AM
+/ FM marchent). `tools/rt950_ssb.py` le copie depuis **votre** firmware
+d'usine (V0.27 ou V0.30, vérifié par son SHA-256) à la fin de l'image et
+fabrique un .BTF pour votre poste, à ne pas partager :
+
+```
+python3 tools/rt950_ssb.py RT_950Pro_V0.27_260203.BTF release/sarsat_rt950.bin release/sarsat_rt950_ssb.BTF
+```
+
+Décodeurs de l'écran HF (même audio, entrée PA2) :
+
+- **FT8** (`dec_ft8.c`) : une ligne de cascade par demi-symbole (1024 points
+  à 6,4 kHz, cases de 6,25 Hz), 200 à 2950 Hz, niveaux sur 4 bits (38,7 Ko de
+  l'arène des décodeurs), recherche des Costas, LDPC en min-sum, tables, CRC
+  et texte de [ft8_lib](https://github.com/kgoba/ft8_lib) (MIT,
+  `lib/ft8_lib`). L'heure vient du GPS (même sans position, dès qu'un
+  satellite donne l'heure) ou de la touche 0, puis suit le décalage médian des
+  messages. Au banc : 178 messages sur les 362 de WSJT-X (22
+  enregistrements de ft8_lib), à peu près tout au-dessus de -15 dB ; pas de
+  soustraction des signaux ni de seconde passe.
+- **SSTV** : le décodeur du mode SSTV, l'image agrandie à la place de la
+  cascade.
+- **CW** (`dec_cw.c`) : accroche la porteuse la plus forte de 300 à
+  1500 Hz, vitesse suivie ; au banc, complet à 5 dB de rapport signal / bruit
+  dans 500 Hz.
+- **RTTY** (`dec_rtty.c`) : 45,45 Bd, 170 Hz, paire de tonalités trouvée
+  dans le spectre, marque haute en USB, basse en LSB ; Baudot avec retour
+  aux lettres après un espace ; au banc, propre à 3 dB.
+
+Bancs hôte : `tests/decoders/hf`.
 
 ### Entrée audio du microcontrôleur
 
@@ -127,13 +189,28 @@ mettait 59 ms pour 50 ms d'audio, il en met 14. Le noyau (portage Cortex-M3)
 ne sauvegarde pas les registres de cette unité : ces fichiers ne doivent
 s'exécuter que dans le fil `rtx`.
 
-### Second récepteur APRS
+### Veille : VFO APRS, double et triple veille
 
-Un des trois VFO peut être désigné « APRS » : l'autre puce radio y reste à
-l'écoute tant que le VFO en service est silencieux. Il faut que les deux VFO
-soient sur des bandes différentes (une puce par bande), et une trame APRS qui
-arrive pendant une réception phonie est perdue : les deux sorties audio sont
-additionnées sur une seule entrée du microcontrôleur.
+Un des trois VFO peut être désigné « APRS » (Modes → APRS → AprsVFO). La
+fréquence APRS et le troisième VFO sont alors surveillés à côté du VFO en
+service, chacun par la puce de sa bande (A en VHF, B en UHF) :
+
+- une puce qui n'a qu'une fréquence y reste ;
+- une puce qui en a plusieurs (trois fréquences VHF par exemple) passe de
+  l'une à l'autre toutes les 100 ms, comme la veille complète du firmware
+  F4HWN de l'UV-K5 ; le VFO en service revient une fois sur deux ;
+- un VFO qui reçoit garde sa puce jusqu'à 1 s après la fin du signal (le
+  haut-parleur le joue, sa ligne passe en vert et porte le S-mètre) ; une
+  porteuse sur la fréquence APRS la garde jusqu'à 300 ms après (la fin de la
+  trame), pour le décodeur seulement ;
+- pas de veille pendant 4,2 s après une émission ; on émet toujours sur le
+  VFO en service.
+
+Pendant la veille, un autre VFO est écouté en squelch de porteuse, avec la
+largeur de bande du VFO en service (ni son CTCSS ni son DCS). Les deux
+sorties audio étant additionnées sur une seule entrée du microcontrôleur et
+sur le haut-parleur, une seule est ouverte à la fois : le VFO qui reçoit,
+sinon la puce sur l'APRS.
 
 ### Bluetooth
 
@@ -225,9 +302,15 @@ des commandes de banc (ESC `!` puis) :
 | `T1` / `T0` | charge du décodeur affichée toutes les 5 s, compteurs AIS ; `T2` : de plus, pas d'analyse FSK en ISM |
 | `C0` | compare le code exécuté en RAM à sa copie en flash |
 | `M0` | mémoire des décodeurs (arène, pic, blocs) et du tas ; trames du journal du décodeur en cours, salves SARSAT |
+| `Hovvvvv` | SI4732 par son fil : `o` = 0 arrêt, 1 FM, 2 AM, 3 LSB, 4 USB (`vvvvv` = kHz en hexadécimal), 5 volume, 6 BFO, 7 filtre, 8 recherche (1 haut, 0 bas), 9 accord ; répond niveau, SNR, écart de fréquence, état du patch. Ne pas s'en servir avec l'écran HF ouvert (il reprend la main) |
+| `Kpppnvv` | broche `n` (hex) du port `pp` (0A..0E) en sortie, `vv` = 00 / 01 |
+| `G0` / `G1` | PB8 bas (micro du poste) / haut ; `G2` / `G3` : ampli allumé et haut-parleur interne / éteint |
+| `S0`..`S3` / `S-` | entrée capturée par les décodeurs : PA0..PA3 / retour à PA2 |
 
 Émetteurs d'essai pour LibreSDR / PlutoSDR (434,2 MHz par défaut, faible
-niveau ; ils remettent l'émetteur du SDR dans l'état trouvé) :
+niveau ; ils remettent l'émetteur du SDR dans l'état trouvé -- si son
+oscillateur d'émission était sous tension, il laisse fuir une porteuse :
+`iio_attr -c ad9361-phy altvoltage1 powerdown 1` l'éteint) :
 
 | Outil | Trames |
 |---|---|
@@ -254,4 +337,8 @@ signal / bruit, `RT950_BOARD=1` pour le filtre de la carte).
 - firmware d'usine Radtel V0.27 / V0.30 (analyse seulement, non redistribué) ;
 - [nicsure/nicAI950](https://github.com/nicsure/nicAI950) : séquences radio et écran relevées sur le poste ;
 - [Hertzz58/Radtel-RT950-Pro-Firmware](https://github.com/Hertzz58/Radtel-RT950-Pro-Firmware) : brochage, chargeur, format .BTF, protocole de mise à jour ;
-- Sarsat UV-K1 RP2040 (f4hwn v6) : réglages du BK4829 pour SARSAT, sondes et AM.
+- Sarsat UV-K1 RP2040 (f4hwn v6) : réglages du BK4829 pour SARSAT, sondes et AM ;
+- [armel/uv-k1-k5v3-firmware-custom](https://github.com/armel/uv-k1-k5v3-firmware-custom) (F4HWN) : temps de la double / triple veille ;
+- [kgoba/ft8_lib](https://github.com/kgoba/ft8_lib) (MIT) : tables, CRC et messages FT8, `lib/ft8_lib` ;
+- Silicon Labs AN332 : commandes du SI4732 ; FerriteFW : faits sur le câblage du SI4732 et de l'audio (aucun code repris, licence non commerciale) ;
+- CEC de KD8CEC (UV-K5 avec SI4732) : idée de la présentation de l'écran HF.

@@ -133,6 +133,18 @@ static int rd55adc_start(const uint8_t instance, const void *config,
         c->priv    = NULL;
     }
 
+    #ifdef RT950_BOOTLOG
+    {
+        // bench (console S0 / S-): capture another analog input in place of
+        // the receive audio (PA0 = microphone / VOX), 2026-12-06
+        extern volatile int8_t rt950_capChan;
+        if(rt950_capChan >= 0)
+        {
+            ADC2->SMPR2 |= 3u << (3 * rt950_capChan);
+            config = (uint32_t) rt950_capChan;
+        }
+    }
+    #endif
     ADC2->SQR3 = (uint32_t) config;
     ADC2->CR2  = ADC_CR2_ADON | ADC_CR2_SWTRIG | ADC_CR2_SWSTART;  // first one
 

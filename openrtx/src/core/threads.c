@@ -198,16 +198,33 @@ void *ui_threadFunc(void *arg)
                                   cps_rd55_isAprsFreq(state.channel.rx_frequency);
 #ifdef PLATFORM_RT950
             // RT-950: the VFO chosen for APRS (Modes -> AprsVFO). In use: the
-            // decoder runs on it; not in use: the second receiver stays on
-            // it and the decoder runs while the VFO in use is silent.
+            // decoder runs on it. Not in use: it is watched, with the third
+            // VFO, beside the VFO in use, each on the receiver of its band,
+            // taking turns where they share one (radio_RT950.c, the watch);
+            // the decoder runs while no VFO is heard.
             {
-                extern bool radio_rt950SecondRx(freq_t hz, freq_t mainHz);
+                extern bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz);
                 bool   act = false;
-                freq_t sec = (state.channel.mode == OPMODE_FM)
-                           ? rt950_aprsVfoFreq(&state, &act) : 0;
-                bool   dual = radio_rt950SecondRx(sec, state.channel.rx_frequency);
-                if((state.settings.aprs_fm_off == 0) && (state.channel.mode == OPMODE_FM) &&
-                   (act || dual)) rtx_cfg.aprsListen = true;
+                bool   fm  = (state.channel.mode == OPMODE_FM);
+                freq_t sec = fm ? rt950_aprsVfoFreq(&state, &act) : 0;
+                freq_t y[2] = { 0, 0 };
+                uint8_t a = state.settings.aprs_vfo;
+                if(fm && (a >= 1) && (a <= 3))
+                {
+                    /* the VFOs that are neither in use nor the APRS one */
+                    uint8_t sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
+                    uint8_t n = 0;
+                    for(uint8_t i = 0; i < 3; i++)
+                    {
+                        if((i == sel) || (i == (uint8_t) (a - 1))) continue;
+                        uint8_t d = (uint8_t) ((i + 3 - sel) % 3);
+                        const vfoMem_t *v = (d == 1) ? &state.vfo_other : &state.vfo_third;
+                        if(v->ch.mode == OPMODE_FM) y[n++] = v->ch.rx_frequency;
+                    }
+                }
+                bool dual = radio_rt950Watch(sec, y[0], y[1], state.channel.rx_frequency);
+                if((state.settings.aprs_fm_off == 0) && fm && (act || dual))
+                    rtx_cfg.aprsListen = true;
             }
 #endif
 #else
@@ -267,6 +284,14 @@ void *ui_threadFunc(void *arg)
             // Audio spectrum of the VFO screen, squelch open or closed
             rtx_cfg.afSpectrum  = (state.settings.afspec_off == 0) &&
                                   (state.channel.mode == OPMODE_FM);
+#ifdef PLATFORM_RT950
+            // the HF screen: its waterfall is this spectrum (ui_hf.c)
+            {
+                bool hf_isOpen(void);
+                if(hf_isOpen() && (state.channel.mode == OPMODE_FM))
+                    rtx_cfg.afSpectrum = true;
+            }
+#endif
             rtx_cfg.micGain     = state.settings.mic_gain;
 #ifdef PLATFORM_RT950
             {

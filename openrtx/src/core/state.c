@@ -321,6 +321,38 @@ static void state_autoSave()
     }
 }
 
+#ifdef PLATFORM_RT950
+#include "core/hfmem.h"
+/* The HF screen (core/hfmem.h): 5 s after its last change, its record only
+ * (the NVM driver skips a write of what is stored already) */
+static long long hfDirtyT = -1;
+static uint32_t  hfSum    = 0;
+
+static uint32_t hfHash(const hfMem_t *m)
+{
+    const uint8_t *p = (const uint8_t *) m;
+    uint32_t h = 2166136261u;
+    for(uint32_t i = 0; i < sizeof(*m); i++) { h ^= p[i]; h *= 16777619u; }
+    return h;
+}
+
+static void hfAutoSave(bool now)
+{
+    hfMem_t m;
+    if(!hf_memSnapshot(&m)) return;
+    uint32_t h = hfHash(&m);
+    if(h == hfSum) { hfDirtyT = -1; return; }
+    long long t = getTick();
+    if(!now)
+    {
+        if(hfDirtyT < 0) { hfDirtyT = t; return; }
+        if((t - hfDirtyT) < 5000) return;
+    }
+    if(nvm_writeHf(&m) == 0) hfSum = h;
+    hfDirtyT = -1;
+}
+#endif
+
 /* HISTO to the flash: 5 s after a new frame, then at most one write per
  * 3 min while frames keep coming (the RD-55 backend stores one EEEP record
  * per entry in the emulated-EEPROM journal, which wear-levels itself). */
@@ -366,6 +398,7 @@ void state_terminate()
     nvm_writeSettingsAndVfos(&state.settings, &ch, &state.vfo_other);
     #ifdef PLATFORM_RT950
     nvm_writeVfoThird(&state.vfo_third);
+    hfAutoSave(true);
     #endif
     declog_histNvmSave();
     pthread_mutex_destroy(&state_mutex);
@@ -418,6 +451,9 @@ void state_task()
 
     state_autoSave();
     histAutoSave();
+    #ifdef PLATFORM_RT950
+    hfAutoSave(false);
+    #endif
 
     ui_pushEvent(EVENT_STATUS, 0);
 }

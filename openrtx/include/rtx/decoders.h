@@ -40,7 +40,12 @@ enum decoderKind
     DEC_ISM,            /* ISM 433 MHz OOK remotes and sensors     */
     DEC_MARINE,         /* Marine VHF: AIS, DSC (channel 70), ATIS */
     DEC_ACARS,          /* ACARS air band datalink, AM MSK 2400 bps */
-    DEC_COUNT
+    DEC_COUNT,          /* the modes of the launcher and of the app     */
+    /* RT-950: decoders of the HF screen (the SI4732 audio), not in the
+     * launcher nor in the tables sized DEC_COUNT */
+    DEC_FT8 = DEC_COUNT,
+    DEC_CW,
+    DEC_RTTY
 };
 
 /* Decoders fed by the raw discriminator output of the chip (no speech
