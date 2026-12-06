@@ -105,12 +105,14 @@ static void knobPoll(void)
     knobSteps = (int8_t) (knobSteps + trans[(knobPhase << 2) | ph]);
     knobPhase = ph;
 
-    if(knobSteps >= 4)
+    /* two transitions a notch on this knob (the contacts rest at 00 and 11,
+     * measured 2026-12-06): with 4 it took two notches to move once */
+    if(knobSteps >= 2)
     {
         knobSteps = 0;
         if(knobPending < 8) knobPending++;
     }
-    else if(knobSteps <= -4)
+    else if(knobSteps <= -2)
     {
         knobSteps = 0;
         if(knobPending > -8) knobPending--;
@@ -179,6 +181,11 @@ void kbd_terminate()
 
 }
 
+/* the knob sends KEY_UP / KEY_DOWN like the arrows: 1 when the latest of
+ * them came from the knob, 0 from an arrow. The menus move one row with the
+ * arrows and one tile with the knob (ui_v6.c, user 2026-12-06). */
+volatile uint8_t rt950_knobLast = 0;
+
 keyboard_t kbd_getKeys()
 {
     keyboard_t keys;
@@ -188,6 +195,7 @@ keyboard_t kbd_getKeys()
         __disable_irq();
         keys       = keysNow | keysSticky;
         keysSticky = 0;
+        if(keys & (KEY_UP | KEY_DOWN)) rt950_knobLast = 0;
 
         if(knobGap)
             knobGap = false;                /* the previous notch released */
@@ -196,12 +204,14 @@ keyboard_t kbd_getKeys()
             keys |= KEY_UP;
             knobPending--;
             knobGap = true;
+            rt950_knobLast = 1;
         }
         else if(knobPending < 0)
         {
             keys |= KEY_DOWN;
             knobPending++;
             knobGap = true;
+            rt950_knobLast = 1;
         }
         __enable_irq();
     }

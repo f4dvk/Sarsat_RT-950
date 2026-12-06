@@ -1984,6 +1984,25 @@ static void editEnd(ui_state_t *ui, bool apply, bool *sync_rtx)
     ui->v6_numlen = 0;
 }
 
+#ifdef PLATFORM_RT950
+/* RT-950 tile grids: 3 tiles a row, 2 rows a page, rows following each
+ * other across the pages. The up / down arrows go one row up / down in the
+ * same column (from the last row back to the first, and the other way);
+ * left / right and the knob go one tile, from the end of a row to the next
+ * (user 2026-12-06). */
+extern volatile uint8_t rt950_knobLast;
+
+static uint8_t gridRow(uint8_t i, uint8_t n, bool down)
+{
+    uint8_t col = (uint8_t) (i % 3);
+    if(down)
+        return ((uint16_t) i + 3 < n) ? (uint8_t) (i + 3) : ((col < n) ? col : 0);
+    if(i >= 3) return (uint8_t) (i - 3);
+    uint8_t last = (uint8_t) (n - 1);
+    return (last >= col) ? (uint8_t) (col + 3 * ((last - col) / 3)) : last;
+}
+#endif
+
 void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
 {
     memContext = (ui->last_main_state == MAIN_MEM);
@@ -2014,9 +2033,22 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
     if(msg.keys & KEY_RIGHT) down = true;
     #endif
 
+    #ifdef PLATFORM_RT950
+    /* an arrow (not the knob) up or down, outside a value being set: by rows */
+    bool rowKey = ((msg.keys & (KEY_UP | KEY_DOWN)) != 0) && !rt950_knobLast &&
+                  !(msg.keys & (KEY_LEFT | KEY_RIGHT)) && !ui->v6_edit;
+    #endif
+
     if(ui->v6_level == 0)
     {
         if(msg.long_press && !(up || down)) return;
+        #ifdef PLATFORM_RT950
+        if(rowKey)
+        {
+            ui->v6_cat = gridRow(ui->v6_cat, NCATS, (msg.keys & KEY_DOWN) != 0);
+            return;
+        }
+        #endif
         if(up)   ui->v6_cat = (ui->v6_cat == 0) ? NCATS - 1 : ui->v6_cat - 1;
         if(down) ui->v6_cat = (ui->v6_cat + 1 >= NCATS) ? 0 : ui->v6_cat + 1;
         if(msg.keys & KEY_ENTER) { ui->v6_level = 1; ui->v6_item = 0; }
@@ -2035,6 +2067,17 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
 
     if(ui->v6_edit)
     {
+        #ifdef PLATFORM_RT950
+        /* a value being set: the knob turned to the right sets it up (it
+         * sends KEY_DOWN, the next tile when moving), the arrows unchanged */
+        if(rt950_knobLast && !(msg.keys & (KEY_LEFT | KEY_RIGHT)) &&
+           (msg.keys & (KEY_UP | KEY_DOWN)))
+        {
+            bool t = up;
+            up     = down;
+            down   = t;
+        }
+        #endif
         if((up || down) && isPosItem(id))
         {
             /* hemisphere */
@@ -2116,6 +2159,13 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
         return;
     }
 
+    #ifdef PLATFORM_RT950
+    if(rowKey)
+    {
+        ui->v6_item = gridRow(ui->v6_item, cat->n, (msg.keys & KEY_DOWN) != 0);
+        return;
+    }
+    #endif
     if(up)   ui->v6_item = (ui->v6_item == 0) ? cat->n - 1 : ui->v6_item - 1;
     if(down) ui->v6_item = (ui->v6_item + 1 >= cat->n) ? 0 : ui->v6_item + 1;
     if(msg.long_press) return;

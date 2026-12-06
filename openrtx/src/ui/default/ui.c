@@ -2349,6 +2349,19 @@ void ui_updateFSM(bool *sync_rtx)
     {
         kbd_msg_t msg;
         msg.value = event.payload;
+        #ifdef PLATFORM_RT950
+        {
+            /* The knob sends KEY_DOWN turned to the right (clockwise): next
+             * tile or line in the menus and lists, but the frequency and the
+             * memory channel went down -- on these two screens the knob is
+             * turned around, the arrows keep their meaning (user 2026-12-06) */
+            extern volatile uint8_t rt950_knobLast;
+            keyboard_t ud = msg.keys & (KEY_UP | KEY_DOWN);
+            if(rt950_knobLast && ((ud == KEY_UP) || (ud == KEY_DOWN)) &&
+               ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+                msg.keys ^= (KEY_UP | KEY_DOWN);
+        }
+        #endif
         bool f1Handled = false;
         enum vpQueueFlags queueFlags = vp_getVoiceLevelQueueFlags();
         // If we get out of standby, we ignore the kdb event

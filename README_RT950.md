@@ -146,6 +146,16 @@ de la fréquence et du mode, et un onglet « Canaux » pour lire, créer,
 modifier et supprimer les canaux mémoire. Protocole :
 `platform/drivers/BT/btlink_RD55.h`.
 
+### Clavier et molette
+
+Dans MENU et ses sous-menus à tuiles (3 par ligne, 2 lignes par page) : les
+flèches ↑ / ↓ passent d'une ligne à l'autre dans la même colonne (de page en
+page, et de la dernière ligne à la première), ← / → et la molette d'une
+tuile à la suivante. La molette compte un pas par cran (2 changements des
+contacts par cran sur ce poste). Tournée vers la droite, elle monte la
+fréquence du VFO, passe au canal mémoire suivant, à la tuile suivante, et
+monte la valeur réglée dans un menu.
+
 ## Mémoire : mode 224 Ko
 
 Le firmware fait passer la puce en mode 224 Ko de RAM (octet d'option EOPB0 ;
