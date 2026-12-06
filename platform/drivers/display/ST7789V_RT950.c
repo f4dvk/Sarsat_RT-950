@@ -65,7 +65,15 @@ static inline void busDelay(void)
 }
 
 /* One byte, exactly as nicAI950 does it (its screen works on the radio):
- * data through the output register, WR low then high, ~70 ns each */
+ * data through the output register, WR low then high, ~70 ns each.
+ *
+ * Do not shorten it. Two faster timings were tried, both inside the limits
+ * of the ST7789V data sheet (cycle 66 ns, each half 15 ns), both failed on
+ * the radio:
+ *  - data and WR low in one write, ~35 ns per state: noise (2026-12-05);
+ *  - WR low ~55 ns (4 NOP), no delay after WR high (~60 ns): black screen
+ *    (2026-12-06).
+ * The bus of this board needs more than the data sheet says. */
 static inline void busWrite(uint8_t b)
 {
     GPIOD->ODR  = (GPIOD->ODR & 0x00FFu) | ((uint32_t) b << 8);
@@ -75,10 +83,6 @@ static inline void busWrite(uint8_t b)
     busDelay();
 }
 
-/* A faster write (data and WR low in one write of the output register, each
- * state held ~35 ns) was tried to shorten the redraws: the panel showed
- * noise only (2026-12-05). The timing of busWrite() is the one that works;
- * do not shorten it. */
 static inline void pixel(uint16_t c)
 {
     busWrite(c >> 8);

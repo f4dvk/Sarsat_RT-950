@@ -590,7 +590,13 @@ static bool amRx(void)
 
 static uint16_t afSelect(void)
 {
-    return decoderRawDiscri() ? 0x6942 : (amRx() ? 0x6742 : 0x6142);
+    /* AM of a VFO: AF 1, as the f4hwn firmware on the BK4829 ("AM no longer
+     * needs special AF setting", the demodulator is switched by 0x31 bit 0);
+     * AF 7 only for ACARS, as its ACARS application does. AF 7 was used for
+     * both until 2026-12-06: squeaks now and then in the AM audio (user). */
+    if(decoderRawDiscri()) return 0x6942;
+    if((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS)) return 0x6742;
+    return 0x6142;
 }
 
 /*
@@ -610,6 +616,12 @@ static uint16_t afSelect(void)
 #define AM_REG42     0x6F5C
 #define AM_REG2A     0x7434
 #define FM_REG2A     0x6600             /* stock start-up table */
+#define AM_REG2F     0x9990
+#define FM_REG2F     0x9890             /* stock start-up table */
+#define AM_REG54     0x9009
+#define FM_REG54     0x91C1             /* stock start-up table */
+#define AM_REG55     0x31A9
+#define FM_REG55     0x3040             /* stock start-up table */
 #define RT950_AM_FIX 0                  /* software AM gain steps: off */
 
 static void setBandwidth()
@@ -624,14 +636,25 @@ static void setBandwidth()
     if(am)       writeReg(0x43, narrow ? AM_IF_NARROW : AM_IF_WIDE);
     else if(raw) writeReg(0x43, 0x7E2C);
     else         writeReg(0x43, narrow ? 0x4048 : 0x3028);
-    writeReg(0x3D, raw ? AM_REG3D : fmReg3D);
+    writeReg(0x3D, (raw || am) ? AM_REG3D : fmReg3D);
     {
         static uint16_t fmReg42 = 0;        /* value of the chip out of reset */
+        static uint16_t fmReg28 = 0;
         if(fmReg42 == 0) fmReg42 = readReg(0x42);
+        if(fmReg28 == 0) fmReg28 = readReg(0x28);
         uint16_t r31 = readReg(0x31);
         writeReg(0x31, am ? (uint16_t) (r31 | 1u) : (uint16_t) (r31 & ~1u));
         writeReg(0x42, am ? AM_REG42 : fmReg42);
         writeReg(0x2A, am ? AM_REG2A : FM_REG2A);
+        /* The rest of the AM profile of the f4hwn firmware (radio.c,
+         * AUDIO_ApplyAMProfile "STOCK", 2026-12-06): 0x2F, the two RX audio
+         * filter coefficients, and no RX noise gate (0x28 bit 8, set by the
+         * start-up table of this radio: it chops an AM audio whose level
+         * follows the signal). */
+        writeReg(0x2F, am ? AM_REG2F : FM_REG2F);
+        writeReg(0x54, am ? AM_REG54 : FM_REG54);
+        writeReg(0x55, am ? AM_REG55 : FM_REG55);
+        writeReg(0x28, am ? (uint16_t) (fmReg28 & ~(1u << 8)) : fmReg28);
     }
     /* AFC off (bit 4) in AM and in every decoder mode: the decoders want
      * the signal where it is, not pulled by the chip (user, 2026-12-05) */
@@ -653,7 +676,7 @@ static void setBandwidth()
     else if((opMode == OPMODE_FM) && (config->fmDiscri != 0))
         r2b = 0x0500;
     else if(am)
-        r2b = 0x0100;
+        r2b = 0x0500;               /* f4hwn "STOCK" AM profile (was 0x0100) */
     writeReg(0x2B, r2b);
 
     /* AGC, register 0x7E: frozen only when the software AM fix sets the gain */

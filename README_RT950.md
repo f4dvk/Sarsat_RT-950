@@ -48,6 +48,12 @@ ISM, Marine, ACARS (réglages radio alignés sur le firmware f4hwn v6 de
 l'UV-K1) ; niveau des trames APRS émises ; émission SSTV ; correction du niveau
 en dBm par bande (Service → DbmCal).
 
+AM et ACARS (6 décembre 2026) : réglages alignés sur le firmware f4hwn du
+BK4829 (AM d'un VFO sur la sortie AF 1, démodulateur commuté par le bit 0 du
+registre 0x31 ; AF 7 pour l'ACARS ; registres 0x2B, 0x2F, 0x54, 0x55 du profil
+AM, porte de bruit coupée). ACARS décodé au banc sur 434,2 MHz, de −101 à
+−77 dBm ; pas encore essayé sur une vraie fréquence ACARS.
+
 Non fait : réception HF par le SI4732.
 
 ### Entrée audio du microcontrôleur
@@ -164,7 +170,8 @@ des commandes de banc (ESC `!` puis) :
 | `T1` / `T0` | charge du décodeur affichée toutes les 5 s |
 
 `tools/pocsag_libresdr.py` émet des trames POCSAG d'essai à 512, 1200 et
-2400 Bd avec un LibreSDR ou un PlutoSDR.
+2400 Bd avec un LibreSDR ou un PlutoSDR. `tools/acars_libresdr.py` fait de même
+pour l'ACARS (porteuse AM modulée en MSK 2400 bit/s).
 
 ## Sources
 
