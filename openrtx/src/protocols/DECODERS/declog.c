@@ -276,6 +276,11 @@ uint32_t declog_seq(void)
     return log_.seq;
 }
 
+uint32_t declog_total(void)
+{
+    return log_.total;
+}
+
 bool declog_active(void)
 {
     return log_.active;

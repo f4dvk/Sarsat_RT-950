@@ -100,6 +100,7 @@ void     declog_status(const char *text);
 void     declog_level(uint16_t rms, uint16_t peak, uint16_t dc, uint8_t clip);
 void     declog_get(declog_t *out);
 uint32_t declog_seq(void);
+uint32_t declog_total(void);          /* frames logged since boot (bench) */
 bool     declog_active(void);
 
 /* Bluetooth mirror (btlink DECRX): serialize the oldest cross-mode history

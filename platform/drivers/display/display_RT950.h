@@ -26,6 +26,7 @@ typedef struct
     uint8_t  aprs;          /* 1: the VFO chosen for APRS (second receiver) */
     char     pwr;           /* power: 'L', 'M', 'H'                       */
     char     name[12];      /* channel name, "" in VFO                    */
+    char     input[8];      /* frequency being typed ("433.9--"), else "" */
 }
 rt950Vfo_t;
 
@@ -45,6 +46,7 @@ typedef struct
     bool       dual;        /* the second receiver is running             */
     uint32_t   stepHz;      /* tuning step of the VFO in use              */
     uint8_t    sql;         /* squelch level                              */
+    bool       locked;      /* keypad locked                              */
     rt950Vfo_t vfo[3];      /* A, B, C                                    */
 }
 rt950Panel_t;

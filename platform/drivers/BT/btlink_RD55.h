@@ -171,6 +171,9 @@ void btlink_pushAprs(void);
  * AM, b4 narrow), 0xFF = keep. False when nothing is asked. */
 bool btlink_takeModeRequest(uint8_t *kind, uint32_t *freq, uint8_t *rxmode);
 
+/* forget a mode request not applied yet (a mode chosen on the keypad) */
+void btlink_dropModeRequest(void);
+
 /* VFO asked by the app (BTL_VFOSEL), consumed by the UI thread; false when
  * nothing is asked. */
 bool btlink_takeVfoRequest(uint8_t *vfo);

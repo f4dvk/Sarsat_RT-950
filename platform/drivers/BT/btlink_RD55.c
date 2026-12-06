@@ -160,6 +160,7 @@ static uint32_t decStamp = 0;
 static volatile uint8_t  modeReqKind = 0xFE;     /* 0xFE = none */
 static uint32_t          modeReqFreq = 0;
 static uint8_t           modeReqRx   = 0xFF;     /* 0xFF = keep */
+static uint32_t          modeReqMs   = 0;        /* when it was asked */
 static volatile uint8_t  vfoReq      = 0xFF;     /* VFO asked (BTL_VFOSEL), 0xFF = none */
 
 /* Channel change asked (BTL_CHWRITE / BTL_CHDEL), applied by the UI thread */
@@ -509,6 +510,7 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             {
                 modeReqFreq = rd32(p + 1);
                 modeReqRx   = (len >= 6) ? p[5] : 0xFF;
+                modeReqMs   = (uint32_t) getTick();
                 modeReqKind = p[0];                      /* kind last: it arms */
                 r[0] = BTL_OK;
             }
@@ -621,9 +623,29 @@ bool btlink_takeVfoRequest(uint8_t *vfo)
     return true;
 }
 
+/*
+ * A request is applied only from a main screen. It used to wait there for
+ * as long as the radio stayed in a menu, and fired later on its own: asked
+ * while the user was in a menu, it switched the mode right after the user
+ * had left the decoder he had just opened himself (user 2026-12-06: Sondes
+ * shown, then the AIS asked earlier by the app after EXIT). Now it lapses
+ * after BTL_MODE_TTL ms, and a mode chosen on the keypad cancels it.
+ */
+#define BTL_MODE_TTL 3000u
+
+void btlink_dropModeRequest(void)
+{
+    modeReqKind = 0xFE;
+}
+
 bool btlink_takeModeRequest(uint8_t *kind, uint32_t *freq, uint8_t *rxmode)
 {
     if(modeReqKind == 0xFE) return false;
+    if((uint32_t) getTick() - modeReqMs > BTL_MODE_TTL)
+    {
+        modeReqKind = 0xFE;
+        return false;
+    }
     *kind   = modeReqKind;
     *freq   = modeReqFreq;
     *rxmode = modeReqRx;

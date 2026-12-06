@@ -28,6 +28,12 @@ static uint32_t arena[DEC_ARENA_BYTES / 4];
 static struct { uint16_t off; uint16_t size; bool freed; } blk[DEC_MAX_BLOCKS];
 static unsigned nblk = 0;
 static size_t   used = 0;           /* bytes, multiple of 8 */
+static size_t   peak = 0;
+
+void dec_mem_stats(size_t *u, size_t *p, unsigned *b)
+{
+    *u = used; *p = peak; *b = nblk;
+}
 
 void *dec_alloc(size_t size)
 {
@@ -40,6 +46,7 @@ void *dec_alloc(size_t size)
     nblk++;
     void *p = (uint8_t *) arena + used;
     used += size;
+    if(used > peak) peak = used;
     return p;
 }
 
@@ -60,5 +67,6 @@ void dec_free(void *block)
 
 void *dec_alloc(size_t size) { return malloc(size); }
 void  dec_free(void *block)  { free(block); }
+void  dec_mem_stats(size_t *u, size_t *p, unsigned *b) { *u = 0; *p = 0; *b = 0; }
 
 #endif

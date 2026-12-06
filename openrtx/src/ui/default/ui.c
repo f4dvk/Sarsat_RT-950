@@ -1495,7 +1495,8 @@ static void rt950Panel(void)
     bool    mem = (last_state.ui_screen == MAIN_MEM);
     bool    tx  = (last_state.rtxStatus == RTX_TX);
     long long now = getTick();
-    bool    main = (last_state.ui_screen == MAIN_VFO) || mem;
+    bool    input = (last_state.ui_screen == MAIN_VFO_INPUT);
+    bool    main = (last_state.ui_screen == MAIN_VFO) || mem || input;
     bool    popA = (ui_state.aprs_pop_until != 0) && (now < ui_state.aprs_pop_until) && !tx;
     bool    tone = last_state.tone_key && tx;
 
@@ -1505,7 +1506,10 @@ static void rt950Panel(void)
         extern bool ui_rt950Pop(ui_state_t *ui, rt950Pop_t *o);
         if(ui_rt950Pop(&ui_state, rt950_popBuf())) p.popup = true;
     }
-    p.native   = main && !popA && !tone && !ui_state.input_locked;
+    /* the pop-up, when there is one, is drawn over (kind 3 of the driver):
+     * no fallback to the RD-55 screen when it cannot be built */
+    p.native   = main && !tone;
+    p.locked   = ui_state.input_locked;
     p.active   = sel;
     /* receiving = the squelch is open, as on the RD-55 screen */
     p.status   = tx ? 2 : (rtx_rxSquelchOpen() ? 1 : 0);
@@ -1517,6 +1521,16 @@ static void rt950Panel(void)
 
     rt950Vfo(&p.vfo[sel], &last_state.channel, mem || last_state.chan_mem,
              last_state.channel_index);
+    if(input)
+    {
+        /* frequency entry, in the block of the VFO in use only: the digits
+         * typed so far, dashes for the rest (as the RD-55 screen) */
+        char d[6];
+        for(uint8_t i = 0; i < 6; i++)
+            d[i] = (i < ui_state.v6_ndigits) ? (char) ('0' + ui_state.v6_digits[i]) : '-';
+        snprintf(p.vfo[sel].input, sizeof(p.vfo[sel].input), "%c%c%c.%c%c%c",
+                 d[0], d[1], d[2], d[3], d[4], d[5]);
+    }
     rt950Vfo(&p.vfo[(sel + 1) % 3], &last_state.vfo_other.ch,
              last_state.vfo_other.mr == 1, last_state.vfo_other.chan);
     rt950Vfo(&p.vfo[(sel + 2) % 3], &last_state.vfo_third.ch,
@@ -1707,9 +1721,15 @@ static void _ui_aprsTick(long long now)
         if(_ui_quietSquelch()) bl_dim_at = now + 1000;
     }
 
+    /* a new frame only: the log starts again from 0 when a decoder mode is
+     * left (declog_attach), which used to arm a pop-up with nothing to show
+     * -- on the RT-950 the RD-55 VFO screen for the pop-up time (user,
+     * 2026-12-06, between decoder tests) */
     uint32_t seq = declog_seq();
     if(seq == ui_state.aprs_seq) return;
+    bool fresh = (seq > ui_state.aprs_seq);
     ui_state.aprs_seq = seq;
+    if(!fresh) return;
 
     bool mainScr = (state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM);
     if(!mainScr || (state.channel.mode != OPMODE_FM) || (declog_kind() != DEC_APRS))
@@ -1730,6 +1750,9 @@ static bool modeFromMenu = false;
 void _ui_openMode(uint8_t kind, bool *sync_rtx)
 {
     if(kind >= DEC_COUNT) return;
+    #ifdef PLATFORM_RD55
+    btlink_dropModeRequest();       /* this choice wins over an older one of the app */
+    #endif
     const modeDef_t *m = _ui_modeDef(kind);
     modeFromMenu = (state.ui_screen == MENU_TOP);
 
@@ -1785,6 +1808,9 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx)
 
 void _ui_closeMode(bool *sync_rtx)
 {
+    #ifdef PLATFORM_RD55
+    btlink_dropModeRequest();
+    #endif
     state.ism_scan = false;
     uint8_t prev = ui_state.sarsat_prev_mode;
     if((prev == OPMODE_DECODER) || (prev == OPMODE_NONE))

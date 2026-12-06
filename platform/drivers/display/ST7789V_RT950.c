@@ -563,7 +563,7 @@ static uint32_t rowSig(uint8_t i)
 
 static uint32_t barSig(void)
 {
-    uint32_t x = panel.status | ((uint32_t) panel.active << 4)
+    uint32_t x = panel.status | ((uint32_t) panel.active << 4) | (panel.locked ? 0x80u : 0u)
                | ((uint32_t) panel.charge << 8) | ((uint32_t) (panel.vbat / 100) << 16);
     return fnv(2166136261u, &x, sizeof(x));
 }
@@ -711,9 +711,11 @@ static void drawBar(void)
     snprintf(s, sizeof(s), "VFO %c", 'A' + panel.active);
     drawText(4, 3, 68, 18, &UbuntuRegular12pt7b, 16, s, C_BG, C_CYAN);
 
-    /* state, with its lamp */
+    /* state, with its lamp; LOCK in its place while the keypad is locked
+     * (the lamp keeps the state) */
     fill(92, 9, 6, 6, sc[k]);
-    drawText(101, 4, 44, 16, &UbuntuRegular9pt7b, 13, st[k], sc[k], C_BG);
+    drawText(101, 4, 44, 16, &UbuntuRegular9pt7b, 13, panel.locked ? "LOCK" : st[k],
+             panel.locked ? C_AMBER : sc[k], C_BG);
 
     /* battery: voltage, then a gauge of five cells */
     snprintf(s, sizeof(s), "%u.%uV", (unsigned) (panel.vbat / 1000),
@@ -881,15 +883,27 @@ static void drawVfo(uint8_t i)
         drawText(8, (uint16_t) (y + 12), 18, 26, &UbuntuRegular16pt7b, 23, s, C_DIM, bg);
     }
 
-    /* frequency: 145.500 large, then 00 small */
-    uint32_t mhz = v->rxHz / 1000000u, khz = (v->rxHz % 1000000u) / 1000u;
-    uint32_t sub = (v->rxHz % 1000u) / 10u;
-    snprintf(s, sizeof(s), "%lu.%03lu", (unsigned long) mhz, (unsigned long) khz);
-    uint16_t w = drawText(34, (uint16_t) (y + 4), 174, 38, &UbuntuRegular24pt7b, 35, s,
-                          act ? C_FREQ : C_LABEL, bg);
-    snprintf(s, sizeof(s), "%02lu", (unsigned long) sub);
-    drawText((uint16_t) (36 + w), (uint16_t) (y + 20), 28, 22, &UbuntuRegular12pt7b, 19, s,
-             act ? C_FREQ2 : C_DIM, bg);
+    /* frequency: 145.500 large, then 00 small; while it is typed, the
+     * digits so far and dashes, in amber */
+    uint16_t w;
+    if(v->input[0] != '\0')
+    {
+        w = drawText(34, (uint16_t) (y + 4), 174, 38, &UbuntuRegular24pt7b, 35, v->input,
+                     C_AMBER, bg);
+        drawText((uint16_t) (36 + w), (uint16_t) (y + 20), 28, 22, &UbuntuRegular12pt7b, 19, "--",
+                 C_AMBER, bg);
+    }
+    else
+    {
+        uint32_t mhz = v->rxHz / 1000000u, khz = (v->rxHz % 1000000u) / 1000u;
+        uint32_t sub = (v->rxHz % 1000u) / 10u;
+        snprintf(s, sizeof(s), "%lu.%03lu", (unsigned long) mhz, (unsigned long) khz);
+        w = drawText(34, (uint16_t) (y + 4), 174, 38, &UbuntuRegular24pt7b, 35, s,
+                     act ? C_FREQ : C_LABEL, bg);
+        snprintf(s, sizeof(s), "%02lu", (unsigned long) sub);
+        drawText((uint16_t) (36 + w), (uint16_t) (y + 20), 28, 22, &UbuntuRegular12pt7b, 19, s,
+                 act ? C_FREQ2 : C_DIM, bg);
+    }
 
     /* graduated rule under the frequency */
     if(act)

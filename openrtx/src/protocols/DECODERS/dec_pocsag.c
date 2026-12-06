@@ -67,10 +67,6 @@ static void onFlex(const flex_msg_t *m, void *user)
     declog_push(&e);
 }
 
-#ifdef PLATFORM_RT950
-static float eqA, eqB, eqPx, eqPy;         /* input equaliser, see feed() */
-#endif
-
 /*
  * RT-950: the audio reaches the MCU through a high-pass of the board (see
  * OpMode_Decoder.cpp): every bit change comes out as a spike. Measured on

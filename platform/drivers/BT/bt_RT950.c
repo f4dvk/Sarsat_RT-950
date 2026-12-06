@@ -39,6 +39,12 @@
 #include "btlink_RD55.h"
 #include "core/state.h"
 #include "interfaces/delays.h"
+#include "protocols/DECODERS/dec_mem.h"
+#include "protocols/DECODERS/declog.h"
+#include "rtx/sarsat_rx.h"
+#include <malloc.h>
+
+uint16_t rt950_adc(uint8_t channel);        /* platform.c */
 
 #define USART_SR_RXNE        (1u << 5)
 #define USART_SR_TXE         (1u << 7)
@@ -130,6 +136,7 @@ volatile uint8_t  rt950_dumpReq = 0;
 /* 'T' '1' / '0': the load of the decoder printed every 5 s, or not */
 volatile uint8_t  rt950_traceOn = 0;
 static volatile uint8_t ramCheckReq = 0;
+static volatile uint8_t memReq = 0;
 static bool consoleCommand(char c)
 {
     static uint8_t st = 0;
@@ -165,6 +172,7 @@ static bool consoleCommand(char c)
             if((cmd == 'A') && (c >= '0') && (c <= '4')) adcReq = (int8_t) (c - '0');
             if((cmd == 'D') && (rt950_dumpReq == 0)) rt950_dumpReq = 1;
             if(cmd == 'C') ramCheckReq = 1;
+            if(cmd == 'M') memReq = 1;
             if(cmd == 'T') rt950_traceOn = ((c >= '1') && (c <= '9')) ? (uint8_t) (c - '0') : 0;   /* T2: trace, and no FSK analysis in ISM */
             return true;
     }
@@ -302,6 +310,22 @@ void rd55bt_task(void)
     #endif
 
     #ifdef RT950_BOOTLOG
+    if(memReq)
+    {
+        /* bench (ESC ! M 0): memory of the decoders and of the heap, to
+         * check that a decoder stopped gives everything back (2026-12-06) */
+        size_t u, pk; unsigned nb;
+        memReq = 0;
+        dec_mem_stats(&u, &pk, &nb);
+        struct mallinfo mi = mallinfo();
+        uint32_t total = declog_total();
+        rt950_log("RT950 mem: arena %lu (peak %lu, %u blocks), heap used %lu free %lu top %lu",
+                  (unsigned long) u, (unsigned long) pk, nb, (unsigned long) mi.uordblks,
+                  (unsigned long) mi.fordblks, (unsigned long) mi.arena);
+        rt950_log("RT950 cnt: log %u%s %lu, sarsat %lu", (unsigned) declog_kind(),
+                  declog_active() ? "" : " (off)", (unsigned long) total,
+                  (unsigned long) sarsat_getSeq());
+    }
     if(ramCheckReq)
     {
         /* bench (ESC ! C 0): the code run from the RAM against its copy in

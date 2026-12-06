@@ -211,6 +211,7 @@ des commandes de banc (ESC `!` puis) :
 | `D0` | restitue jusqu'à 1,4 s de l'audio vu par le décodeur (8 bits, en hexadécimal) ; bloque le décodeur ~7 s |
 | `T1` / `T0` | charge du décodeur affichée toutes les 5 s, compteurs AIS ; `T2` : de plus, pas d'analyse FSK en ISM |
 | `C0` | compare le code exécuté en RAM à sa copie en flash |
+| `M0` | mémoire des décodeurs (arène, pic, blocs) et du tas ; trames du journal du décodeur en cours, salves SARSAT |
 
 Émetteurs d'essai pour LibreSDR / PlutoSDR (434,2 MHz par défaut, faible
 niveau ; ils remettent l'émetteur du SDR dans l'état trouvé) :
@@ -223,6 +224,13 @@ niveau ; ils remettent l'émetteur du SDR dans l'état trouvé) :
 | `tools/sonde_libresdr.py` | radiosondes M10 / M20, altitude = 1000 m + n° de trame |
 | `tools/sarsat_libresdr.py` | balise 406 1re génération, trame longue ; refuse 405,9–406,2 MHz |
 | `tools/ais_libresdr.py` | AIS message 1, MMSI 227000000 + n ; refuse la bande marine |
+| `tools/aprs_libresdr.py` | APRS (AX.25, AFSK 1200), TEST-1, « Essai n » |
+| `tools/sstv_libresdr.py` | SSTV Robot 36, mire de barres et numéro de l'image ; `--wav` pour l'audio seul |
+
+Essai du 6 décembre 2026 avec ces outils (atténuation 15 dB) : chaque décodeur
+lancé par l'appli reçoit ses trames (4 sur 4, une image SSTV sur 1), et après
+sa sortie la mémoire des décodeurs revient exactement à celle du mode FM
+(commande `M0`).
 
 Bancs hôte : `tests/decoders/test_dec` (décodeurs sur fichier .wav) et
 `tests/decoders/test_ais` (`sweep lp hp` : taux de décodage selon le rapport

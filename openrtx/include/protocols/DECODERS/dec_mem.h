@@ -20,6 +20,9 @@ extern "C" {
 void *dec_alloc(size_t size);       /* NULL when it does not fit */
 void  dec_free(void *block);        /* NULL accepted, like free() */
 
+/* arena in use, most ever used, blocks held (all 0 without the arena) */
+void  dec_mem_stats(size_t *used, size_t *peak, unsigned *blocks);
+
 #ifdef __cplusplus
 }
 #endif
