@@ -93,6 +93,15 @@ static void rdCard(rt950Dec_t *d, const declog_entry_t *e, uint8_t kind, int16_t
         d->fmt[i]   = (c == DL_POS) ? 2 :
                       ((c == DL_ALT) || (c == DL_MOVE) || (c == DL_METEO) || (c == DL_TIME)) ? 1 : 0;
     }
+    /* the receiver level when the frame was decoded, a line of the card
+     * (it was only in the hint line, in small print -- user, 2026-12-06) */
+    if((e->rssi != 0) && (d->nlines < RT950_DEC_LINES))
+    {
+        uint8_t i = d->nlines++;
+        snprintf(d->line[i], sizeof(d->line[i]), "recu %d dBm", (int) e->rssi);
+        d->color[i] = rd565(lineColor(DL_INFO));
+        d->fmt[i]   = 1;
+    }
 }
 
 /* a message under the header; listening: the marker and the input level */

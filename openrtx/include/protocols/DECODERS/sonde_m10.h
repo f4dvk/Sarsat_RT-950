@@ -188,6 +188,7 @@ typedef struct {
     uint8_t  sats;          /* satellites (M10) */
     uint8_t  hh, mm, ss;    /* heure GPS (TOW, UTC à l'offset près) */
     char     sn[16];        /* numéro de série, chaîne (12 car. utiles) */
+    uint8_t  fixed;         /* bits Manchester corrigés par la somme de contrôle */
 } m10_gps_t;
 
 #define M20_FRAME_BYTES  70   /* M20Decoder.frameLen: frame[0]=0x45=69 payload
@@ -333,13 +334,16 @@ typedef struct {
     int16_t  xr[16];                   /* anneau des L derniers échantillons */
     int      xi;
     int32_t  box;                      /* somme des L derniers échantillons */
-    int32_t  boxring[M10_RX_CORR_RING];
+    int32_t  boxring[2 * M10_RX_CORR_RING];   /* écrit deux fois : lu sans rebouclage */
     int      bi;
-    int32_t  sqr[M10_RX_CORR_RING];    /* carrés des N derniers échantillons (>> 4) */
+    int32_t  sqr[M10_RX_CORR_RING];    /* carrés des N dernières sommes sur un symbole (>> 14) */
     int      si;
-    int64_t  sq;                       /* énergie sur N échantillons */
+    int32_t  sq;                       /* énergie sur N échantillons (>> 8) */
     float    prevScore;
-    int64_t  thrN;                     /* seuil entier : M10_RX_CORR_THR × 16 × N (test corr² > thrN × sq sans division) */
+    float    thrN;                     /* M10_RX_CORR_THR × normN : corr² > thrN × sq */
+    float    normN;                    /* score = corr² / (normN × sq) */
+    uint8_t  npos, nneg;               /* retards des symboles 1 et 0 de l'en-tête */
+    int      lagPos[M10_HEADER_CHIPS], lagNeg[M10_HEADER_CHIPS];
     bool     capturing;
     int      n, need;
     int16_t  pre[M10_RX_PREROLL];      /* anneau des derniers échantillons (pré-roll) */
@@ -354,6 +358,7 @@ typedef struct {
     float    last_score;
     float    max_score;                /* meilleur score vu depuis la dernière remise à zéro (diagnostic) */
     uint32_t locks, frames_ok;
+    int16_t  soft[M10_RX_MAX_BYTES * 8];   /* décision souple par bit (2e - 1er symbole, >> 4) */
 } sonde_m10_rx_t;
 
 void sonde_m10_rx_init(sonde_m10_rx_t *rx, float sample_rate_hz, int16_t *buf, int cap);

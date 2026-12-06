@@ -132,6 +132,7 @@ static void onAis(const ais_msg_t *m, void *user)
     else if(s->callsign[0] != '\0')
         declog_add(&e, DL_INFO, "call %s", s->callsign);
     if(s->dest[0] != '\0') declog_add(&e, DL_DIM, "> %.20s", s->dest);
+    if(m->fixed) declog_add(&e, DL_DIM, "%u bit(s) corrected", (unsigned) m->fixed);
     declog_push(&e);
 }
 
@@ -220,9 +221,25 @@ static bool start(uint32_t rate)
     return true;
 }
 
+#ifdef PLATFORM_RT950
+extern volatile uint8_t rt950_traceOn;
+void rt950_log(const char *fmt, ...);
+#endif
+
 static void feed(const int16_t *adc, size_t n)
 {
     if(mr == NULL) return;
+    #ifdef PLATFORM_RT950
+    {
+        /* bench (console trace T1): where the AIS receiver stops */
+        static uint32_t tb = 0;
+        if(rt950_traceOn && ((++tb % 100) == 0))
+            rt950_log("RT950 ais: sync %lu ok %lu (fixed %lu) bad %lu msg %lu",
+                      (unsigned long) mr->ais.n_sync, (unsigned long) mr->ais.n_ok,
+                      (unsigned long) mr->ais.n_fixed,
+                      (unsigned long) mr->ais.n_bad, (unsigned long) mr->ais.n_msg);
+    }
+    #endif
     for(size_t i = 0; i < n; i++)
     {
         int32_t s = dec_sample(&dc, adc[i]);

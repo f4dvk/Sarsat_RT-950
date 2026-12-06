@@ -20,6 +20,8 @@ typedef struct
 {
     bool            active;       /* SARSAT mode is running (ADC capture on) */
     bool            noMemory;     /* buffers could not be allocated          */
+    bool            noSecond;     /* no memory for the second decoder: it is
+                                   * skipped (shown on the screen)           */
     sarsat_level_t  level;        /* audio statistics of the last window     */
     uint32_t        seq;          /* bumps on every new/refreshed decode     */
     bool            repeat;       /* last decode was a repeat of the previous */

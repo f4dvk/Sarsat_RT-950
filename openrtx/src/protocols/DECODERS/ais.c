@@ -36,6 +36,7 @@
  * (fields in a structure, messages 21 and 24 part B).
  */
 #include "protocols/DECODERS/ais.h"
+#include <stdint.h>
 #include <string.h>
 
 /* ---- tuning (host bench: tests/decoders/test_ais.c, "sweep" mode) -------- */
@@ -249,18 +250,125 @@ const char *ais_nav_text(uint8_t st)
 }
 
 /* ---------------------------------------------------------------- HDLC ---- */
+/*
+ * A frame the CRC refuses is put right as the SARSAT decoder does (2026-12-06):
+ * the slicer remembers the AIS_WEAK bit decisions taken with the smallest
+ * margin, and the correction turns them over, one, then two of them. A wrong
+ * decision at the slicer gives two wrong data bits through the NRZI, so each
+ * candidate turns over the bit and the next one. A candidate is kept only if
+ * the CRC accepts it AND the message parses (length matching its type).
+ *
+ * Bench (tests/decoders/test_ais, 960 bursts a point, four audio paths, the
+ * RT-950 board filter among them): decoded bursts at 8 dB SNR 397 -> 543 with
+ * one decision, 573 with two on short frames, 588 with two on every frame;
+ * no wrong message with one decision or two on short frames (about 5700
+ * corrections), 4 with two on every frame -- all on long messages (types 5,
+ * 19, 21) broken well beyond two decisions, where 36 candidates leave about
+ * 36/65536 for a CRC to pass by chance. Hence two decisions only on frames
+ * of AIS_PAIR_MAXN bytes at most: position reports 1, 2, 3, 18 and 24.
+ * On the radio (LibreSDR, 20 frames a level): 17/20 at the last level before
+ * the FM threshold, 5 of them corrected.
+ *
+ * Returns the number of decisions turned over (1 or 2), 0 when nothing fits;
+ * buf is left corrected. AIS_FIX 1: every bit and pair of bits (2 x 8 x 64
+ * candidates, bench only); 0: no correction.
+ */
+#ifndef AIS_FIX
+#define AIS_FIX 2
+#endif
+#ifndef AIS_PAIR_MAXN
+#define AIS_PAIR_MAXN 23u       /* 168 bits + CRC                              */
+#endif
+
+static inline void flip2(uint8_t *buf, unsigned nb, unsigned pos)
+{
+    if(pos < nb)      buf[pos >> 3] ^= (uint8_t)(1u << (pos & 7u));
+    if(pos + 1u < nb) buf[(pos + 1u) >> 3] ^= (uint8_t)(1u << ((pos + 1u) & 7u));
+}
+
+static inline bool frame_good(const uint8_t *buf, unsigned n)
+{
+    ais_msg_t m;
+    return ais_crc_ok(buf, n) && ais_parse(buf, n - 2u, &m);
+}
+
+static unsigned frame_fix(ais_lane_t *l, unsigned n)
+{
+    uint8_t *buf = l->buf;
+    unsigned nb = n * 8u;
+#if AIS_FIX == 1
+    for(unsigned w = 1u; w <= 2u; w++)
+        for(unsigned i = 0; i + w <= nb; i++)
+        {
+            for(unsigned k = 0; k < w; k++) buf[(i + k) >> 3] ^= (uint8_t)(1u << ((i + k) & 7u));
+            if(frame_good(buf, n)) return w;
+            for(unsigned k = 0; k < w; k++) buf[(i + k) >> 3] ^= (uint8_t)(1u << ((i + k) & 7u));
+        }
+#elif AIS_FIX == 2
+    /* weakest first */
+    uint8_t ord[AIS_WEAK];
+    unsigned k = 0;
+    for(unsigned i = 0; i < AIS_WEAK; i++)
+    {
+        if(l->wconf[i] == INT32_MAX) continue;
+        unsigned j = k++;
+        while((j > 0u) && (l->wconf[ord[j - 1u]] > l->wconf[i])) { ord[j] = ord[j - 1u]; j--; }
+        ord[j] = (uint8_t) i;
+    }
+    for(unsigned i = 0; i < k; i++)
+    {
+        flip2(buf, nb, l->wpos[ord[i]]);
+        if(frame_good(buf, n)) return 1;
+        flip2(buf, nb, l->wpos[ord[i]]);
+    }
+    /* two at once: short frames only (see above) */
+    if(n > AIS_PAIR_MAXN) k = 0;
+    for(unsigned i = 0; i < k; i++)
+        for(unsigned j = i + 1u; j < k; j++)
+        {
+            flip2(buf, nb, l->wpos[ord[i]]);
+            flip2(buf, nb, l->wpos[ord[j]]);
+            if(frame_good(buf, n)) return 2;
+            flip2(buf, nb, l->wpos[ord[j]]);
+            flip2(buf, nb, l->wpos[ord[i]]);
+        }
+#else
+    (void) buf; (void) nb;
+#endif
+    return 0;
+}
+
+/* a bit decision with margin conf (signed: below zero, the slicer held a
+ * level the sample no longer agreed with) */
+static void weak_add(ais_lane_t *l, int32_t conf, unsigned pos)
+{
+    if(conf >= l->wconf[l->wmax]) return;
+    l->wconf[l->wmax] = conf;
+    l->wpos[l->wmax]  = (uint16_t) pos;
+    unsigned m = 0;
+    for(unsigned k = 1; k < AIS_WEAK; k++) if(l->wconf[k] > l->wconf[m]) m = k;
+    l->wmax = (uint8_t) m;
+}
+
 static void frame_end(ais_t *a, ais_lane_t *l, unsigned bits)
 {
     unsigned n = bits >> 3;
-    if(((bits & 7u) == 0u) && (n >= AIS_MIN_FRAME) && ais_crc_ok(l->buf, n))
+    unsigned fixed = 0;
+    bool whole = ((bits & 7u) == 0u) && (n >= AIS_MIN_FRAME);
+    bool ok = whole && ais_crc_ok(l->buf, n);
+    if(whole && !ok && (n >= 22u))           /* a position report at least */
+        ok = ((fixed = frame_fix(l, n)) != 0u);
+    if(ok)
     {
         ais_msg_t m;
         a->n_ok++;
+        if(fixed) a->n_fixed++;
         a->bad_timer = 0;
         /* the first lane with a valid frame ends the burst for all */
         for(unsigned i = 0; i < AIS_LANES; i++) a->lane[i].collecting = 0;
         if(ais_parse(l->buf, n - 2u, &m))
         {
+            m.fixed = (uint8_t) fixed;
             a->n_msg++;
             if(a->cb) a->cb(&m, a->user);
         }
@@ -272,12 +380,13 @@ static void frame_end(ais_t *a, ais_lane_t *l, unsigned bits)
     if(a->bad_timer == 0u) a->bad_timer = (uint16_t)(2u * (a->d_lo + a->d_hi));
 }
 
-static void lane_bit(ais_t *a, ais_lane_t *l, unsigned b)
+static void lane_bit(ais_t *a, ais_lane_t *l, unsigned b, int32_t conf)
 {
     l->hist = (l->hist >> 1) | ((uint32_t) b << 31);
 
     if(l->collecting)
     {
+        weak_add(l, conf, l->nbits);
         bool store = false;
         if(b)
         {
@@ -332,6 +441,8 @@ static void lane_bit(ais_t *a, ais_lane_t *l, unsigned b)
             l->nbits = 0;
             l->ones  = 0;
             l->collecting = 1;
+            for(unsigned k = 0; k < AIS_WEAK; k++) l->wconf[k] = INT32_MAX;
+            l->wmax = 0;
         }
     }
 }
@@ -417,7 +528,7 @@ void ais_sample(ais_t *a, int32_t s)
             /* NRZI: a level change is a zero */
             unsigned b = (level == l->sampled);
             l->sampled = level;
-            lane_bit(a, l, b);
+            lane_bit(a, l, b, level ? v : -v);
         }
     }
 

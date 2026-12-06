@@ -243,10 +243,25 @@ void OpMode_Decoder::stopCapture()
 #include <math.h>
 static bool    eqOn = false;
 static int32_t eqA = 0, eqB = 0;            /* Q16 */
-static int32_t eqPx = 0, eqPy = 0;          /* Q8  */
+static int32_t eqPx = 0, eqPy = 0;          /* Q8, first stage  */
+static int32_t eqQx = 0, eqQy = 0;          /* Q8, second stage */
 static int32_t eqDc = ADC_TAP_REST << 8;    /* Q8, rest level followed slowly */
 
-static uint16_t eqF0 = 350, eqF1 = 40;      /* Hz */
+/* The audio path of the board, measured on the radio (2026-12-06, a known
+ * POCSAG frame, least squares): two first-order high-passes, both near
+ * 365 Hz. Two inverse stages, stopped under 20 Hz. On the AIS bench with
+ * this path (tests/decoders/test_ais.c, RT950_BOARD) the two stages decode
+ * as well as a radio without the high-pass; the former single stage at
+ * 350 Hz lost 2 to 3 dB (6 dB SNR: 66 bursts of 240 against 179). M10 / M20
+ * as good or better, SARSAT unchanged. POCSAG keeps its own single stage
+ * (dec_pocsag.c): its slicer does better with it. */
+/* OFF BY DEFAULT (2026-12-06): that measurement was made on the FM output
+ * (AF 1, POCSAG with the HTMod setting). The decoders corrected here read
+ * the raw discriminator output (AF 9), whose path is not the same: on the
+ * radio, AIS frames from a LibreSDR were all lost with the two stages and
+ * 29 of 30 found without them (the same audio replayed on the host: 1 of 3
+ * against 3 of 3). The console still sets the corners (F0, F1). */
+static uint16_t eqF0 = 0, eqF1 = 20;        /* Hz; eqF0 = 0: no correction */
 static uint32_t eqRate = 0;
 static uint8_t  eqKind = 0xFF;
 
@@ -256,12 +271,18 @@ static void eqStart(uint8_t kind, uint32_t rate)
     eqRate = rate;
     /* POCSAG does it itself: its 512 Bd demodulator wants the audio as it
      * comes (dec_pocsag.c) */
-    eqOn = (dec_rawTap(kind) || (kind == DEC_SARSAT)) && (kind != DEC_POCSAG) && (eqF0 != 0);
+    /* ISM: the AM detector of dec_ism.c reads the edges as the high-pass
+     * gives them (2026-12-06) */
+    /* SARSAT: none (2026-12-06). It gains nothing from it (simulated
+     * chain), and the low end lifted by the two stages took the hiss around
+     * a burst down to the bottom of the scale: the engine then takes the
+     * window as clipped and drops the burst -- no beacon decoded on the
+     * radio, the same audio decoded on the host. */
+    eqOn = dec_rawTap(kind) && (kind != DEC_POCSAG) && (kind != DEC_ISM) && (eqF0 != 0);
     if(!eqOn || (rate == 0)) { eqOn = false; return; }
     eqA  = (int32_t) (65536.0f * expf(-6.2831853f * (float) eqF0 / (float) rate));
     eqB  = (int32_t) (65536.0f * expf(-6.2831853f * (float) eqF1 / (float) rate));
-    eqPx = 0;
-    eqPy = 0;
+    eqPx = eqPy = eqQx = eqQy = 0;
     eqDc = ADC_TAP_REST << 8;
 }
 
@@ -284,7 +305,12 @@ static void eqBlock(stream_sample_t *s, size_t n)
         int32_t x = raw - eqDc;
         eqPy = (int32_t) (((int64_t) eqB * eqPy) >> 16) + x - (int32_t) (((int64_t) eqA * eqPx) >> 16);
         eqPx = x;
-        int32_t y = (eqPy >> 8) + ADC_TAP_REST;
+        eqQy = (int32_t) (((int64_t) eqB * eqQy) >> 16) + eqPy - (int32_t) (((int64_t) eqA * eqQx) >> 16);
+        eqQx = eqPy;
+        /* centred at mid-scale, not at the rest level of the input (1208):
+         * the lifted low end needs room on both sides; the decoders after
+         * it track their own DC, the level views read the input before */
+        int32_t y = (eqQy >> 8) + 2048;
         if(y < 0)    y = 0;
         if(y > 4095) y = 4095;
         s[i] = (stream_sample_t) y;
@@ -412,15 +438,27 @@ void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
                     extern volatile uint8_t rt950_dumpReq;
                     static uint8_t *dump = NULL;
                     static uint32_t dn = 0;
-                    const uint32_t DUMP_N = 44800;
+                    static uint32_t DUMP_N = 44800;
                     if(rt950_dumpReq == 1)
                     {
-                        if(dump == NULL) { dump = (uint8_t *) malloc(DUMP_N); dn = 0; }
+                        /* the largest that the heap gives (the sonde decoder
+                         * leaves less than 44800 bytes) */
+                        if(dump == NULL)
+                        {
+                            for(DUMP_N = 44800; DUMP_N >= 9600; DUMP_N -= 4800)
+                                if((dump = (uint8_t *) malloc(DUMP_N)) != NULL) break;
+                            dn = 0;
+                        }
                         if(dump == NULL) { rt950_log("RT950 dump: no memory"); rt950_dumpReq = 0; }
                         else
                         {
                             for(size_t i = 0; (i < block.len) && (dn < DUMP_N); i++)
-                                dump[dn++] = (uint8_t) (block.data[i] >> 4);
+                            {
+                                /* 8 counts per step, 0..2040: the tap never
+                                 * goes above that with a sensible gain */
+                                int32_t v = block.data[i] >> 3;
+                                dump[dn++] = (uint8_t) ((v < 0) ? 0 : ((v > 255) ? 255 : v));
+                            }
                             if(dn >= DUMP_N) rt950_dumpReq = 2;
                         }
                     }

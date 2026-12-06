@@ -69,6 +69,7 @@ typedef struct
     uint8_t  repeat;        /* repeat indicator                               */
     uint8_t  part;          /* message 24: 0 = part A, 1 = part B             */
     uint8_t  flags;         /* AIS_F_*                                        */
+    uint8_t  fixed;         /* bits put right by the CRC (0, 1 or 2)          */
     uint32_t mmsi;
     int32_t  lat_e5;        /* 1e-5 degree, north positive (AIS_F_POS)        */
     int32_t  lon_e5;        /* 1e-5 degree, east positive                     */
@@ -88,9 +89,17 @@ ais_msg_t;
 
 typedef void (*ais_msg_cb)(const ais_msg_t *m, void *user);
 
+/* weakest bit decisions remembered per frame, for the correction in ais.c */
+#ifndef AIS_WEAK
+#define AIS_WEAK        8u
+#endif
+
 /* one slicer: hysteresis threshold, bit clock, HDLC receiver */
 typedef struct
 {
+    int32_t  wconf[AIS_WEAK]; /* the AIS_WEAK least sure bit decisions of the */
+    uint16_t wpos[AIS_WEAK];  /* frame: margin and position in buf            */
+    uint8_t  wmax;          /* the surest of them, replaced first             */
     uint32_t hist;          /* last 32 bits after NRZI, newest in bit 31      */
     int32_t  phase;         /* bit clock, 65536 = one bit                     */
     uint16_t nbits;         /* de-stuffed bits stored in buf                  */
@@ -124,6 +133,7 @@ typedef struct
     uint32_t n_sync;        /* bursts: training sequence + start flag found   */
     uint32_t n_ok;          /* frames with a valid CRC (any message type)     */
     uint32_t n_bad;         /* bursts whose frame failed (CRC, length)        */
+    uint32_t n_fixed;       /* frames put right by the CRC (see frame_end())  */
     uint32_t n_msg;         /* messages delivered to the callback             */
 }
 ais_t;

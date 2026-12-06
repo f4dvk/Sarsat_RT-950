@@ -93,8 +93,25 @@ static inline void pixel(uint16_t c)
  * parameter byte as the bootloader and nicAI950 do */
 static bool selected = false;
 
-static void lcdSelect(void)   { selected = true;  GPIOD->BRR  = CS_BIT; busDelay(); }
-static void lcdDeselect(void) { selected = false; GPIOD->BSRR = CS_BIT; busDelay(); }
+static bool recording = false;          /* fills and texts deferred, see opsFlush() */
+static void opsFlush(void);
+
+static void lcdSelect(void)
+{
+    selected = true;
+    GPIOD->BRR = CS_BIT;
+    busDelay();
+    recording = true;
+}
+
+static void lcdDeselect(void)
+{
+    opsFlush();
+    recording = false;
+    selected  = false;
+    GPIOD->BSRR = CS_BIT;
+    busDelay();
+}
 
 static void ctrlByte(uint8_t b, bool data)
 {
@@ -114,7 +131,7 @@ static void ctrlByte(uint8_t b, bool data)
 static void command(uint8_t cmd) { ctrlByte(cmd, false); }
 static void param(uint8_t b)     { ctrlByte(b, true); }
 
-static void window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+static void windowRaw(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
 {
     command(0x2A);
     param(x0 >> 8); param(x0 & 0xFF);
@@ -128,10 +145,191 @@ static void window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
     busDelay();
 }
 
+/* ------------------------------------------------------------------------
+ * Deferred drawing (2026-12-06)
+ *
+ * A screen update used to go to the panel as it was drawn: a zone cleared,
+ * then its texts written over it. The bus being slow (40 ms for the whole
+ * panel), the cleared state showed: the screens flickered at each change
+ * (user). Now, between lcdSelect() and lcdDeselect(), fill() and drawText()
+ * are only recorded; opsFlush() then composes them in RAM, 16 rows at a
+ * time, in the order they were made, and sends each pixel once, in its
+ * final colour, and only the pixels that were drawn. Whatever a screen
+ * clears and draws again, the panel only sees the result. A direct pixel
+ * stream (window() then pixel(): pictures, icons, the RD-55 screen) first
+ * sends what was recorded before it, so the order is kept.
+ * --------------------------------------------------------------------- */
+
+#define OPS_MAX   256
+#define POOL_MAX  2048
+#define STRIP_H   16
+
+typedef struct
+{
+    const GFXfont *f;                   /* NULL: a fill */
+    uint16_t x, y, w, h;
+    uint16_t fg, bg;                    /* fill: fg */
+    uint16_t str;                       /* text: offset in pool[] */
+    int16_t  base;
+}
+op_t;
+
+static op_t     ops[OPS_MAX];
+static char     pool[POOL_MAX];
+static uint16_t nOps, poolN;
+static uint16_t strip[STRIP_H][PANEL_W];
+static uint32_t touched[STRIP_H][(PANEL_W + 31) / 32];
+
+static inline void put(uint16_t x, uint16_t r, uint16_t c)
+{
+    strip[r][x] = c;
+    touched[r][x >> 5] |= 1u << (x & 31);
+}
+
+static void rasterFill(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t c,
+                       uint16_t sy0, uint16_t sy1)
+{
+    uint16_t r0 = (y > sy0) ? y : sy0;
+    uint16_t r1 = ((uint32_t) y + h < sy1) ? (uint16_t) (y + h) : sy1;
+    uint16_t x1 = ((uint32_t) x + w < PANEL_W) ? (uint16_t) (x + w) : PANEL_W;
+    for(uint16_t r = r0; r < r1; r++)
+        for(uint16_t xx = x; xx < x1; xx++) put(xx, (uint16_t) (r - sy0), c);
+}
+
+static void rasterText(const op_t *o, uint16_t sy0, uint16_t sy1)
+{
+    uint16_t r0 = (o->y > sy0) ? o->y : sy0;
+    uint16_t r1 = ((uint32_t) o->y + o->h < sy1) ? (uint16_t) (o->y + o->h) : sy1;
+    if(r0 >= r1) return;
+    const GFXfont *f = o->f;
+    const char    *s = pool + o->str;
+    uint16_t cx = 0;
+    for(; (*s != '\0') && (cx < o->w); s++)
+    {
+        uint8_t c = (uint8_t) *s;
+        if((c < f->first) || (c > f->last)) c = ' ';
+        const GFXglyph *g  = &f->glyph[c - f->first];
+        const uint8_t  *bm = f->bitmap + g->bitmapOffset;
+        uint16_t cw = g->xAdvance;
+        if(cw > o->w - cx) cw = (uint16_t) (o->w - cx);
+        int16_t gy0 = (int16_t) (o->base + g->yOffset);
+        for(uint16_t r = r0; r < r1; r++)
+        {
+            int16_t gy  = (int16_t) ((int16_t) (r - o->y) - gy0);
+            bool    row = (gy >= 0) && (gy < g->height);
+            for(uint16_t px = 0; px < cw; px++)
+            {
+                uint16_t X = (uint16_t) (o->x + cx + px);
+                if(X >= PANEL_W) break;
+                int16_t gx = (int16_t) (px - g->xOffset);
+                bool on = false;
+                if(row && (gx >= 0) && (gx < g->width))
+                {
+                    uint32_t bit = (uint32_t) gy * g->width + (uint32_t) gx;
+                    on = (bm[bit >> 3] & (0x80 >> (bit & 7))) != 0;
+                }
+                put(X, (uint16_t) (r - sy0), on ? o->fg : o->bg);
+            }
+        }
+        cx = (uint16_t) (cx + cw);
+    }
+    if(cx < o->w)
+        rasterFill((uint16_t) (o->x + cx), o->y, (uint16_t) (o->w - cx), o->h, o->bg, sy0, sy1);
+}
+
+/* the drawn pixels of one strip row: [a, b] when they are one run */
+static bool rowRun(uint16_t r, uint16_t *a, uint16_t *b)
+{
+    int16_t first = -1, last = -1;
+    uint16_t n = 0;
+    for(uint16_t k = 0; k < (PANEL_W + 31) / 32; k++)
+    {
+        uint32_t m = touched[r][k];
+        if(m == 0) continue;
+        if(first < 0) first = (int16_t) (k * 32 + __builtin_ctz(m));
+        last = (int16_t) (k * 32 + 31 - __builtin_clz(m));
+        n = (uint16_t) (n + __builtin_popcount(m));
+    }
+    if(first < 0) { *a = 1; *b = 0; return true; }      /* nothing: an empty run */
+    *a = (uint16_t) first;
+    *b = (uint16_t) last;
+    return n == (uint16_t) (last - first + 1);
+}
+
+static void opsFlush(void)
+{
+    if(nOps == 0) return;
+    uint16_t ymin = PANEL_H, ymax = 0;
+    for(uint16_t i = 0; i < nOps; i++)
+    {
+        if(ops[i].y < ymin) ymin = ops[i].y;
+        uint32_t e = (uint32_t) ops[i].y + ops[i].h;
+        if(e > ymax) ymax = (uint16_t) ((e > PANEL_H) ? PANEL_H : e);
+    }
+    for(uint16_t sy0 = ymin; sy0 < ymax; sy0 = (uint16_t) (sy0 + STRIP_H))
+    {
+        uint16_t sy1 = (uint16_t) (((uint32_t) sy0 + STRIP_H < ymax) ? sy0 + STRIP_H : ymax);
+        uint16_t nr  = (uint16_t) (sy1 - sy0);
+        memset(touched, 0, sizeof(touched));
+        bool any = false;
+        for(uint16_t i = 0; i < nOps; i++)
+        {
+            const op_t *o = &ops[i];
+            if((o->y >= sy1) || ((uint32_t) o->y + o->h <= sy0)) continue;
+            any = true;
+            if(o->f == NULL) rasterFill(o->x, o->y, o->w, o->h, o->fg, sy0, sy1);
+            else             rasterText(o, sy0, sy1);
+        }
+        if(!any) continue;
+
+        /* one window for the strip when every row is the same single run */
+        uint16_t a0, b0, a, b;
+        bool block = rowRun(0, &a0, &b0) && (a0 <= b0);
+        for(uint16_t r = 1; block && (r < nr); r++)
+            block = rowRun(r, &a, &b) && (a == a0) && (b == b0);
+        if(block)
+        {
+            windowRaw(a0, sy0, b0, (uint16_t) (sy1 - 1));
+            for(uint16_t r = 0; r < nr; r++)
+                for(uint16_t x = a0; x <= b0; x++) pixel(strip[r][x]);
+            continue;
+        }
+        for(uint16_t r = 0; r < nr; r++)
+        {
+            uint16_t x = 0;
+            while(x < PANEL_W)
+            {
+                if(!(touched[r][x >> 5] & (1u << (x & 31)))) { x++; continue; }
+                uint16_t e = x;
+                while((e + 1 < PANEL_W) && (touched[r][(e + 1) >> 5] & (1u << ((e + 1) & 31)))) e++;
+                windowRaw(x, (uint16_t) (sy0 + r), e, (uint16_t) (sy0 + r));
+                for(uint16_t k = x; k <= e; k++) pixel(strip[r][k]);
+                x = (uint16_t) (e + 1);
+            }
+        }
+    }
+    nOps  = 0;
+    poolN = 0;
+}
+
+/* a direct pixel stream: what was recorded goes first */
+static void window(uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+    opsFlush();
+    windowRaw(x0, y0, x1, y1);
+}
+
 static void fill(uint16_t x0, uint16_t y0, uint16_t w, uint16_t h, uint16_t c)
 {
     if((w == 0) || (h == 0)) return;
-    window(x0, y0, (uint16_t) (x0 + w - 1), (uint16_t) (y0 + h - 1));
+    if(recording)
+    {
+        if(nOps >= OPS_MAX) opsFlush();
+        op_t *o = &ops[nOps++];
+        o->f = NULL; o->x = x0; o->y = y0; o->w = w; o->h = h; o->fg = c;
+        return;
+    }
+    windowRaw(x0, y0, (uint16_t) (x0 + w - 1), (uint16_t) (y0 + h - 1));
     for(uint32_t n = (uint32_t) w * h; n > 0; n--) pixel(c);
 }
 
@@ -402,6 +600,27 @@ static uint16_t drawText(uint16_t x, uint16_t y, uint16_t maxW, uint16_t h,
 {
     if((maxW == 0) || (h == 0)) return 0;
 
+    if(recording)
+    {
+        /* recorded (see opsFlush), the width worked out now for the caller */
+        uint16_t w = 0, n = 0;
+        for(const char *p = s; (*p != '\0') && (w < maxW); p++, n++)
+        {
+            uint8_t c = (uint8_t) *p;
+            if((c < f->first) || (c > f->last)) c = ' ';
+            uint16_t cw = f->glyph[c - f->first].xAdvance;
+            w = (uint16_t) (w + ((cw > maxW - w) ? (maxW - w) : cw));
+        }
+        if((nOps >= OPS_MAX) || (poolN + n + 1u > POOL_MAX)) opsFlush();
+        op_t *o = &ops[nOps++];
+        o->f = f; o->x = x; o->y = y; o->w = maxW; o->h = h;
+        o->fg = fg; o->bg = bg; o->base = base; o->str = poolN;
+        memcpy(pool + poolN, s, n);
+        pool[poolN + n] = '\0';
+        poolN = (uint16_t) (poolN + n + 1u);
+        return w;
+    }
+
     uint16_t cx = 0;
     for(; (*s != '\0') && (cx < maxW); s++)
     {
@@ -414,7 +633,7 @@ static uint16_t drawText(uint16_t x, uint16_t y, uint16_t maxW, uint16_t h,
         if(cw > maxW - cx) cw = (uint16_t) (maxW - cx);
         int16_t gy0 = (int16_t) (base + g->yOffset);
 
-        window((uint16_t) (x + cx), y, (uint16_t) (x + cx + cw - 1), (uint16_t) (y + h - 1));
+        windowRaw((uint16_t) (x + cx), y, (uint16_t) (x + cx + cw - 1), (uint16_t) (y + h - 1));
         for(int16_t py = 0; py < (int16_t) h; py++)
         {
             int16_t gy = (int16_t) (py - gy0);
@@ -1126,7 +1345,7 @@ static void drawSarsat(bool full)
     /* the burst counters move all the time on noise: they have their own
      * line, the screen is not drawn again for them (it was, and the redraw
      * was seen sweeping the screen, 2026-12-05) */
-    uint32_t cnt = rep.nBchFail * 65537u + rep.nNoSync;
+    uint32_t cnt = rep.nBchFail * 65537u + rep.nNoSync + (rep.noSecond ? 0x80000000u : 0u);
     static uint32_t shownCnt;
     sig ^= (uint32_t) rep.nLines | ((uint32_t) rep.active << 8) | ((uint32_t) rep.noMemory << 9);
 
@@ -1234,6 +1453,9 @@ static void drawSarsat(bool full)
                          (unsigned long) (rep.nNoSync + rep.nBchFail),
                          (unsigned long) rep.nNoSync, (unsigned long) rep.nBchFail);
                 centred(176, 16, &UbuntuRegular9pt7b, 13, s, C_LABEL, C_BG);
+                /* the bit-synchronous second decoder needs its buffer */
+                centred(196, 16, &UbuntuRegular9pt7b, 13,
+                        rep.noSecond ? "2e decodeur saute : memoire" : "", C_TX, C_BG);
             }
             return;
         }
@@ -1833,6 +2055,7 @@ void display_init()
     }
     command(0x21);                          /* inversion on (IPS panel) */
     fill(0, 0, PANEL_W, PANEL_H, C_BG);
+    opsFlush();
     command(0x29);                          /* display on */
     delayMs(20);
 

@@ -120,8 +120,8 @@ SECTIONS
         _hot_end = .;
 
         /* the decoders that run from the RAM are left out here, see .data */
-        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars*) .text)
-        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars*) .text.*)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35*) .text)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35*) .text.*)
         *(.gnu.linkonce.t.*)
         /* these sections for thumb interwork? */
         *(.glue_7)
@@ -226,6 +226,19 @@ SECTIONS
         *DECODERS_dsc*(.text .text.*)
         *DECODERS_dec_marine*(.text .text.*)
         *DECODERS_dec_acars*(.text .text.*)
+        /* ISM, analysis of an FSK burst: five devices, six phases, two
+         * polarities, eight bit flips each -- 450 ms from the slow flash
+         * in software floating point, and the hiss alone starts it several
+         * times a second: the decoder was deaf most of the time
+         * (2026-12-06) */
+        *rtl433_rtl433_glue*(.text .text.*)
+        *rtl433_bitbuffer*(.text .text.*)
+        *rtl433_util*(.text .text.*)
+        *rtl433_bresser_5in1*(.text .text.*)
+        *rtl433_bresser_6in1*(.text .text.*)
+        *rtl433_bresser_7in1*(.text .text.*)
+        *rtl433_lacrosse_tx34*(.text .text.*)
+        *rtl433_lacrosse_tx35*(.text .text.*)
         . = ALIGN(4);
         _eramcode = .;
         *(.gnu.linkonce.d.*)

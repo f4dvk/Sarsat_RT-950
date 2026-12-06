@@ -7,6 +7,7 @@
 #include "protocols/DECODERS/sonde_m10.h"
 
 #include <string.h>
+#include <stdlib.h>
 #include <math.h>
 #include <stdio.h>
 #ifndef M_PI
@@ -355,7 +356,14 @@ void sonde_m10_rx_init(sonde_m10_rx_t *rx, float sample_rate_hz, int16_t *buf, i
         rx->lag[j] = (int)((M10_HEADER_CHIPS - 1 - j) * rx->sps + 0.5f);
     rx->N = rx->lag[0] + rx->L;
     if (rx->N > M10_RX_CORR_RING) rx->N = M10_RX_CORR_RING;
-    rx->thrN = (int64_t)(M10_RX_CORR_THR * 16.0f * (float)rx->N + 0.5f);
+    /* score = corr² × L² / (Σ box² × N) : 1 pour un en-tête parfait */
+    rx->normN = 16384.0f * (float)rx->N / ((float)rx->L * (float)rx->L);
+    rx->thrN  = M10_RX_CORR_THR * rx->normN;
+    rx->npos = rx->nneg = 0;
+    for (int j = 0; j < M10_HEADER_CHIPS; j++) {
+        if (M10_RAWHEADER_BITS[j]) rx->lagPos[rx->npos++] = rx->lag[j];
+        else                       rx->lagNeg[rx->nneg++] = rx->lag[j];
+    }
     /* on capture pour le débit le plus lent (9600) + marge de décalage */
     rx->need = (int)(M10_RX_MAX_SYMBOLS * (sample_rate_hz / 9600.0f)) + M10_RX_PREROLL + M10_RX_OFFSET_FWD + 4;
     if (rx->need > rx->cap) rx->need = rx->cap;
@@ -493,12 +501,158 @@ static bool m10_rx_fill_gps(const uint8_t *fr, int flen, m10_gps_t *out)
     return out->has_position;
 }
 
+/* Décisions souples (2e symbole - 1er) de n bits à partir de `start` ;
+ * renvoie la somme des |décisions| (qualité de l'alignement), -1 si le
+ * tampon ne suffit pas. */
+static int32_t m10_rx_soft(sonde_m10_rx_t *rx, float start, float sps, int nbits)
+{
+    float pos = start;
+    int32_t q = 0;
+    for (int k = 0; k < nbits; k++) {
+        int a0 = (int)(pos + 0.5f), a1 = (int)(pos + sps + 0.5f), a2 = (int)(pos + 2 * sps + 0.5f);
+        if (a0 < 0 || a2 > rx->n) return -1;
+        int32_t s1 = 0, s2 = 0;
+        for (int i = a0; i < a1; i++) s1 += rx->buf[i];
+        for (int i = a1; i < a2; i++) s2 += rx->buf[i];
+        int32_t v = (s2 - s1) >> 4;
+        if (v > 32767) v = 32767;
+        if (v < -32767) v = -32767;
+        rx->soft[k] = (int16_t)v;
+        q += (v < 0) ? -v : v;
+        pos += 2 * sps;
+    }
+    return q;
+}
+
+/* Octets de la trame depuis les décisions souples, comme m10_rx_bytes() */
+static void m10_rx_fromSoft(const sonde_m10_rx_t *rx, int nbits, uint8_t *fr)
+{
+    int prev = 0;
+    for (int k = 0; k < nbits; k++) {
+        int bit = (rx->soft[k] >= 0) ? 1 : 0;
+        int fb  = (k == 0) ? 0 : (bit == prev ? 1 : 0);
+        prev = bit;
+        if ((k & 7) == 0) fr[k >> 3] = 0;
+        fr[k >> 3] = (uint8_t)((fr[k >> 3] << 1) | fb);
+    }
+}
+
+/* Un bit Manchester k retourné change les bits de trame k et k + 1 (codage
+ * différentiel ; le bit 0 de trame est fixé à 0). */
+static void m10_flip(uint8_t *fr, int k, int nbits)
+{
+    if (k >= 1)        fr[k >> 3] ^= (uint8_t)(0x80u >> (k & 7));
+    if (k + 1 < nbits) fr[(k + 1) >> 3] ^= (uint8_t)(0x80u >> ((k + 1) & 7));
+}
+
+static bool m10_ck(const uint8_t *fr, int flen)
+{
+    uint16_t want = (uint16_t)((fr[flen - 1] << 8) | fr[flen]);
+    return sonde_m20_checksum(fr, flen - 1) == want;
+}
+
+/*
+ * Correction par la somme de contrôle (RT-950, 2026-12-06) : sur le banc
+ * simulé, près du seuil FM les en-têtes sont trouvés mais quelques bits sont
+ * faux. Sur les deux meilleurs alignements (somme des |décisions|) dont le
+ * premier octet est une longueur connue, les M10_CHASE bits les moins sûrs
+ * sont retournés seuls puis deux à deux ; une somme juste valide la trame.
+ * 2 × (12 + 66) sommes de contrôle de 100 octets au plus, seulement quand
+ * le décodage direct a échoué.
+ */
+#define M10_CHASE 12
+static bool m10_rx_chase(sonde_m10_rx_t *rx, uint8_t *fr, int *flen_out, int *off_out,
+                         int *baud_out, uint8_t *fixed)
+{
+    static const int bauds[2] = { 9615, 9600 };
+    struct { float start, sps; int32_t q; int flen, off, baud; } cand[2];
+    int nc = 0;
+    for (int b = 0; b < 2; b++) {
+        float sps = rx->fs / (float)bauds[b];
+        for (int off = -M10_RX_OFFSET_MAX; off <= M10_RX_OFFSET_FWD; off++) {
+            float start = (float)(M10_RX_PREROLL - rx->L / 2 + off);
+            if (m10_rx_soft(rx, start, sps, 8) < 0) continue;
+            m10_rx_fromSoft(rx, 8, fr);
+            int flen = fr[0];
+            if (flen != 0x64 && flen != 0x45 && flen != 0x76 && flen != 0x43) continue;
+            if (flen + 1 > M10_RX_MAX_BYTES) continue;
+            int32_t q = m10_rx_soft(rx, start, sps, (flen + 1) * 8);
+            if (q < 0) continue;
+            int slot;
+            if (nc < 2) slot = nc++;
+            else {
+                slot = (cand[0].q < cand[1].q) ? 0 : 1;      /* le moins bon des deux */
+                if (q <= cand[slot].q) continue;
+            }
+            cand[slot].start = start; cand[slot].sps = sps; cand[slot].q = q;
+            cand[slot].flen = flen; cand[slot].off = off; cand[slot].baud = bauds[b];
+        }
+    }
+    for (int c = 0; c < nc; c++) {
+        int flen = cand[c].flen, nbits = (flen + 1) * 8;
+        m10_rx_soft(rx, cand[c].start, cand[c].sps, nbits);
+        m10_rx_fromSoft(rx, nbits, fr);
+        /* les M10_CHASE décisions les plus faibles (hors bit 0) */
+        int weak[M10_CHASE]; int nw = 0;
+        for (int k = 1; k < nbits; k++) {
+            int m = rx->soft[k] < 0 ? -rx->soft[k] : rx->soft[k];
+            int pos = nw;
+            while (pos > 0) {
+                int mp = rx->soft[weak[pos - 1]] < 0 ? -rx->soft[weak[pos - 1]] : rx->soft[weak[pos - 1]];
+                if (mp <= m) break;
+                pos--;
+            }
+            if (pos >= M10_CHASE) continue;
+            if (nw < M10_CHASE) nw++;
+            for (int i = nw - 1; i > pos; i--) weak[i] = weak[i - 1];
+            weak[pos] = k;
+        }
+        for (int i = 0; i < nw; i++) {
+            m10_flip(fr, weak[i], nbits);
+            if (m10_ck(fr, flen)) { *fixed = 1; goto found; }
+            for (int j = i + 1; j < nw; j++) {
+                m10_flip(fr, weak[j], nbits);
+                if (m10_ck(fr, flen)) { *fixed = 2; goto found; }
+                m10_flip(fr, weak[j], nbits);
+            }
+            m10_flip(fr, weak[i], nbits);
+        }
+#if !defined(PLATFORM_RD55) && !defined(PLATFORM_RT950)
+        if (getenv("M10_DEBUG")) {
+            int lo = 99999; for (int k = 1; k < nbits; k++) { int m = rx->soft[k] < 0 ? -rx->soft[k] : rx->soft[k]; if (m < lo) lo = m; }
+            printf("chase: cand %d q %ld flen %02X weakest %d\n", c, (long)cand[c].q, flen, lo);
+            printf("  fr:"); for (int k = 0; k < 24; k++) printf(" %02X", fr[k]); printf("\n");
+        }
+#endif
+        continue;
+    found:
+        *flen_out = flen; *off_out = cand[c].off; *baud_out = cand[c].baud;
+        return true;
+    }
+    return false;
+}
+
 bool sonde_m10_rx_decode(sonde_m10_rx_t *rx, m10_gps_t *out)
 {
     static const int bauds[2] = { 9615, 9600 };
     uint8_t fr[M10_RX_MAX_BYTES];
     memset(out, 0, sizeof *out);
     rx->frame_len = 0;
+    /* Écrêtage à 1,5 fois l'amplitude moyenne de la capture (RT-950,
+     * 2026-12-06) : près du seuil FM, les « clics » du discriminateur
+     * (pointes brèves de grande amplitude) faussaient l'intégration de deux
+     * ou trois symboles d'affilée. Banc simulé : 8 dB C/B 8 -> 12 trames
+     * sur 12, 7 dB 2 -> 7. */
+    if (rx->n > 0) {
+        int64_t sa = 0;
+        for (int i = 0; i < rx->n; i++) sa += (rx->buf[i] < 0) ? -rx->buf[i] : rx->buf[i];
+        int32_t lim = (int32_t)((sa * 3) / (2 * (int64_t)rx->n));
+        if (lim > 0)
+            for (int i = 0; i < rx->n; i++) {
+                if (rx->buf[i] > lim)  rx->buf[i] = (int16_t)lim;
+                if (rx->buf[i] < -lim) rx->buf[i] = (int16_t)-lim;
+            }
+    }
     for (int b = 0; b < 2; b++) {
         float sps = rx->fs / (float)bauds[b];
         for (int off = -M10_RX_OFFSET_MAX; off <= M10_RX_OFFSET_FWD; off++) {
@@ -515,6 +669,18 @@ bool sonde_m10_rx_decode(sonde_m10_rx_t *rx, m10_gps_t *out)
             rx->frame_len = flen; rx->last_off = off; rx->last_baud = bauds[b];
             rx->frames_ok++;
             m10_rx_fill_gps(fr, flen, out);
+            return true;
+        }
+    }
+    {
+        int flen, off, baud;
+        uint8_t fixed = 0;
+        if (m10_rx_chase(rx, fr, &flen, &off, &baud, &fixed)) {
+            memcpy(rx->frame, fr, (size_t)(flen + 1));
+            rx->frame_len = flen; rx->last_off = off; rx->last_baud = baud;
+            rx->frames_ok++;
+            m10_rx_fill_gps(fr, flen, out);
+            out->fixed = fixed;
             return true;
         }
     }
@@ -540,26 +706,30 @@ bool sonde_m10_rx_sample(sonde_m10_rx_t *rx, int32_t sample, m10_gps_t *out)
     rx->box += s16 - rx->xr[rx->xi];
     rx->xr[rx->xi] = s16;
     if (++rx->xi >= rx->L) rx->xi = 0;
-    int32_t q = ((int32_t)s16 * s16) >> 4;
+    /* énergie du signal filtré sur un symbole (la somme glissante), pas des
+     * échantillons bruts : près du seuil FM, le souffle aigu du
+     * discriminateur dominait l'énergie brute et le score des vrais
+     * en-têtes tombait sous le seuil (banc simulé, 2026-12-06) */
+    int32_t bq = rx->box >> 3;
+    int32_t q = (bq * bq) >> 8;
     rx->sq += q - rx->sqr[rx->si];
     rx->sqr[rx->si] = q;
     if (++rx->si >= rx->N) rx->si = 0;
+    /* RT-950 (2026-12-06) : cette boucle prenait les deux tiers du décodeur
+     * (corr 64 bits, rebouclage d'indice, 32 tests) et le poste ne suivait
+     * plus. Anneau écrit en double (base + RING - retard, jamais négatif),
+     * sommes 32 bits (|box| < 2^19, 32 termes), carré et seuil en flottant. */
     rx->boxring[rx->bi] = rx->box;
-    int64_t corr = 0;
-    for (int j = 0; j < M10_HEADER_CHIPS; j++) {
-        int idx = rx->bi - rx->lag[j];
-        if (idx < 0) idx += M10_RX_CORR_RING;
-        corr += M10_RAWHEADER_BITS[j] ? rx->boxring[idx] : -rx->boxring[idx];
-    }
+    rx->boxring[rx->bi + M10_RX_CORR_RING] = rx->box;
+    const int32_t *ring = rx->boxring + rx->bi + M10_RX_CORR_RING;
+    int32_t corr = 0;
+    for (int j = 0; j < rx->npos; j++) corr += ring[-rx->lagPos[j]];
+    for (int j = 0; j < rx->nneg; j++) corr -= ring[-rx->lagNeg[j]];
     if (++rx->bi >= M10_RX_CORR_RING) rx->bi = 0;
-    /* corr² / (énergie × N) avec énergie = sq << 4. Tout en entier par
-     * échantillon (pas de division, pas de double : 80 k/s sur un S3 à
-     * 160 MHz ou un RP2040 sans FPU) ; le score flottant n'est calculé
-     * qu'au-dessus du seuil, pour situer le pic. */
-    int64_t c2 = corr * corr;
+    float c2 = (float)corr * (float)corr;
     float score = 0.0f;
-    if (rx->sq > 0 && c2 > rx->thrN * rx->sq)
-        score = (float)c2 / ((float)rx->sq * 16.0f * (float)rx->N);
+    if (rx->sq > 0 && c2 > rx->thrN * (float)rx->sq)
+        score = c2 / (rx->normN * (float)rx->sq);
     if (score > rx->max_score) rx->max_score = score;
     bool peak = rx->prevScore > 0.0f && score < rx->prevScore;
     rx->prevScore = score;

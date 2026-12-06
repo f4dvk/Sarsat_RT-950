@@ -177,16 +177,10 @@ static int burst_start(const int16_t *s, int n, int rate)
 
 /* Un essai de tranchage + decodage sur samples[0..n-1] ; meme retour que
  * sarsat_decode_window(). */
-static int decode_slice(const int16_t *samples, int n, int rate,
-                        int32_t gnum, int32_t gden, sarsat_result_t *out)
+/* Trame tranchee (bits[0..len-1], 112 ou 144) -> BCH, champs, controles ;
+ * meme retour que sarsat_decode_window(). */
+static int frame_decode(const uint8_t *bits, int len, sarsat_result_t *out)
 {
-    memset(out, 0, sizeof(*out));
-
-    uint8_t bits[SLICER_MAX_BITS];
-    int len = slicer_run(samples, n, rate, gnum, gden, bits);
-    if (len != 112 && len != 144)
-        return 0;                       /* no sync / no frame */
-
     out->frame_bits = len;
 
     char frame[145];
@@ -225,6 +219,176 @@ static int decode_slice(const int16_t *samples, int n, int rate,
     return 1;
 }
 
+static int decode_slice(const int16_t *samples, int n, int rate,
+                        int32_t gnum, int32_t gden, sarsat_result_t *out)
+{
+    memset(out, 0, sizeof(*out));
+
+    uint8_t bits[SLICER_MAX_BITS];
+    int len = slicer_run(samples, n, rate, gnum, gden, bits);
+    if (len != 112 && len != 144)
+        return 0;                       /* no sync / no frame */
+    return frame_decode(bits, len, out);
+}
+
+/*
+ * Decision synchrone (RT-950, 2026-12-06), un second decodeur sur la meme
+ * fenetre, essaye quand le trancheur echoue. Meme mesure que lui : Y1, le
+ * produit de chaque bit par le precedent (signe : bit egal ou change). Mais
+ * au lieu de deduire les bits des durees entre changements d'etat (une
+ * duree mal lue decale toute la trame : 41 a 45 bits faux sur les salves
+ * ratees, glissement au passage preambule -> synchro), les decisions sont
+ * prises a cadence fixe : 400 bit/s +-1 % (5 debits), la phase et la
+ * convention qui donnent un mot de synchro exact et la plus grande somme
+ * des |Y1| sur la trame. Sur les salves enregistrees d'une balise d'essai :
+ * toutes les salves completes decodees, contre une sur trois du premier coup
+ * par le trancheur. Tampon de travail : Y1 normalise sur 16 bits.
+ */
+static int16_t *bsWork = NULL;
+static int      bsLen  = 0;
+
+void sarsat_decoder_set_work(int16_t *buf, int len)
+{
+    bsWork = buf;
+    bsLen  = (buf != NULL) ? len : 0;
+}
+
+static int32_t bs_scale(int16_t v, int32_t num, int32_t den)
+{
+    if (num == den) return v;
+    int64_t x = (int64_t)v * num / den;
+    if (x >  32767) x =  32767;
+    if (x < -32768) x = -32768;
+    return (int32_t)x;
+}
+
+/* Y1 de chaque echantillon dans bsWork, normalise a +-32767 */
+static void bs_y1(const int16_t *s, int n, int nb, int32_t gnum, int32_t gden)
+{
+    const int M = 2 * nb;
+    const int64_t MM = (int64_t)M * M;
+    int32_t Y[2 * 120];
+    int64_t mx = 1;
+    for (int pass = 0; pass < 2; pass++) {
+        memset(Y, 0, sizeof(Y));
+        int64_t P = 0, Ysum = 0;
+        int k = 0;
+        for (int i = 0; i < n; i++) {
+            k = (k + 1) % M;
+            const int32_t old = Y[k], mid = Y[(k + nb) % M];
+            const int32_t nw  = bs_scale(s[i], gnum, gden);
+            P    += (int64_t)nw * mid - (int64_t)mid * old;
+            Ysum += (int64_t)nw - old;
+            Y[k]  = nw;
+            int64_t y1 = MM * P - (int64_t)nb * Ysum * Ysum;
+            if (pass == 0) {
+                int64_t a = (y1 < 0) ? -y1 : y1;
+                if (a > mx) mx = a;
+            } else {
+                bsWork[i] = (int16_t)((y1 * 32767) / mx);
+            }
+        }
+    }
+}
+
+/* bits 1..23 : bit egal au precedent (1) ou change (0), synchro normale et d'essai */
+static uint32_t bs_pattern(const char *sync9)
+{
+    uint8_t b[24];
+    for (int i = 0; i < 15; i++) b[i] = 1;
+    for (int i = 0; i < 9; i++)  b[15 + i] = (uint8_t)(sync9[i] - '0');
+    uint32_t p = 0;
+    for (int k = 1; k < 24; k++) p = (p << 1) | (uint32_t)(b[k] == b[k - 1]);
+    return p;
+}
+
+#define BS_MAXBITS 400
+typedef struct { int64_t q; int nbq8, ph, conv, st; } bs_cand_t;
+
+static int bs_eq(int nbq8, int ph, int conv, int n, uint8_t *eq, int16_t *mag)
+{
+    int K = 0;
+    for (int k = 0; k < BS_MAXBITS; k++) {
+        int idx = ph + (int)(((int64_t)k * nbq8) >> 8);
+        if (idx >= n) break;
+        int v = conv * bsWork[idx];
+        eq[k]  = (uint8_t)(v > 0);
+        mag[k] = (int16_t)((v < 0) ? -v : v);
+        K = k + 1;
+    }
+    return K;
+}
+
+static int bitsync_try(const int16_t *s, int n, int rate, int32_t gnum, int32_t gden,
+                       sarsat_result_t *out)
+{
+    if (bsWork == NULL || n > bsLen || n < rate) return 0;
+    const int nb = rate / 400;
+    if (nb < 12 || nb > 120) return 0;
+    bs_y1(s, n, nb, gnum, gden);
+
+    const uint32_t pn = bs_pattern("000101111"), pt = bs_pattern("011010000");
+    const uint32_t m23 = (1u << 23) - 1;
+    static const int ppm[5] = { 0, -5, 5, -10, 10 };      /* pour mille */
+    bs_cand_t c[3];
+    int nc = 0;
+    uint8_t eq[BS_MAXBITS];
+    int16_t mag[BS_MAXBITS];
+    for (int r = 0; r < 5; r++) {
+        int nbq8 = (int)(((int64_t)rate * 256 * (1000 + ppm[r])) / (400 * 1000));
+        for (int ph = 0; ph < nb; ph++) {
+            for (int conv = -1; conv <= 1; conv += 2) {
+                int K = bs_eq(nbq8, ph, conv, n, eq, mag);
+                uint32_t w = 0;
+                for (int k = 1; k < K; k++) {
+                    w = ((w << 1) | eq[k]) & m23;
+                    int st = k - 23;                     /* bit 0 de la trame */
+                    if (st < 0 || st + 112 > K) continue;
+                    if (w != pn && w != pt) continue;
+                    int len = (st + 144 <= K) ? 144 : 112;
+                    int64_t q = 0;
+                    for (int j = 1; j < len; j++) q += mag[st + j];
+                    int slot = -1;
+                    if (nc < 3) slot = nc++;
+                    else {
+                        int lo = 0;
+                        for (int i = 1; i < 3; i++) if (c[i].q < c[lo].q) lo = i;
+                        if (q > c[lo].q) slot = lo;
+                    }
+                    if (slot >= 0) {
+                        c[slot].q = q; c[slot].nbq8 = nbq8; c[slot].ph = ph;
+                        c[slot].conv = conv; c[slot].st = st;
+                    }
+                }
+            }
+        }
+    }
+    int rc = 0;
+    for (int pass = 0; pass < nc; pass++) {
+        int best = 0;
+        for (int i = 1; i < nc; i++) if (c[i].q > c[best].q) best = i;
+        bs_cand_t cb = c[best];
+        c[best].q = -1;
+        if (cb.q < 0) break;
+        int K = bs_eq(cb.nbq8, cb.ph, cb.conv, n, eq, mag);
+        uint8_t bits[SLICER_MAX_BITS];
+        bits[0] = 1;
+        int len = 144;
+        for (int k = 1; k < 144; k++) {
+            if (cb.st + k >= K) { len = 0; break; }
+            bits[k] = eq[cb.st + k] ? bits[k - 1] : (uint8_t)(1 - bits[k - 1]);
+            if (k == 24 && bits[24] == 0) { len = 112; }   /* drapeau de format : trame courte */
+            if (len == 112 && k == 111) break;
+        }
+        if (len == 0) continue;
+        memset(out, 0, sizeof(*out));
+        int r = frame_decode(bits, len, out);
+        if (r == 1) return 1;
+        if (r < 0) rc = -1;
+    }
+    return rc;
+}
+
 /* Deux essais, sans regression possible : la fenetre entiere d'abord (le
  * comportement d'origine, qui reste prioritaire), puis, faute de trame
  * valide, depuis le debut de salve (burst_start()). Le seuil du tranchage
@@ -243,13 +407,23 @@ int sarsat_decode_window(const int16_t *samples, int n, int rate,
         return 1;
 
     const int start = burst_start(samples, n, rate);
-    if (start <= 0)
-        return rc;
+    int rc2 = 0;
+    if (start > 0) {
+        rc2 = decode_slice(samples + start, n - start, rate, gain_num, gain_den, out);
+        if (rc2 == 1)
+            return 1;
+    }
 
-    int rc2 = decode_slice(samples + start, n - start, rate, gain_num, gain_den, out);
+    /* le second decodeur, a cadence fixe, sur toute la fenetre */
+    int rc3 = bitsync_try(samples, n, rate, gain_num, gain_den, out);
+    if (rc3 == 1)
+        return 1;
+
+    if (start <= 0)
+        return (rc != 0) ? decode_slice(samples, n, rate, gain_num, gain_den, out) : rc3;
     if (rc2 != 0)
-        return rc2;                     /* trame valide, ou tranchee mais BCH faux */
+        return decode_slice(samples + start, n - start, rate, gain_num, gain_den, out);
     if (rc < 0)                         /* le 1er essai etait alle plus loin : */
         return decode_slice(samples, n, rate, gain_num, gain_den, out);   /* on restitue son resultat */
-    return 0;
+    return rc3;
 }

@@ -101,6 +101,9 @@ typedef struct {
     /* burst detection */
     int      noise_rms;
     bool     noise_seeded;
+    bool     dc_seeded;     /* DC tracker started on the first sample      */
+    uint32_t dc_n;          /* samples seen by the DC tracker              */
+    uint16_t quiet_run;     /* quiet windows in a row (see sarsat_engine.c) */
     uint64_t rearm_at;      /* sample count after which decoding may retry  */
 
     /* confirmation of BCH-corrected decodes */

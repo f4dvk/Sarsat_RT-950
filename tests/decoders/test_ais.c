@@ -358,7 +358,12 @@ static int render(const burst_t *b, const chan_t *c, int16_t *out, int max)
     double rms    = b ? b->rms : 1.0;
     double sigma  = (c->snr_db >= 99) ? 0.0 : c->amp * rms / pow(10.0, c->snr_db / 20.0);
     double s_gap  = (c->hiss > 0) ? c->hiss * c->amp : sigma;
-    bool   filt   = (c->lp > 0) || (c->hp > 0);
+    /* RT950_BOARD: the audio path measured on the RT-950 (two first-order
+     * high-passes at 365 Hz, 2026-12-06), then the correction of the
+     * firmware: RT950_EQ=1 one stage (350 Hz), 2 two stages (365 Hz), each
+     * stopped under RT950_EQ_FLOOR Hz (40) */
+    bool   board  = getenv("RT950_BOARD") != NULL;
+    bool   filt   = (c->lp > 0) || (c->hp > 0) || board;
     /* with an audio path the noise goes through it too: same density */
     double k_sim  = filt ? sqrt((double) OS) : 0.0;
 
@@ -383,6 +388,23 @@ static int render(const burst_t *b, const chan_t *c, int16_t *out, int max)
             st = alpha * (st + sim[i] - prev);
             prev = sim[i];
             sim[i] = st;
+        }
+    }
+
+    if(board)
+    {
+        for(int k = 0; k < 2; k++)
+        {
+            double alpha = exp(-2.0 * PI * 365.0 / FSIM), st = 0, prev = 0;
+            for(int i = 0; i < n; i++) { st = alpha * (st + sim[i] - prev); prev = sim[i]; sim[i] = st; }
+        }
+        int    eqm = getenv("RT950_EQ") ? atoi(getenv("RT950_EQ")) : 0;
+        double flo = getenv("RT950_EQ_FLOOR") ? atof(getenv("RT950_EQ_FLOOR")) : 40.0;
+        for(int k = 0; k < eqm; k++)
+        {
+            double pole = (eqm == 1) ? 350.0 : 365.0;
+            double a = exp(-2.0 * PI * pole / FSIM), bb = exp(-2.0 * PI * flo / FSIM), y = 0, px = 0;
+            for(int i = 0; i < n; i++) { y = bb * y + sim[i] - a * px; px = sim[i]; sim[i] = y; }
         }
     }
 
@@ -549,12 +571,26 @@ static void show(const ais_msg_t *m)
 static int16_t adc_buf[MAX_ADC];
 
 /* one burst through one channel: exactly one message, every field right */
+static int n_false = 0, n_fixed_ok = 0;     /* sweep: wrong messages delivered */
 static bool one(const burst_t *b, const ais_msg_t *e, const chan_t *c, bool verbose)
 {
     rx_reset();
     rx_warm(b, c);
     int n = render(b, c, adc_buf, MAX_ADC);
     rx_feed(adc_buf, n);
+    for(int i = 0; i < ngot; i++)
+    {
+        if(diff_msg(&got[i], e, false) != 0)
+        {
+            n_false++;
+            if(getenv("SWEEP_WRONG"))
+            {
+                printf("\n    WRONG (%u fixed):\n", (unsigned) got[i].fixed);
+                (void) diff_msg(&got[i], e, true);
+            }
+        }
+        else if(got[i].fixed) n_fixed_ok++;
+    }
     if(ngot != 1)
     {
         if(verbose) printf("      %d message(s), sync %lu, crc ok %lu, bad %lu\n", ngot,
@@ -726,7 +762,8 @@ static void sweep(int argc, char **argv)
             printf(" %5d", rate(&c, trials, 1000u * (i + 1u) + j));
             fflush(stdout);
         }
-        printf("\n");
+        printf("   corrected %d, WRONG %d\n", n_fixed_ok, n_false);
+        n_false = n_fixed_ok = 0;
     }
 }
 

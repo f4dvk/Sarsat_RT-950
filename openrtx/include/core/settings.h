@@ -329,14 +329,24 @@ static inline void am_boostSet(settings_t *s, uint8_t steps)
 static inline uint8_t rt950_decGain(const settings_t *s, bool raw)
 {
     uint8_t v = s->keyfn2[3];
-    if(raw && (v >= 1) && (v <= 16)) return (uint8_t) (v - 1);
+    /* Raw tap, since 2026-12-06: fine steps of 0.5 dB (the right level sat
+     * at 1 or 2 of the 2 dB steps, with nothing in between -- user), kept
+     * as 0x40 | step. The former value + 1 (2 dB steps) is converted: its 1
+     * is step 4, its 2 step 8. */
+    if(raw && ((v & 0xF0) == 0x40)) return (uint8_t) (v & 0x0F);
+    if(raw && (v >= 1) && (v <= 16))
+    {
+        int16_t f = (int16_t) (4 * ((int16_t) v - 2) + 4);
+        return (uint8_t) ((f < 0) ? 0 : ((f > 15) ? 15 : f));
+    }
+    if(raw) return 4;
     return (s->sarsat_gain <= 15) ? s->sarsat_gain : 15;
 }
 
 static inline void rt950_decGainSet(settings_t *s, bool raw, uint8_t g)
 {
     if(g > 15) g = 15;
-    if(raw) s->keyfn2[3] = (uint8_t) (g + 1);
+    if(raw) s->keyfn2[3] = (uint8_t) (0x40 | g);
     else    s->sarsat_gain = g;
 }
 

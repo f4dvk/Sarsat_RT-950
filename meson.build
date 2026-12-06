@@ -1128,6 +1128,12 @@ rt950_fpu_files = ['openrtx/src/protocols/DECODERS/pocsag.c',
                    'openrtx/src/protocols/DECODERS/ookpulse.c',
                    'openrtx/src/protocols/DECODERS/fskburst.c',
                    'openrtx/src/protocols/DECODERS/dec_acars.c',
+                   'openrtx/src/protocols/DECODERS/rtl433/rtl433_glue.c',
+                   'openrtx/src/protocols/DECODERS/dec_sonde.c',
+                   'openrtx/src/protocols/DECODERS/sonde_demod.c',
+                   'openrtx/src/protocols/DECODERS/sonde_sync.c',
+                   'openrtx/src/protocols/DECODERS/sonde_rs41.c',
+                   'openrtx/src/protocols/DECODERS/sonde_m10.c',
                    'openrtx/src/protocols/DECODERS/sstv_decoder.cpp',
                    'openrtx/src/protocols/DECODERS/cordic.cpp']
 rt950_main_src = []

@@ -129,6 +129,7 @@ volatile uint32_t rt950_pokeReq = 0;
 volatile uint8_t  rt950_dumpReq = 0;
 /* 'T' '1' / '0': the load of the decoder printed every 5 s, or not */
 volatile uint8_t  rt950_traceOn = 0;
+static volatile uint8_t ramCheckReq = 0;
 static bool consoleCommand(char c)
 {
     static uint8_t st = 0;
@@ -161,9 +162,10 @@ static bool consoleCommand(char c)
             if((cmd == 'P') && (c == '0')) gpio_clearPin(GPIOB, 9);
             if((cmd == 'P') && (c == '1')) gpio_setPin(GPIOB, 9);
             if((cmd == 'B') && (c >= '0') && (c <= '5')) probeReq = (int8_t) (c - '0');
-            if((cmd == 'A') && (c >= '0') && (c <= '2')) adcReq = (int8_t) (c - '0');
+            if((cmd == 'A') && (c >= '0') && (c <= '4')) adcReq = (int8_t) (c - '0');
             if((cmd == 'D') && (rt950_dumpReq == 0)) rt950_dumpReq = 1;
-            if(cmd == 'T') rt950_traceOn = (c == '1') ? 1 : 0;
+            if(cmd == 'C') ramCheckReq = 1;
+            if(cmd == 'T') rt950_traceOn = ((c >= '1') && (c <= '9')) ? (uint8_t) (c - '0') : 0;   /* T2: trace, and no FSK analysis in ISM */
             return true;
     }
 }
@@ -300,22 +302,49 @@ void rd55bt_task(void)
     #endif
 
     #ifdef RT950_BOOTLOG
+    if(ramCheckReq)
+    {
+        /* bench (ESC ! C 0): the code run from the RAM against its copy in
+         * the flash -- a decoder misbehaving on the radio only (2026-12-06) */
+        extern unsigned char _ramcode asm("_ramcode");
+        extern unsigned char _eramcode asm("_eramcode");
+        extern unsigned char _data asm("_data");
+        extern unsigned char _etext asm("_etext");
+        ramCheckReq = 0;
+        const uint32_t *r = (const uint32_t *) &_ramcode;
+        const uint32_t *e = (const uint32_t *) &_eramcode;
+        const uint32_t *f = (const uint32_t *) (&_etext + (&_ramcode - &_data));
+        uint32_t bad = 0, first = 0;
+        for(; r < e; r++, f++)
+            if(*r != *f) { if(bad++ == 0) first = (uint32_t) r; }
+        rt950_log("RT950 ramcode %08lx-%08lx: %lu words differ, first at %08lx",
+                  (unsigned long) &_ramcode, (unsigned long) &_eramcode,
+                  (unsigned long) bad, (unsigned long) first);
+    }
     if(adcReq >= 0)
     {
         int8_t m = adcReq;
         adcReq = -1;
-        gpio_setMode(GPIOA, 2, (m == 1) ? INPUT_PULL_UP : ((m == 2) ? INPUT_PULL_DOWN : ANALOG));
+        /* A0..A2: PA2 analog / pull-up / pull-down; A3, A4: PA0 (VOX of
+         * the stock firmware), PA1 (battery), to look for the receive audio
+         * elsewhere (2026-12-06). dif = mean |x[n] - x[n-1]|: the hiss. */
+        uint8_t ch = (m >= 3) ? (uint8_t) (m - 3) : 2;
+        if(m < 3) gpio_setMode(GPIOA, 2, (m == 1) ? INPUT_PULL_UP : ((m == 2) ? INPUT_PULL_DOWN : ANALOG));
+        else      gpio_setMode(GPIOA, ch, ANALOG);
         sleepFor(0u, 300u);
-        uint32_t sum = 0;
-        uint16_t mn = 4095, mx = 0;
+        uint32_t sum = 0, dif = 0;
+        uint16_t mn = 4095, mx = 0, prev = 0;
         for(uint16_t i = 0; i < 2000; i++)
         {
-            uint16_t v = rt950_adc(2);
+            uint16_t v = rt950_adc(ch);
             sum += v;
+            if(i > 0) dif += (v > prev) ? (uint32_t) (v - prev) : (uint32_t) (prev - v);
+            prev = v;
             if(v < mn) mn = v;
             if(v > mx) mx = v;
         }
-        rt950_log("RT950 PA2 mode %d: mean %lu min %u max %u", m, (unsigned long) (sum / 2000u), mn, mx);
+        rt950_log("RT950 PA%u mode %d: mean %lu min %u max %u dif %lu", (unsigned) ch, m,
+                  (unsigned long) (sum / 2000u), mn, mx, (unsigned long) (dif / 1999u));
     }
     #endif
 

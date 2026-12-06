@@ -36,7 +36,12 @@ ISM, Marine, ACARS) et historique, écran de démarrage. L'image SSTV reste en
 160 × 128 agrandie à 240 × 192 (65 536 couleurs), entourée de son état. Les
 sous-menus de réglage sont ceux du RD-55, agrandis 1,5 fois.
 
-## Ce qui fonctionne (5 décembre 2026)
+Le bus de l'écran est lent (8080 piloté bit à bit) : depuis le 6 décembre, les
+tracés d'un écran sont d'abord notés puis composés par bandes de 16 lignes, et
+chaque pixel n'est envoyé qu'une fois, dans sa couleur finale. Plus de
+clignotement quand un écran se redessine (fond effacé puis texte).
+
+## Ce qui fonctionne (6 décembre 2026)
 
 Essayé sur le poste : démarrage, écran, clavier et molette, réception FM/AM,
 décodage APRS, second récepteur APRS (menu Modes → AprsVFO), réception SSTV,
@@ -54,22 +59,58 @@ registre 0x31 ; AF 7 pour l'ACARS ; registres 0x2B, 0x2F, 0x54, 0x55 du profil
 AM, porte de bruit coupée). ACARS décodé au banc sur 434,2 MHz, de −101 à
 −77 dBm ; pas encore essayé sur une vraie fréquence ACARS.
 
+Décodeurs, 6 décembre 2026 (essais au LibreSDR sur 434,2 MHz, outils
+`tools/*_libresdr.py`) :
+
+- **ISM** : la puce passe en AM (AF 7, filtre FI large, CAG figée, comme le
+  dépôt temp433 et le firmware f4hwn) et le décodeur suit l'enveloppe (liste
+  des fronts, seuil sur le pic) : télécommandes et capteurs décodés de −51 à
+  −86 dBm, là où la FSK du discriminateur ne donnait rien sur ce poste ;
+- **POCSAG** : réglage « HT » relevé dans un firmware Radtel modifié (AF 1,
+  filtre FI 0x3028, 0x2B = 0x0700) et correcteur à un étage (300 Hz, arrêté
+  sous 40 Hz) : 7 messages sur 9 contre 2 sur 9 vers −91 dBm ; messages
+  numériques vérifiés ;
+- **sondes M10 / M20** : corrélateur d'en-tête normalisé, écrêtage de la
+  capture, essai des bits les moins sûrs contre la somme de contrôle
+  (« n bit(s) corrected » sur la fiche) : environ 2,5 dB gagnés au banc ;
+- **SARSAT** : moteur de détection corrigé (le continu partait de 2048 au lieu
+  du niveau de repos 1208 : le plancher de bruit était faux et la première
+  salve bloquait la suite) et **second décodeur** synchrone au bit, essayé sur
+  toute la fenêtre quand le découpeur échoue ; décodé à −119 dBm (essai de
+  l'utilisateur). Si la mémoire manque pour le second décodeur, l'écran le dit
+  en rouge (« 2e decodeur saute : memoire ») ;
+- **AIS** : une trame refusée par le CRC est reprise en retournant les
+  décisions les moins sûres du découpeur (une, ou deux sur les comptes rendus
+  de position), acceptée seulement si le CRC et la longueur du type
+  concordent, et marquée « n bit(s) corrected ». Au banc (960 salves par
+  point) : 397 → 573 salves décodées à 8 dB de rapport signal / bruit, aucune
+  fausse trame ; sur le poste : 20/20 jusqu'au seuil FM, et à ce seuil 17/20
+  dont 5 corrigées ;
+- chaque fiche de trame décodée porte le niveau reçu (« recu −87 dBm »).
+
 Non fait : réception HF par le SI4732.
 
 ### Entrée audio du microcontrôleur
 
 Mesuré sur le poste : l'audio des puces radio arrive au microcontrôleur (PA2)
 avec un niveau de repos de 1208 points (pas le milieu d'échelle), plafonne
-vers 3100, et passe par un **filtre passe-haut de la carte vers 300 Hz** : un
-bit n'arrive pas en palier mais en impulsion à chaque transition. Le firmware
-en tient compte :
+vers 3100, et passe par un **filtre passe-haut de la carte** : sur la sortie
+AF 1, deux passe-haut du premier ordre vers 365 Hz (−3 dB vers 500 Hz) ; un
+bit n'arrive pas en palier mais en impulsion à chaque transition. Ce filtre
+est passif, sur la carte : le firmware d'usine n'a pas d'autre entrée audio
+(PA2 seule) et rien ne permet de le contourner. Le firmware en tient compte :
 
 - seuils d'alerte et d'écrêtage des écrans de niveau calés sur ces valeurs ;
-- filtre inverse (un étage, 350 Hz, arrêté sous 40 Hz) appliqué avant les
-  décodeurs SARSAT, sondes, ISM et Marine (`OpMode_Decoder.cpp`) ; POCSAG : le
-  1200 et le 2400 Bd et le FLEX reçoivent l'audio corrigé, le 512 Bd l'audio
-  brut (`dec_pocsag.c`). Validé en POCSAG aux trois débits ; pas encore sur
-  les autres modes ;
+- POCSAG : correcteur à un étage (300 Hz, arrêté sous 40 Hz) pour le 1200 et
+  le 2400 Bd et le FLEX, audio brut pour le 512 Bd (`dec_pocsag.c`) ;
+- le correcteur général à deux étages de `OpMode_Decoder.cpp` (sondes, ISM en
+  FSK, Marine) est **coupé par défaut** : la sortie brute du discriminateur
+  (AF 9) n'a pas la même réponse que AF 1, et avec lui l'AIS ne décodait plus
+  rien sur le poste (29 trames sur 30 sans). Commandes console `F0` / `F1`
+  pour l'essayer. SARSAT n'en reçoit jamais : le souffle relevé atteignait
+  les butées et les salves étaient rejetées comme écrêtées ;
+- ces corrections sont propres au RT-950 : les autres postes n'ont pas ce
+  filtre ;
 - deux réglages « Gain dec » : sortie filtrée de la puce (SARSAT, APRS, SSTV,
   ACARS) et sortie discriminateur brute (POCSAG, sondes, ISM, Marine). Vue
   niveau du décodeur (touche 5), haut / bas.
@@ -166,12 +207,26 @@ des commandes de banc (ESC `!` puis) :
 | `B0`..`B5` | sonde série du module : arrêt, 9600, 19200, 38400, 57600, 115200 bauds |
 | `Wrrvvvv` / `Rrr0000` | écrit / lit le registre `rr` de la puce radio en service (`F0`, `F1` : les deux fréquences du filtre correcteur, en Hz) |
 | `A0`..`A2` | entrée audio PA2 en analogique, tirage haut, tirage bas, puis son niveau |
-| `D0` | restitue 1,4 s de l'audio vu par le décodeur (8 bits, en hexadécimal) |
-| `T1` / `T0` | charge du décodeur affichée toutes les 5 s |
+| `A3` / `A4` | la même mesure sur PA0 (VOX du firmware d'usine) et PA1 (batterie) |
+| `D0` | restitue jusqu'à 1,4 s de l'audio vu par le décodeur (8 bits, en hexadécimal) ; bloque le décodeur ~7 s |
+| `T1` / `T0` | charge du décodeur affichée toutes les 5 s, compteurs AIS ; `T2` : de plus, pas d'analyse FSK en ISM |
+| `C0` | compare le code exécuté en RAM à sa copie en flash |
 
-`tools/pocsag_libresdr.py` émet des trames POCSAG d'essai à 512, 1200 et
-2400 Bd avec un LibreSDR ou un PlutoSDR. `tools/acars_libresdr.py` fait de même
-pour l'ACARS (porteuse AM modulée en MSK 2400 bit/s).
+Émetteurs d'essai pour LibreSDR / PlutoSDR (434,2 MHz par défaut, faible
+niveau ; ils remettent l'émetteur du SDR dans l'état trouvé) :
+
+| Outil | Trames |
+|---|---|
+| `tools/pocsag_libresdr.py` | POCSAG 512 / 1200 / 2400 Bd, texte ou numérique (`--format`) |
+| `tools/acars_libresdr.py` | ACARS (AM, MSK 2400 bit/s) |
+| `tools/ism_libresdr.py` | capteur Nexus et télécommande EV1527 (OOK) |
+| `tools/sonde_libresdr.py` | radiosondes M10 / M20, altitude = 1000 m + n° de trame |
+| `tools/sarsat_libresdr.py` | balise 406 1re génération, trame longue ; refuse 405,9–406,2 MHz |
+| `tools/ais_libresdr.py` | AIS message 1, MMSI 227000000 + n ; refuse la bande marine |
+
+Bancs hôte : `tests/decoders/test_dec` (décodeurs sur fichier .wav) et
+`tests/decoders/test_ais` (`sweep lp hp` : taux de décodage selon le rapport
+signal / bruit, `RT950_BOARD=1` pour le filtre de la carte).
 
 ## Sources
 

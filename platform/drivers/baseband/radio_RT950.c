@@ -588,12 +588,25 @@ static bool amRx(void)
            ((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS));
 }
 
+static bool ismRx(void);
+
+static bool pocsagRx(void)
+{
+    return (opMode == OPMODE_DECODER) && (config->decoder == DEC_POCSAG);
+}
+
 static uint16_t afSelect(void)
 {
     /* AM of a VFO: AF 1, as the f4hwn firmware on the BK4829 ("AM no longer
      * needs special AF setting", the demodulator is switched by 0x31 bit 0);
      * AF 7 only for ACARS, as its ACARS application does. AF 7 was used for
      * both until 2026-12-06: squeaks now and then in the AM audio (user). */
+    if(ismRx()) return 0x6742;                  /* AM detector, see ismRx() */
+    /* POCSAG: AF 1, the normal FM output, as the HTMod firmware of this radio
+     * (with 0x2B = 0x0700 and the FM RF filter, setBandwidth): at about
+     * -91 dBm 6 frames of 9 against 2 with the raw discriminator, AF 9 and
+     * the widest filter (bench, 2026-12-06) */
+    if(pocsagRx()) return 0x6142;
     if(decoderRawDiscri()) return 0x6942;
     if((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS)) return 0x6742;
     return 0x6142;
@@ -624,6 +637,20 @@ static uint16_t afSelect(void)
 #define FM_REG55     0x3040             /* stock start-up table */
 #define RT950_AM_FIX 0                  /* software AM gain steps: off */
 
+/*
+ * ISM decoder: AM detector output with the front-end gain fixed at its top
+ * step, as the temp433 application of the UV-K1 does on the same chip: the
+ * decoder reads the envelope of the on-off keyed bursts (dec_ism.c,
+ * amSample). With the FM hiss and the AGC of the chip, strong frames gave
+ * nothing: the gain dropped on the first pulse and the hiss did not come
+ * back in the gaps; a gain chosen by software from the level of register
+ * 0x67 did not work either, that reading jumps during a frame (2026-12-06).
+ */
+static bool ismRx(void)
+{
+    return (opMode == OPMODE_DECODER) && (config->decoder == DEC_ISM);
+}
+
 static void setBandwidth()
 {
     bool narrow = (opMode == OPMODE_FM) && (config->bandwidth == BW_12_5);
@@ -634,6 +661,8 @@ static void setBandwidth()
      * IF 0x7E2C, 0x3D = 0x2AAB, AFC off. */
     bool raw = decoderRawDiscri();
     if(am)       writeReg(0x43, narrow ? AM_IF_NARROW : AM_IF_WIDE);
+    else if(ismRx()) writeReg(0x43, 0x7E28);    /* widest RF filters, as temp433 */
+    else if(pocsagRx()) writeReg(0x43, 0x3028); /* FM filter, as HTMod */
     else if(raw) writeReg(0x43, 0x7E2C);
     else         writeReg(0x43, narrow ? 0x4048 : 0x3028);
     writeReg(0x3D, (raw || am) ? AM_REG3D : fmReg3D);
@@ -671,7 +700,8 @@ static void setBandwidth()
     uint16_t r2b = 0x0000;
     if(opMode == OPMODE_DECODER)
         r2b = ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
-               (config->decoder == DEC_MARINE) || (config->decoder == DEC_SARSAT)) ? 0x0700 :
+               (config->decoder == DEC_MARINE) || (config->decoder == DEC_SARSAT) ||
+               (config->decoder == DEC_POCSAG)) ? 0x0700 :
               (config->decoder == DEC_ACARS) ? 0x0300 : 0x0500;
     else if((opMode == OPMODE_FM) && (config->fmDiscri != 0))
         r2b = 0x0500;
@@ -679,10 +709,12 @@ static void setBandwidth()
         r2b = 0x0500;               /* f4hwn "STOCK" AM profile (was 0x0100) */
     writeReg(0x2B, r2b);
 
-    /* AGC, register 0x7E: frozen only when the software AM fix sets the gain */
+    /* AGC, register 0x7E: frozen when the software AM fix sets the gain,
+     * and in the ISM decoder (AM envelope, see ismRx) */
+    bool ism = ismRx();
     uint16_t r7e = readReg(0x7E);
     r7e = (uint16_t)((r7e & ~(1u << 15) & ~(7u << 12)) |
-                     (((am && RT950_AM_FIX) ? 1u : 0u) << 15) | (3u << 12));
+                     ((((am && RT950_AM_FIX) || ism) ? 1u : 0u) << 15) | (3u << 12));
     writeReg(0x7E, r7e);
     if(!am) amFixReset();
 
@@ -711,7 +743,15 @@ static void setBandwidth()
         g = (uint16_t) (g + config->amBoost);
         if(g > 15) g = 15;
     }
-    writeReg(0x48, ((opMode == OPMODE_DECODER) ? DEC_AF_BASE : 0xB3B0) | g);
+    if(decoderRawDiscri())
+    {
+        /* Raw tap: the setting moves Gain2 by 0.5 dB steps around the level
+         * that suits (former setting 1 = Gain2 35, DAC gain 1 = step 4 here;
+         * former 2 = step 8), the DAC gain stays at 1 (2026-12-06) */
+        writeReg(0x48, (uint16_t) (0xB000u | ((31u + (g & 0x0Fu)) << 4) | 1u));
+    }
+    else
+        writeReg(0x48, ((opMode == OPMODE_DECODER) ? DEC_AF_BASE : 0xB3B0) | g);
 }
 
 void radio_setOpmode(const enum opmode mode)

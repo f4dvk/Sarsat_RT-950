@@ -12,6 +12,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include "protocols/DECODERS/decoder.h"
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/pocsag.h"
@@ -70,6 +71,57 @@ static void onFlex(const flex_msg_t *m, void *user)
 static float eqA, eqB, eqPx, eqPy;         /* input equaliser, see feed() */
 #endif
 
+/*
+ * RT-950: the audio reaches the MCU through a high-pass of the board (see
+ * OpMode_Decoder.cpp): every bit change comes out as a spike. Measured on
+ * the radio (2026-12-06, a known 1200 Bd frame, least squares): two
+ * first-order high-passes in a row, both near 365 Hz (-3 dB near 500 Hz,
+ * -7.7 dB at 300 Hz, -22.6 dB at 100 Hz). The correction is their inverse,
+ * two stages, each stopped under EQ_FLOOR Hz. (Until then: one stage at
+ * 300 Hz, the other pole left as it was; 1200 Bd was the weak rate.)
+ * On the host bench: RT950_EQ=0 none, 1 the former single stage, 2 (or
+ * unset with PLATFORM_RT950) the two stages; RT950_EQ512=1 feeds the 512 Bd
+ * demodulator the corrected audio too.
+ */
+#if defined(PLATFORM_RT950) || !defined(PLATFORM_RD55)
+#define POC_EQ 1
+#else
+#define POC_EQ 0
+#endif
+#if POC_EQ
+#define EQ_POLE   365.0f
+#define EQ_FLOOR  40.0f
+static int   eqMode = 1, eq512 = 0;      /* 1 stage: the best on the simulated board (2026-12-06) */
+static float eqA, eqB, e1x, e1y, e2x, e2y;
+
+static void eqStartPoc(float rate)
+{
+    float pole = EQ_POLE, floor = EQ_FLOOR;
+    #if !defined(PLATFORM_RT950)
+    const char *m = getenv("RT950_EQ");
+    eqMode = m ? atoi(m) : 0;
+    eq512  = getenv("RT950_EQ512") ? 1 : 0;
+    if(getenv("RT950_EQ_FLOOR")) floor = (float) atof(getenv("RT950_EQ_FLOOR"));
+    if(getenv("RT950_EQ_POLE"))  pole  = (float) atof(getenv("RT950_EQ_POLE"));
+    #endif
+    if(eqMode == 1) pole = 300.0f;
+    eqA = expf(-6.2831853f * pole  / rate);
+    eqB = expf(-6.2831853f * floor / rate);
+    e1x = e1y = e2x = e2y = 0.0f;
+}
+
+static inline float eqRun(float v)
+{
+    if(eqMode == 0) return v;
+    e1y = eqB * e1y + v - eqA * e1x;
+    e1x = v;
+    if(eqMode == 1) return e1y;
+    e2y = eqB * e2y + e1y - eqA * e2x;
+    e2x = e1y;
+    return e2y;
+}
+#endif
+
 static bool start(uint32_t rate)
 {
     pg = (pocsag_t *) dec_alloc(sizeof(pocsag_t));
@@ -78,31 +130,15 @@ static bool start(uint32_t rate)
     fx = (flex_t *) dec_alloc(sizeof(flex_t));
     if(fx != NULL) flex_init(fx, (float) rate, onFlex, NULL);
     memset(&dc, 0, sizeof(dc));
-    #ifdef PLATFORM_RT950
-    /* exp(-2 pi f / rate), to the first order: the rate is 32 kHz */
-    eqA  = 1.0f - 6.2831853f * 300.0f / (float) rate;
-    eqB  = 1.0f - 6.2831853f * 40.0f  / (float) rate;
-    eqPx = 0.0f;
-    eqPy = 0.0f;
+    #if POC_EQ
+    eqStartPoc((float) rate);
     #endif
     blocks = 0;
     declog_status(fx ? "POCSAG + FLEX" : "POCSAG (no memory: FLEX)");
     return true;
 }
 
-#ifdef PLATFORM_RT950
-/*
- * RT-950: the audio reaches the MCU through a high-pass of the board (see
- * OpMode_Decoder.cpp): every bit change comes out as a spike. Its inverse
- * (one stage, 300 Hz, stopped under 40 Hz) gives the bits back for 1200 and
- * 2400 Bd and for FLEX. At 512 Bd the correction of one stage is not enough
- * for bits that long (the response of the board has a second, slower part)
- * and spoils the decoding, while the demodulator reads the spikes as they
- * are: it keeps the uncorrected audio. Checked on the radio with frames at
- * the three speeds (2026-12-05).
- */
-static float eqA = 0.0f, eqB = 0.0f, eqPx = 0.0f, eqPy = 0.0f;
-#endif
+
 
 static void feed(const int16_t *adc, size_t n)
 {
@@ -110,11 +146,10 @@ static void feed(const int16_t *adc, size_t n)
     for(size_t i = 0; i < n; i++)
     {
         float v = (float) dec_sample(&dc, adc[i]);
-        #ifdef PLATFORM_RT950
-        eqPy = eqB * eqPy + v - eqA * eqPx;
-        eqPx = v;
-        pocsag_sample2(pg, v, eqPy);
-        if(fx != NULL) flex_sample(fx, eqPy);
+        #if POC_EQ
+        float q = eqRun(v);
+        pocsag_sample2(pg, eq512 ? q : v, q);
+        if(fx != NULL) flex_sample(fx, q);
         #else
         pocsag_sample(pg, v);
         if(fx != NULL) flex_sample(fx, v);

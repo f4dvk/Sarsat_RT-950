@@ -9,7 +9,8 @@ a plusieurs debits, pour essayer le decodeur POCSAG d'un poste.
     python3 tools/pocsag_libresdr.py --debits 1200 --nombre 10
     python3 tools/pocsag_libresdr.py --frequence 439.9875 --gain -20
 
-Le texte de chaque trame porte son debit et un numero : "POCSAG 1200 Bd n 7 F4DVK".
+Le texte de chaque trame porte son debit et un numero : "POCSAG 1200 Bd n 7 F4DVK" ;
+en numerique (--format num) : "1200-0007".
 Arret : Ctrl-C (l'emetteur du SDR est alors coupe).
 
 Il faut : numpy, et les outils libiio (iio_attr, iio_writedev).
@@ -38,10 +39,19 @@ def codeword(d21):
     return (cw << 1) | (bin(cw).count("1") & 1)
 
 
-def frame_bits(ric, func, text):
+NUMERIC = "0123456789*U -)("                                      # jeu numerique POCSAG
+
+
+def frame_bits(ric, func, text, numeric=False):
     words = [codeword(((ric >> 3) << 2) | (func & 3))]             # adresse
     bits = []
-    for ch in text:
+    if numeric:
+        for ch in text:                                            # 4 bits, poids faible d'abord
+            c = NUMERIC.index(ch)
+            bits += [(c >> i) & 1 for i in range(4)]
+        while len(bits) % 20:                                      # complete par des espaces
+            bits += [(12 >> i) & 1 for i in range(4)]
+    for ch in ("" if numeric else text):
         c = ord(ch) & 0x7F
         bits += [(c >> i) & 1 for i in range(7)]                   # 7 bits, poids faible d'abord
     bits += [0] * ((-len(bits)) % 20)
@@ -89,7 +99,8 @@ def attr(uri, args, check=True):
 def tx_setup(uri, hz, gain):
     """regle l'emetteur ; rend la cadence et l'etat du filtre d'avant, pour les remettre"""
     before = (attr(uri, ["-o", "-c", "ad9361-phy", "voltage0", "sampling_frequency"], check=False),
-              attr(uri, ["-o", "-c", "ad9361-phy", "voltage0", "filter_fir_en"], check=False))
+              attr(uri, ["-o", "-c", "ad9361-phy", "voltage0", "filter_fir_en"], check=False),
+              attr(uri, ["-c", "ad9361-phy", "altvoltage1", "powerdown"], check=False))
     attr(uri, ["-c", "ad9361-phy", "altvoltage1", "frequency", str(int(hz - OFFSET))])
     # sous 2,08 M/s il faut le filtre du SDR, en emission et en reception
     attr(uri, ["-o", "-c", "ad9361-phy", "voltage0", "filter_fir_en", "1"])
@@ -103,7 +114,11 @@ def tx_setup(uri, hz, gain):
 
 
 def tx_restore(uri, before):
-    rate, fir = before
+    rate, fir = before[0], before[1]
+    # the TX oscillator as it was found: other tools (SARSAT_FGB_TX) do not
+    # switch it on themselves and stayed silent after these scripts (2026-12-06)
+    if len(before) > 2 and before[2] in ("0", "1"):
+        attr(uri, ["-c", "ad9361-phy", "altvoltage1", "powerdown", before[2]], check=False)
     if fir == "0" and rate.isdigit() and int(rate) >= 2_083_334:
         attr(uri, ["-o", "-c", "ad9361-phy", "voltage0", "sampling_frequency", rate], check=False)
         attr(uri, ["-o", "-c", "ad9361-phy", "voltage0", "filter_fir_en", "0"], check=False)
@@ -127,6 +142,8 @@ def main():
     ap.add_argument("--ric", type=int, default=1234567, help="adresse du recepteur")
     ap.add_argument("--indicatif", default="F4DVK")
     ap.add_argument("--premier", type=int, default=1, help="numero de la premiere trame")
+    ap.add_argument("--format", default="alpha", choices=("alpha", "num", "mixte"),
+                    help="texte, numerique (fonction 0, ex. 1200-0007), ou les deux en alternance")
     a = ap.parse_args()
 
     rates = [int(x) for x in a.debits.split(",")]
@@ -142,8 +159,13 @@ def main():
             t0 = time.time()
             baud = rates[n % len(rates)]
             n += 1
-            text = "POCSAG %d Bd n %d %s" % (baud, n + a.premier - 1, a.indicatif)
-            iq = modulate(frame_bits(a.ric, 3, text), baud)
+            num = (a.format == "num") or (a.format == "mixte" and (n % 2) == 0)
+            if num:
+                text = "%d-%04d" % (baud, (n + a.premier - 1) % 10000)
+                iq = modulate(frame_bits(a.ric, 0, text, numeric=True), baud)
+            else:
+                text = "POCSAG %d Bd n %d %s" % (baud, n + a.premier - 1, a.indicatif)
+                iq = modulate(frame_bits(a.ric, 3, text), baud)
             tx_power(a.uri, True)
             r = subprocess.run(["iio_writedev", "-u", a.uri, "-b", str(BLOCK),
                                 "cf-ad9361-dds-core-lpc", "voltage0", "voltage1"],

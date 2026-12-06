@@ -36,6 +36,27 @@
 void rd55_consoleLine(const char *line);    /* platform.c, polled USART1 */
 #endif
 
+/* bench trace (console command T of the RT-950; ISM_TRACE=1 on the host) */
+#if defined(PLATFORM_RT950)
+extern volatile uint8_t rt950_traceOn;
+void rt950_log(const char *fmt, ...);
+#elif defined(PLATFORM_RD55)
+#define rt950_traceOn 0
+static inline void rt950_log(const char *fmt, ...) { (void) fmt; }
+#else
+#include <stdarg.h>
+static int rt950_traceOn = -1;
+static void rt950_log(const char *fmt, ...)
+{
+    va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); printf("\n");
+}
+#endif
+
+#if defined(PLATFORM_RD55)
+#define TRACE_PULSES 9
+#else
+#define TRACE_PULSES 80
+#endif
 #define ISM_MAX_ROWS  16
 #define ISM_MAX_BITS  96
 #define ISM_PREV_ROWS 4             /* rows kept from an unconfirmed packet */
@@ -507,7 +528,30 @@ static void keepRows(const row_t *rows, int nr, bool pwm)
     prevPwm = pwm;
 }
 
+/* bench: time spent in the two packet analyses (console trace T1) */
+static uint32_t profPkMs, profPkN, profFskMs, profFskN;
+static void onPacketBody(const ook_packet_t *pk, void *user);
 static void onPacket(const ook_packet_t *pk, void *user)
+{
+    long long t0 = getTick();
+    {
+#if !defined(PLATFORM_RD55)
+        if(rt950_traceOn < 0) rt950_traceOn = (getenv("ISM_TRACE") != NULL) ? 1 : 0;
+#endif
+        if(rt950_traceOn && (pk->n >= 8))
+        {
+            char l[TRACE_PULSES * 12 + 40]; int k = snprintf(l, sizeof(l), "RT950 pk n %d scan %lu:", pk->n,
+                                          (unsigned long) ismscan_dwellFreq());
+            for(int i = 0; (i < pk->n) && (i < TRACE_PULSES); i++)
+                k += snprintf(l + k, sizeof(l) - (size_t) k, " %u/%u", pk->pulse[i], pk->gap[i]);
+            rt950_log("%s", l);
+        }
+    }
+    onPacketBody(pk, user);
+    profPkMs += (uint32_t) (getTick() - t0); profPkN++;
+}
+
+static void onPacketBody(const ook_packet_t *pk, void *user)
 {
     (void) user;
     if((pk->n < 8) || (work == NULL)) return;
@@ -754,16 +798,39 @@ static void onFskBurst(const fsk_packet_t *pk, void *user)
     if(mlo * 5 >= mhi * 3)              /* low side above 60 %: no collapse */
         return;
 
+    /* An on-off keyed frame is being received (pulses already counted):
+     * its carrier bursts open this gate too, and an analysis here -- 200 ms
+     * on the RT-950 -- loses the samples of the frame under way. A real FSK
+     * frame is one continuous carrier for the pulse detector: one pulse at
+     * most (2026-12-06, RT-950 decoding no OOK frame at all). */
+    if((ook != NULL) && (ook->pkt.n >= 2))
+        return;
+    {
+        if(rt950_traceOn == 2) return;          /* bench */
+    }
+
     /* the decode runs in the rtx thread: at most four tries per second,
      * the radio stays responsive whatever the noise does to the gate */
     static uint32_t lastTry = 0;
+#ifdef PLATFORM_RT950
+    /* RT-950: an analysis takes 200 ms (450 before it ran from the RAM) and
+     * the hiss of this radio passes the gate above more than once a second:
+     * one try every two seconds, the decoder is deaf 10 % of the time at
+     * most instead of 80 % (2026-12-06) */
+    if((nSamples - lastTry) < (rateHz * 2u))
+        return;
+#else
     if((nSamples - lastTry) < (rateHz / 4))
         return;
+#endif
     lastTry = nSamples;
 
     declog_entry_t e;
     char mic[12] = "";
-    if(!rtl433_decodeFsk(pk, &e, mic, sizeof(mic)))
+    long long pf0 = getTick();
+    bool fskOk = rtl433_decodeFsk(pk, &e, mic, sizeof(mic));
+    profFskMs += (uint32_t) (getTick() - pf0); profFskN++;
+    if(!fskOk)
     {
         nRej++;
         return;
@@ -780,6 +847,151 @@ static void onFskBurst(const fsk_packet_t *pk, void *user)
     declog_push(&e);
     nOk++;
 }
+
+/*
+ * AM envelope pulse detector (RT-950; on the host bench with ISM_AM set).
+ *
+ * The OOK detector above reads the FM discriminator hiss, which collapses
+ * under a carrier. On the RT-950 it decoded nothing above about -75 dBm:
+ * the AGC of the BK4829 drops the gain on the first pulse and the hiss does
+ * not come back in the gaps (bench 2026-12-06). As the temp433 application
+ * of the UV-K1 does (Maciekbac/temp433, same chip), the radio gives the AM
+ * detector output with the gain fixed instead (radio_RT950.c): the envelope
+ * of the bursts, silence between them. The audio input of this radio has a
+ * high-pass near 300 Hz: each carrier start shows as a spike one way, each
+ * end as a spike the other way, the level in between going back to rest.
+ * So the edges are found, not the levels: a crossing of +-T from the rest
+ * level (sum of 8 samples), re-armed past T/2, T following the noise of the
+ * silence and a quarter of the recent spikes. The edges of a packet are kept with their sign; two of the same
+ * sign in a row keep the newer (a ringing after a spike, a noise spike
+ * before the burst). At the end (30 ms without an edge) the last edge is a
+ * carrier end: with an odd count, the lone edge (before or after the burst,
+ * the one next to the longer run) is dropped. The sign of a carrier start
+ * changes with the gain and the input, it is never assumed. Durations go to
+ * onPacket() as the hiss detector gives them.
+ */
+#if defined(PLATFORM_RT950) || !defined(PLATFORM_RD55)
+#define ISM_AM_DET 1
+#define AM_N       8                    /* samples summed (167 us at 48 kHz) */
+#define AM_K       6                    /* threshold: 6 x the mean noise */
+#define AM_TMIN    (6 * AM_N)           /* and at least 6 counts per sample */
+#define AM_EDGES   (2 * OOK_MAX_PULSES)
+typedef struct
+{
+    int32_t  rest;                      /* rest level x 4096 (leaky sum)   */
+    int32_t  nz;                        /* mean |dev| in the silence x 1024 */
+    int32_t  sum;                       /* sum of the last AM_N samples */
+    int32_t  peak;                      /* recent spike height, decays ~11 ms */
+    int16_t  sm[AM_N];
+    uint8_t  si;
+    int8_t   sign;                      /* sign of the last edge */
+    bool     init, armN, armP;
+    uint16_t ne;                        /* edges of the packet */
+    uint32_t t, tLast;
+}
+amdet_t;
+
+static amdet_t  am;
+static uint16_t amRuns[AM_EDGES];       /* samples between consecutive edges */
+static bool     amOn;                   /* this detector instead of the hiss one */
+
+static uint16_t amUs(uint32_t samples)
+{
+    uint32_t us = (uint32_t) (((uint64_t) samples * 1000000u) / rateHz);
+    return (uint16_t) ((us > 65535u) ? 65535u : us);
+}
+
+static uint16_t sat16(uint32_t v)
+{
+    return (uint16_t) ((v > 65535u) ? 65535u : v);
+}
+
+static void amEnd(void)
+{
+    ook_packet_t *pk = &ook->pkt;
+    uint16_t ne   = am.ne;
+    uint16_t idx0 = 0;
+    uint32_t tail = am.t - am.tLast;
+    am.ne = 0;
+    if(ne < 2) return;
+    if(ne & 1u)
+    {
+        if(amRuns[0] > amRuns[ne - 2]) idx0 = 1;          /* lone edge before */
+        else tail += amRuns[ne - 2];                       /* lone edge after  */
+        ne--;
+    }
+    uint16_t pairs = (uint16_t) (ne / 2u);
+    for(uint16_t j = 0; j < pairs; j++)
+    {
+        uint16_t k = (uint16_t) (idx0 + 2u * j);
+        pk->pulse[j] = amUs(amRuns[k]);
+        pk->gap[j]   = (2u * j + 1u <= (uint16_t) (ne - 2u)) ? amUs(amRuns[k + 1u])
+                                                             : amUs(tail);
+    }
+    pk->n = pairs;
+    if(pk->n >= 8) onPacket(pk, NULL);
+    pk->n = 0;
+}
+
+static void amSample(int16_t raw)
+{
+    am.t++;
+    if(!am.init)
+    {
+        am.init = true;
+        am.rest = (int32_t) raw << 12;
+        for(int i = 0; i < AM_N; i++) am.sm[i] = raw;
+        am.sum  = AM_N * (int32_t) raw;
+        am.nz   = (AM_N * 2) << 10;
+        am.armN = am.armP = true;
+    }
+    am.sum += raw - am.sm[am.si];
+    am.sm[am.si] = raw;
+    am.si = (uint8_t) ((am.si + 1u) % AM_N);
+    /* leaky sums, not x += (y - x) >> n: that one rounds every step the
+     * same way and drifts by several counts (the threshold fell to its
+     * minimum and the noise made edges, host bench 2026-12-06) */
+    am.rest += raw - (am.rest >> 12);
+    int32_t dev = am.sum - AM_N * (am.rest >> 12);
+    int32_t mag = (dev < 0) ? -dev : dev;
+    if(am.ne == 0) am.nz += mag - (am.nz >> 10);
+    int32_t T = (AM_K * am.nz) >> 10;
+    if(T < AM_TMIN) T = AM_TMIN;
+    /* and a quarter of the recent spikes: on a strong signal the level goes
+     * a little past the rest after each spike, which the noise threshold
+     * took for an edge and the pulses and gaps swapped roles in the middle
+     * of a frame (bench, -51 dBm, 2026-12-06) */
+    am.peak -= am.peak >> 9;
+    if(mag > am.peak) am.peak = mag;
+    if(T < am.peak / 4) T = am.peak / 4;
+
+    if(dev > -T / 2) am.armN = true;
+    if(dev <  T / 2) am.armP = true;
+    int8_t ev = 0;
+    if(am.armN && (dev < -T)) { am.armN = false; ev = -1; }
+    if(am.armP && (dev >  T)) { am.armP = false; ev = 1; }
+
+    if(ev != 0)
+    {
+        if((am.ne > 0) && (ev == am.sign))
+        {
+            /* same sign again: the newer edge */
+            if(am.ne >= 2) amRuns[am.ne - 2] = sat16((uint32_t) amRuns[am.ne - 2] + (am.t - am.tLast));
+            am.tLast = am.t;
+        }
+        else
+        {
+            if(am.ne >= AM_EDGES - 1u) amEnd();
+            if(am.ne > 0) amRuns[am.ne - 1] = sat16(am.t - am.tLast);
+            am.ne++;
+            am.sign  = ev;
+            am.tLast = am.t;
+        }
+    }
+    /* 30 ms without an edge: the packet is over */
+    if((am.ne > 0) && ((am.t - am.tLast) > (rateHz * 3u) / 100u)) amEnd();
+}
+#endif
 
 static bool start(uint32_t rate)
 {
@@ -798,6 +1010,14 @@ static bool start(uint32_t rate)
     memset(&dc, 0, sizeof(dc));
     blocks = packets = nOk = nRej = 0;
     rateHz = rate;
+#if defined(PLATFORM_RT950)
+    amOn = true;
+#elif !defined(PLATFORM_RD55)
+    amOn = (getenv("ISM_AM") != NULL);
+#endif
+#ifdef ISM_AM_DET
+    memset(&am, 0, sizeof(am));
+#endif
     nSamples = prevAt = 0;
     nPrev = 0;
     declog_status("listening OOK");
@@ -807,6 +1027,19 @@ static bool start(uint32_t rate)
 static void feed(const int16_t *adc, size_t n)
 {
     if(ook == NULL) return;
+#ifdef ISM_AM_DET
+    if(amOn)
+    {
+        /* AM: no FSK analysis, the AM detector does not see a frequency
+         * shift (Bresser and LaCrosse FSK sensors are lost on this radio) */
+        for(size_t i = 0; i < n; i++)
+        {
+            nSamples++;
+            amSample(adc[i]);
+        }
+    }
+    else
+#endif
     for(size_t i = 0; i < n; i++)
     {
         nSamples++;
@@ -820,10 +1053,24 @@ static void feed(const int16_t *adc, size_t n)
         fsk_sample(fsk, (float) adc[i]);
     }
 
+    {
+        if(rt950_traceOn && ((blocks % 100) == 99))
+        {
+            rt950_log("RT950 ism: ook %lu analyses %lu ms, fsk %lu analyses %lu ms, ok %lu rej %lu",
+                      (unsigned long) profPkN, (unsigned long) profPkMs,
+                      (unsigned long) profFskN, (unsigned long) profFskMs,
+                      (unsigned long) nOk, (unsigned long) nRej);
+            profPkN = profPkMs = profFskN = profFskMs = 0;
+        }
+    }
     if((++blocks % 10) == 0)
     {
         char s[48];
-        snprintf(s, sizeof(s), "%s %lu ok %lu rej", ook_carrier(ook) ? "CARRIER" : "listen",
+        bool carrier = ook_carrier(ook);
+#ifdef ISM_AM_DET
+        if(amOn) carrier = (am.ne > 0);
+#endif
+        snprintf(s, sizeof(s), "%s %lu ok %lu rej", carrier ? "CARRIER" : "listen",
                  (unsigned long) nOk, (unsigned long) nRej);
         declog_status(s);
     }

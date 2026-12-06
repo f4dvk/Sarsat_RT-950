@@ -21,6 +21,7 @@ static pthread_mutex_t  reportMutex = PTHREAD_MUTEX_INITIALIZER;
 static sarsat_report_t  report;
 static sarsat_engine_t *engine    = NULL;
 static int16_t         *engineBuf = NULL;
+static int16_t         *workBuf   = NULL;   /* bit-synchronous decoder (sarsat_decoder.c) */
 
 void sarsat_getReport(sarsat_report_t *out)
 {
@@ -105,6 +106,8 @@ static void stop(void)
 {
     dec_free(engine);    engine    = NULL;
     dec_free(engineBuf); engineBuf = NULL;
+    sarsat_decoder_set_work(NULL, 0);
+    dec_free(workBuf);   workBuf   = NULL;
     pthread_mutex_lock(&reportMutex);
     report.active = false;
     pthread_mutex_unlock(&reportMutex);
@@ -115,6 +118,8 @@ static bool start(uint32_t rate)
     const int blen = SARSAT_ENGINE_BUF_SAMPLES(rate);
     engine    = (sarsat_engine_t *) dec_alloc(sizeof(sarsat_engine_t));
     engineBuf = (int16_t *) dec_alloc(blen * sizeof(int16_t));
+    workBuf   = (int16_t *) dec_alloc(blen * sizeof(int16_t));    /* optional */
+    sarsat_decoder_set_work(workBuf, (workBuf != NULL) ? blen : 0);
 
     pthread_mutex_lock(&reportMutex);
     memset(&report, 0, sizeof(report));
@@ -131,7 +136,8 @@ static bool start(uint32_t rate)
 
     sarsat_engine_init(engine, engineBuf, blen, (int) rate);
     pthread_mutex_lock(&reportMutex);
-    report.active = true;
+    report.active   = true;
+    report.noSecond = (workBuf == NULL);
     pthread_mutex_unlock(&reportMutex);
     return true;
 }

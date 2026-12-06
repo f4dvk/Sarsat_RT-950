@@ -210,6 +210,12 @@ static void drawTextView(const sarsat_report_t *rep, ui_state_t *ui_state)
                       (unsigned long) (rep->nNoSync + rep->nBchFail),
                       (unsigned long) rep->nNoSync, (unsigned long) rep->nBchFail);
         }
+        if(rep->noSecond)
+        {
+            p.y += ROW_H + 4;
+            gfx_print(p, FONT_SIZE_6PT, TEXT_ALIGN_CENTER, color_red,
+                      "2e decodeur saute : memoire");
+        }
         drawHint("5:niveau #:freq EXIT");
         return;
     }

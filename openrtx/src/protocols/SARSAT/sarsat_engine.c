@@ -60,8 +60,18 @@ bool sarsat_engine_feed(sarsat_engine_t *e, const int16_t *raw, int n)
     for (int i = 0; i < n; i++) {
         int r = raw[i] & 0x0FFF;
 
-        /* slow DC tracker (~2 s at 16 kHz), as on the RP2040 */
-        e->dc_acc += (((long)r << 8) - e->dc_acc) >> 15;
+        /* the DC tracker starts on the first sample, then converges fast
+         * (below): on the RT-950 the input rests at 1208, and while the ~3 s
+         * tracker climbed down from 2048 the hiss floor was learnt with the
+         * error in it (6000 instead of 2200, 2026-12-06), every window then
+         * looked quiet: hiss sliced as bursts, the floor never tracked again */
+        if (!e->dc_seeded) { e->dc_acc = (long)r << 8; e->dc_seeded = true; }
+
+        /* slow DC tracker (~2 s at 16 kHz), as on the RP2040; fast (~20 ms)
+         * for the first half second, a single sample of hiss being no
+         * start value */
+        e->dc_acc += (((long)r << 8) - e->dc_acc) >> ((e->dc_n < (uint32_t)e->rate / 2) ? 8 : 15);
+        if (e->dc_n < 0xFFFFFFFFu) e->dc_n++;
         long dc = e->dc_acc >> 8;
 
         long s = ((long)r - dc) << e->gain_shift;
@@ -158,8 +168,29 @@ enum sarsat_event sarsat_engine_process(sarsat_engine_t *e)
      * well below the tracked no-carrier hiss floor (6-12 dB). Detect it
      * relative to that floor so the absolute AF gain does not matter. */
     bool quieted  = quiet_pct < CFG_BURST_QUIET_PCT;
+    /* the absolute peak arms decoding only where there is no hiss to judge
+     * the quieting by (audio muted between bursts): with the hiss always
+     * there (RT-950 decoders), its peaks passed it in every window and the
+     * hiss was sliced all the time (2026-12-06) */
+    /* the absolute peak now also wants the window somewhat quieter than the
+     * floor (a burst window: 20-75 %, hiss alone: 95-105 %) */
+    bool no_hiss  = e->noise_rms < CFG_BURST_PEAK_ON / 6;
+    bool calmer   = quiet_pct < 85;
     bool is_burst = e->lvl.clip_pct == 0 && e->lvl.rms <= CFG_DECODE_MAX_RMS &&
-                    (quieted || e->lvl.peak >= CFG_BURST_PEAK_ON);
+                    (quieted || ((no_hiss || calmer) && e->lvl.peak >= CFG_BURST_PEAK_ON));
+
+    /* A burst lasts 520 ms: quiet for much longer (3 s of windows) means the
+     * floor is wrong (learnt too high, or the AF gain was lowered): it then
+     * follows the level down. A carrier held that long is not a beacon. */
+    if (quieted) { if (e->quiet_run < 0xFFFF) e->quiet_run++; }
+    else         e->quiet_run = 0;
+    if (e->quiet_run * (uint32_t)SARSAT_ENGINE_HOP_MS > 3000u)
+        e->noise_rms += (e->lvl.rms - e->noise_rms) >> 2;
+    /* and up as soon as the level is above it, burst candidate or not: a
+     * floor learnt on a quiet window (a burst at start-up) left every hiss
+     * window above it, all taken as bursts, the floor never updated */
+    if (e->lvl.rms > e->noise_rms)
+        e->noise_rms += (e->lvl.rms - e->noise_rms) >> 3;
 
     if (!is_burst) {
         /* hiss / dead air: track the floor (~8 s time constant at 4 Hz) */
