@@ -58,6 +58,7 @@ typedef struct
     uint16_t restart, rstLeft;
     uint16_t mcuW, mcuH;        /* MCUs across and down                 */
     uint16_t mcuY;              /* next row of MCUs                     */
+    uint16_t mcuX;              /* next MCU of that row (strip begun)   */
 }
 jpgd_t;
 
@@ -78,8 +79,16 @@ uint32_t jpgd_stripBytes(const jpgd_t *d);      /* y, cb and cr together        
 
 /* Decodes the next strip: y is jpgd_yStride() x jpgd_stripRows(), cb and cr
  * are jpgd_cStride() x jpgd_cRows() (not written for a grey picture).
- * 0 done, 1 no strip left, negative on an error in the file. */
+ * 0 done, 1 no strip left, negative on an error in the file. A strip begun
+ * by jpgd_stripPart() is finished. */
 int jpgd_strip(jpgd_t *d, uint8_t *y, uint8_t *cb, uint8_t *cr);
+
+/* The same, at most maxMcu MCUs of it: 2 when the strip is not finished yet
+ * (the next call goes on with it, in the same buffers), 0 when it is. A
+ * whole strip at once took up to 180 ms on the RT-950, where the SSTV
+ * transmitter has 75 ms for an audio block: decoded ahead in parts, it fits
+ * between two blocks (2026-12-07). */
+int jpgd_stripPart(jpgd_t *d, uint8_t *y, uint8_t *cb, uint8_t *cr, uint16_t maxMcu);
 
 #ifdef __cplusplus
 }

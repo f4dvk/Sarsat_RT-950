@@ -2279,19 +2279,47 @@ static void sstvTxDraw(uint8_t mode, bool view)
      */
     uint16_t from, to;
     bool     dark;
+    /*
+     * A JPEG picture is not decoded here while it goes out: the transmitter
+     * decodes the same file from the same external flash (software SPI under
+     * one lock), and the two at once left it late -- lines in the picture
+     * received, on several decoders (RT-950, 2026-12-07). The rows shown are
+     * the ones the transmitter made (OpMode_FM keeps the last few); the
+     * built-in picture costs nothing to draw.
+     */
+    static bool jpegTx = false;
     if(!sstvShown)
     {
         gfx_clearScreen();
-        sstvimg_open(&img, state.settings.callsign, state.settings.sstv_noband == 0,
-                     mem, sizeof(mem), SSTV_W / 2);
+        uint8_t fmt = 0;
+        jpegTx = !view && sstvimg_stored(&fmt, NULL) && (fmt == SSTVIMG_FMT_JPEG);
+        if(!jpegTx)
+            sstvimg_open(&img, state.settings.callsign, state.settings.sstv_noband == 0,
+                         mem, sizeof(mem), SSTV_W / 2);
         from = 0; to = shown; dark = !view && (img.jpg == NULL);
         if(!view && (img.jpg != NULL)) to = sent;
+        if(jpegTx) { to = 0; dark = false; }
         sstvShown = true;
         sstvDone  = 0;
     }
     else
     {
         from = sstvDone; to = sent; dark = false;
+    }
+    uint16_t jpegDone = sstvDone;
+    if(jpegTx)
+    {
+        /* the rows made since the last frame; one the transmitter no longer
+         * has (the screen fell behind) stays dark */
+        extern bool sstvsend_previewRow(uint16_t sy, uint16_t rows, uint16_t *out);
+        for(; jpegDone < sent; jpegDone++)
+        {
+            if(sstvsend_previewRow(jpegDone, rows, out))
+                gfx_drawRow565((int16_t) (jpegDone + first), out, cols);
+            else if(jpegDone + 2 >= sent)
+                break;                      /* not made yet: next frame */
+        }
+        to = from;                          /* nothing decoded */
     }
 
     for(uint8_t pass = 0; pass < 2; pass++)
@@ -2311,7 +2339,7 @@ static void sstvTxDraw(uint8_t mode, bool view)
         /* first frame: the dark picture, then what is already sent */
         from = 0; to = sent; dark = false;
     }
-    sstvDone = sent;
+    sstvDone = jpegTx ? jpegDone : sent;
 
     if(view) return;                    /* the picture alone */
 

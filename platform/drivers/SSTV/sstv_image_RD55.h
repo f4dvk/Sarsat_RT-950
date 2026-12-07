@@ -44,14 +44,26 @@ typedef struct
     uint8_t  buf[32];               /* bytes read ahead from the flash    */
     jpgd_t  *jpg;                   /* JPEG picture, NULL: the logo one   */
     uint8_t *strip;                 /* rows decoded: y, cb, cr            */
+    uint8_t *ahead;                 /* the next strip, decoded ahead in
+                                     * parts while the rows come from
+                                     * `strip`; NULL without the memory   */
     uint32_t jpgLen;
     uint8_t  scale;
     int16_t  stripAt;               /* strip in memory, -1: none yet      */
+    int16_t  aheadAt;               /* strip complete in `ahead`, or -1   */
     bool     jpgBad;                /* the file could not be decoded      */
 }
 sstvimg_t;
 
+/* Memory of the transmitter: one strip of a 640-point picture, or two of a
+ * 320-point one -- the next strip is then decoded during the lines of the
+ * one in use, not in the time of a single line (blocks late, stripes on
+ * the picture sent, 2026-12-07). The RT-950 has the arena for two at 640. */
+#ifdef PLATFORM_RT950
+#define SSTVIMG_MEM_TX   (sizeof(jpgd_t) + 30720)
+#else
 #define SSTVIMG_MEM_TX   (sizeof(jpgd_t) + 15360)
+#endif
 #define SSTVIMG_MEM_VIEW (sizeof(jpgd_t) + 1920)       /* pictures 320 or 640 points wide */
 
 /* Opens a reading: text of the band (callsign, copied) and whether the band

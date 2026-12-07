@@ -408,6 +408,62 @@ extern "C" int16_t sstvsend_lostMs(void)
     return sstvLost;
 }
 
+/*
+ * The rows sent, for the screen: the transmitter keeps the last few rows it
+ * made, 160 points across in RGB565, and the screen shows them as they go
+ * out. The screen decoding the JPEG a second time during the transmission
+ * left the transmitter late (stripes on the picture received); without it
+ * it showed a plain band (user, 2026-12-07). In the decoder arena, with the
+ * rest of the transmission.
+ */
+#define SSTV_PV_W 160
+#define SSTV_PV_N 4
+typedef struct
+{
+    uint16_t h;                         /* rows of the picture sent       */
+    uint32_t seq;
+    uint32_t at[SSTV_PV_N];             /* 0: empty                       */
+    uint16_t y[SSTV_PV_N];              /* row of the picture             */
+    uint16_t px[SSTV_PV_N][SSTV_PV_W];
+}
+sstvPv_t;
+static sstvPv_t *volatile sstvPv = NULL;
+
+static void sstvTxRow(uint16_t y, uint16_t w, uint16_t h, uint8_t *r, uint8_t *g, uint8_t *b)
+{
+    sstvimg_row(y, w, h, r, g, b);
+    sstvPv_t *p = sstvPv;
+    if((p == NULL) || (w < SSTV_PV_W)) return;
+    uint8_t  i    = (uint8_t) (p->seq % SSTV_PV_N);
+    uint16_t step = (uint16_t) (w / SSTV_PV_W);
+    p->at[i] = 0;                       /* being written */
+    for(uint16_t x = 0; x < SSTV_PV_W; x++)
+    {
+        uint16_t k = (uint16_t) (x * step);
+        p->px[i][x] = (uint16_t) (((r[k] >> 3) << 11) | ((g[k] >> 2) << 5) | (b[k] >> 3));
+    }
+    p->y[i]  = y;
+    p->h     = h;
+    p->seq++;
+    p->at[i] = p->seq;
+}
+
+/* screen row sy of `rows` (the picture shown 160 points across): true with
+ * its points when the transmitter has made it and still has it */
+extern "C" bool sstvsend_previewRow(uint16_t sy, uint16_t rows, uint16_t *out)
+{
+    sstvPv_t *p = sstvPv;
+    if((p == NULL) || (p->h == 0) || (rows == 0)) return false;
+    for(uint8_t i = 0; i < SSTV_PV_N; i++)
+    {
+        uint32_t at = p->at[i];
+        if((at == 0) || (((uint32_t) p->y[i] * rows) / p->h != sy)) continue;
+        memcpy(out, p->px[i], sizeof(p->px[i]));
+        return p->at[i] == at;          /* not rewritten meanwhile */
+    }
+    return false;
+}
+
 bool OpMode_FM::startSstvTx(rtxStatus_t *const status)
 {
     if(!openAprsTx(status)) return false;
@@ -441,7 +497,9 @@ bool OpMode_FM::startSstvTx(rtxStatus_t *const status)
     sstvtx_size(sstvMode, &picW, &picH);
     sstvimg_begin(state.settings.callsign, state.settings.sstv_noband == 0,
                   (imgMem != 0) ? (void *) (work + SSTV_WORK_BYTES) : NULL, imgMem, picW);
-    sstvtx_begin(sstv, sstvMode, SSTV_RATE, TONE_KEY_AMP, sstvimg_row, work);
+    sstvPv = (sstvPv_t *) dec_alloc(sizeof(sstvPv_t));     /* may not fit: no rows shown */
+    if(sstvPv != NULL) memset(sstvPv, 0, sizeof(sstvPv_t));
+    sstvtx_begin(sstv, sstvMode, SSTV_RATE, TONE_KEY_AMP, sstvTxRow, work);
     sstv->pf = sstvimg_prefetchRow;     /* JPEG decoded ahead in the idle steps */
 
     // the first two blocks ready before the carrier
@@ -536,6 +594,12 @@ void OpMode_FM::stepSstvTx(rtxStatus_t *const status)
         }
         sstvPct = sstvtx_percent(sstv);
         if(n < (int) SSTV_HALF) aprsTxTail = 1;      // this block, then stop
+        // the JPEG ahead now, in what is left of the block being played: the
+        // wait below took all of it, the idle branch above hardly ever ran,
+        // and the strips were decoded whole inside the fills -- 23 late
+        // blocks, stripes (2026-12-07). One part per block: fill + part
+        // stays under 55 ms of the 75 (console bench J).
+        else (void) sstvtx_prefetch(sstv);
     }
     else
     {
@@ -555,6 +619,9 @@ void OpMode_FM::endSstvTx(rtxStatus_t *const status, uint8_t result)
     // the stream first: its interrupt reads the buffer
     if(aprsTxId >= 0) audioStream_terminate(aprsTxId);
     aprsTxId = -1;
+    sstvPv_t *pv = sstvPv;
+    sstvPv = NULL;
+    dec_free(pv);
     dec_free(sstv);
     sstv     = NULL;
     sstvOn   = false;

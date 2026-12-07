@@ -418,6 +418,7 @@ des commandes de banc (ESC `!` puis) :
 | `T1` / `T0` | charge du décodeur affichée toutes les 5 s, compteurs AIS ; `T2` : de plus, pas d'analyse FSK en ISM |
 | `C0` | compare le groupe chargé dans la zone de code en RAM à sa copie en flash |
 | `M0` | mémoire des décodeurs (arène, pic, blocs) et du tas ; trames du journal du décodeur en cours, salves SARSAT |
+| `J0`..`J4` | émission SSTV sans l'émetteur, mode 0..4 (Scottie 1, Martin 1, PD90, PD120, Robot 36) : temps de fabrication des blocs de 75 ms et du décodage JPEG anticipé, blocs qui dépasseraient (traits sur l'image) ; bloque le fil du poste le temps du calcul |
 | `Hovvvvv` | SI4732 par son fil : `o` = 0 arrêt, 1 FM, 2 AM, 3 LSB, 4 USB (`vvvvv` = kHz en hexadécimal), 5 volume, 6 BFO, 7 filtre, 8 recherche (1 haut, 0 bas), 9 accord ; répond niveau, SNR, écart de fréquence, état du patch. Ne pas s'en servir avec l'écran HF ouvert (il reprend la main) |
 | `Kpppnvv` | broche `n` (hex) du port `pp` (0A..0E) en sortie, `vv` = 00 / 01 |
 | `G0` / `G1` | PB8 bas (micro du poste) / haut ; `G2` / `G3` : ampli allumé et haut-parleur interne / éteint |

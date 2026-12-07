@@ -199,6 +199,7 @@ static int jpgRead(void *ctx, uint32_t off, uint8_t *buf, uint32_t len)
 static bool jpgStart(sstvimg_t *c)
 {
     c->stripAt = -1;
+    c->aheadAt = -1;
     return jpgd_open(c->jpg, jpgRead, NULL, c->jpgLen, c->scale, SSTV_WMAX, SSTV_HMAX) == 0;
 }
 
@@ -221,10 +222,14 @@ static int16_t jpgWant(sstvimg_t *c, uint16_t y, uint16_t w, uint16_t h)
     return (int16_t) (sy / jpgd_stripRows(d));
 }
 
-/* decode ahead, at most one strip, toward output row y: the idle moments of
- * the transmission pay the JPEG cost so the fill of the next line does not
- * come late (a late audio block is dropped = a stripe on the picture sent,
- * user 2026-12-05). True while strips remain for that row. */
+/* decode ahead toward output row y, SSTVIMG_PF_MCU MCUs of a strip at a time:
+ * the idle moments of the transmission pay the JPEG cost so the fill of the
+ * next line does not come late (a late audio block is dropped = a stripe on
+ * the picture sent, user 2026-12-05). A whole strip in one go took up to
+ * 180 ms on the RT-950 -- over the 75 ms of a block, stripes again
+ * (2026-12-07). True while there is more to decode for that row. */
+#define SSTVIMG_PF_MCU 4
+
 bool sstvimg_prefetchRow(uint16_t y, uint16_t w, uint16_t h)
 {
     sstvimg_t *c = &txImg;
@@ -232,6 +237,39 @@ bool sstvimg_prefetchRow(uint16_t y, uint16_t w, uint16_t h)
     if((w != SSTV_W / 2) && (w != SSTV_W) && (w != SSTV_WMAX)) return false;
 
     int16_t want = jpgWant(c, y, w, h);
+
+    if(c->ahead != NULL)
+    {
+        /* two buffers: the strip after the one in use is decoded into
+         * `ahead` a few MCUs at a time; it takes over once the rows asked
+         * have gone past the one in use */
+        if((c->aheadAt == c->stripAt + 1) && (c->stripAt < want))
+        {
+            uint8_t *t = c->strip;
+            c->strip   = c->ahead;
+            c->ahead   = t;
+            c->stripAt = c->aheadAt;
+            c->aheadAt = -1;
+        }
+        if((c->aheadAt != c->stripAt + 1) && (c->jpg->mcuY < c->jpg->mcuH))
+        {
+            uint16_t rows = jpgd_stripRows(c->jpg);
+            uint16_t ys   = jpgd_yStride(c->jpg), cs = jpgd_cStride(c->jpg);
+            uint8_t *yp   = c->ahead;
+            uint8_t *bp   = yp + (uint32_t) ys * rows;
+            uint8_t *rp   = bp + (uint32_t) cs * jpgd_cRows(c->jpg);
+            int r = jpgd_stripPart(c->jpg, yp, bp, rp, SSTVIMG_PF_MCU);
+            if(r == 2) return true;
+            if(r != 0)
+            {
+                c->jpgBad = true;
+                return false;
+            }
+            c->aheadAt = (int16_t) (c->stripAt + 1);
+        }
+        return (c->stripAt < want);
+    }
+
     if(c->stripAt >= want) return false;
 
     uint16_t rows = jpgd_stripRows(c->jpg);
@@ -239,7 +277,9 @@ bool sstvimg_prefetchRow(uint16_t y, uint16_t w, uint16_t h)
     uint8_t *yp   = c->strip;
     uint8_t *bp   = yp + (uint32_t) ys * rows;
     uint8_t *rp   = bp + (uint32_t) cs * jpgd_cRows(c->jpg);
-    if(jpgd_strip(c->jpg, yp, bp, rp) != 0)
+    int r = jpgd_stripPart(c->jpg, yp, bp, rp, SSTVIMG_PF_MCU);
+    if(r == 2) return true;         /* the rest of the strip at the next call */
+    if(r != 0)
     {
         c->jpgBad = true;           /* jpgRow will start again from the top */
         return false;
@@ -265,12 +305,34 @@ static void jpgRow(sstvimg_t *c, uint16_t y, uint16_t w, uint16_t h,
 
     uint16_t rows = jpgd_stripRows(d);
     int16_t  want = (int16_t) (sy / rows);
-    if(c->jpgBad || (want < c->stripAt))
+    /* a strip begun ahead has written over the start of the one in the
+     * buffer: that one is gone (the transmitter only asks forward) */
+    bool partWant = (c->ahead == NULL) && (want == c->stripAt) && (d->mcuX != 0);
+    if(c->jpgBad || (want < c->stripAt) || partWant)
     {
         // going back, or a first error: again from the top of the file
         c->jpgBad = !jpgStart(c);
     }
     uint16_t ys = jpgd_yStride(d), cs = jpgd_cStride(d);
+    if(c->ahead != NULL)
+    {
+        /* two buffers: the strip ahead, finished here if it is not yet */
+        while(!c->jpgBad && (c->stripAt < want))
+        {
+            if(c->aheadAt != c->stripAt + 1)
+            {
+                uint8_t *ay = c->ahead, *ab = ay + (uint32_t) ys * rows;
+                uint8_t *ar = ab + (uint32_t) cs * jpgd_cRows(d);
+                if(jpgd_strip(d, ay, ab, ar) != 0) { c->jpgBad = true; break; }
+                c->aheadAt = (int16_t) (c->stripAt + 1);
+            }
+            uint8_t *t = c->strip;
+            c->strip   = c->ahead;
+            c->ahead   = t;
+            c->stripAt = c->aheadAt;
+            c->aheadAt = -1;
+        }
+    }
     uint8_t *yp = c->strip, *bp = yp + (uint32_t) ys * rows, *rp = bp + (uint32_t) cs * jpgd_cRows(d);
     while(!c->jpgBad && (c->stripAt < want))
     {
@@ -333,6 +395,8 @@ void sstvimg_open(sstvimg_t *c, const char *t, bool band, void *mem, uint32_t me
     c->logoLen = c->flash ? (uint16_t) flashLen : (uint16_t) sizeof(sstvLogo);
     c->bufLen  = 0;
     c->jpg     = NULL;
+    c->ahead   = NULL;
+    c->aheadAt = -1;
     c->jpgBad  = false;
 
     // a JPEG picture, when there is one and the memory to decode it
@@ -354,6 +418,12 @@ void sstvimg_open(sstvimg_t *c, const char *t, bool band, void *mem, uint32_t me
         ok = jpgStart(c) && ((sizeof(jpgd_t) + jpgd_stripBytes(c->jpg)) <= memSize);
     }
     if(!ok) c->jpg = NULL;              /* the logo instead */
+    else
+    {
+        /* a second strip when it fits (strips are 4-aligned: 16 x n rows) */
+        uint32_t sb = (jpgd_stripBytes(c->jpg) + 3u) & ~3u;
+        c->ahead = ((sizeof(jpgd_t) + 2u * sb) <= memSize) ? c->strip + sb : NULL;
+    }
 }
 
 void sstvimg_begin(const char *t, bool band, void *mem, uint32_t memSize, uint16_t outWidth)

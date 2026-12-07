@@ -32,6 +32,7 @@
  */
 
 #include "drivers/SSTV/sstv_image_RD55.h"
+#include "protocols/DECODERS/sstv_tx.h"
 #include "peripherals/gpio.h"
 #include "hwconfig.h"
 #include "at32f403a.h"
@@ -138,6 +139,7 @@ volatile uint8_t  rt950_dumpReq = 0;
 volatile uint8_t  rt950_traceOn = 0;
 static volatile uint8_t ramCheckReq = 0;
 static volatile uint8_t memReq = 0;
+static volatile int8_t  sstvBenchReq = -1;    /* ESC ! J m: SSTV TX workload, mode m */
 volatile int8_t rt950_capChan = -1;          /* bench: console S */
 /* bench: SI4732 (console H + 6 hex digits: mode in the top 4 bits, value in
  * the 20 others): 0 off, 1 FM, 2 AM, 3 LSB, 4 USB (value = kHz), 5 volume,
@@ -195,6 +197,7 @@ static bool consoleCommand(char c)
             if((cmd == 'D') && (rt950_dumpReq == 0)) rt950_dumpReq = 1;
             if(cmd == 'C') ramCheckReq = 1;
             if(cmd == 'M') memReq = 1;
+            if((cmd == 'J') && (c >= '0') && (c <= '4')) sstvBenchReq = (int8_t) (c - '0');
             /* bench (2026-12-06), the radio microphone: G0 / G1 = PB8 low
              * (radio microphone selected) / high; S0 = the decoders capture
              * PA0 instead of PA2 (from the next start of a decoder), S- back */
@@ -353,6 +356,58 @@ void rd55bt_task(void)
     #endif
 
     #ifdef RT950_BOOTLOG
+    if(sstvBenchReq >= 0)
+    {
+        /* bench (ESC ! J m, 2026-12-07): the work of an SSTV transmission in
+         * mode m, without the transmitter -- the stored picture made into
+         * blocks of 75 ms (2400 samples at 32 kHz) as OpMode_FM does: one
+         * fill, and one JPEG strip decoded ahead, per block. A block made
+         * later than 75 ms is a line struck in the picture received. */
+        uint8_t mode = (uint8_t) sstvBenchReq;
+        sstvBenchReq = -1;
+        size_t   mem = sizeof(sstv_tx_t) + SSTV_WORK_BYTES + SSTVIMG_MEM_TX;
+        uint8_t *m   = (uint8_t *) malloc(mem);
+        int16_t *buf = (int16_t *) malloc(2400 * sizeof(int16_t));
+        if((m == NULL) || (buf == NULL))
+            rt950_log("RT950 sstv bench: no memory");
+        else
+        {
+            sstv_tx_t *t    = (sstv_tx_t *) m;
+            uint8_t   *work = m + sizeof(sstv_tx_t);
+            uint16_t   pw = SSTV_W, ph = SSTV_H;
+            sstvtx_size(mode, &pw, &ph);
+            sstvimg_begin(state.settings.callsign, state.settings.sstv_noband == 0,
+                          work + SSTV_WORK_BYTES, SSTVIMG_MEM_TX, pw);
+            sstvtx_begin(t, mode, 32000, 8000, sstvimg_row, work);
+            t->pf = sstvimg_prefetchRow;
+            uint32_t blocks = 0, over = 0, fillSum = 0;
+            long fillMax = 0, pfMax = 0, pairMax = 0, pfLast = 0;
+            long long t0 = getTick();
+            for(;;)
+            {
+                long long a = getTick();
+                int n = sstvtx_fill(t, buf, 2400);
+                long f = (long) (getTick() - a);
+                blocks++;
+                fillSum += (uint32_t) f;
+                if(f > fillMax) fillMax = f;
+                if(f + pfLast > pairMax) pairMax = f + pfLast;
+                if(f + pfLast > 75) over++;
+                if(n < 2400) break;
+                a = getTick();
+                (void) sstvtx_prefetch(t);
+                pfLast = (long) (getTick() - a);
+                if(pfLast > pfMax) pfMax = pfLast;
+            }
+            rt950_log("RT950 sstv bench: mode %u %ux%u, %lu blocks in %ld ms", mode, pw, ph,
+                      (unsigned long) blocks, (long) (getTick() - t0));
+            rt950_log("RT950 sstv bench: fill max %ld mean %lu, prefetch max %ld, both %ld, over 75: %lu",
+                      fillMax, (unsigned long) (fillSum / (blocks ? blocks : 1)), pfMax, pairMax,
+                      (unsigned long) over);
+        }
+        free(buf);
+        free(m);
+    }
     if(memReq)
     {
         /* bench (ESC ! M 0): memory of the decoders and of the heap, to

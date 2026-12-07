@@ -388,14 +388,15 @@ static bool block(jpgd_t *d, uint8_t comp, uint8_t *dst, uint16_t stride)
     return true;
 }
 
-int jpgd_strip(jpgd_t *d, uint8_t *y, uint8_t *cb, uint8_t *cr)
+int jpgd_stripPart(jpgd_t *d, uint8_t *y, uint8_t *cb, uint8_t *cr, uint16_t maxMcu)
 {
     if(d->mcuY >= d->mcuH) return 1;
 
     uint8_t  n       = (uint8_t) (8u >> d->scale);
     uint16_t yStride = jpgd_yStride(d), cStride = jpgd_cStride(d);
 
-    for(uint16_t mx = 0; mx < d->mcuW; mx++)
+    uint16_t mx = d->mcuX;
+    for(uint16_t done = 0; (mx < d->mcuW) && (done < maxMcu); mx++, done++)
     {
         if(d->restart != 0)
         {
@@ -422,6 +423,17 @@ int jpgd_strip(jpgd_t *d, uint8_t *y, uint8_t *cb, uint8_t *cr)
             if(!block(d, 2, cr + mx * n, cStride)) return -1;
         }
     }
+    if(mx < d->mcuW)
+    {
+        d->mcuX = mx;                   /* the rest of the strip next time */
+        return 2;
+    }
+    d->mcuX = 0;
     d->mcuY++;
     return 0;
+}
+
+int jpgd_strip(jpgd_t *d, uint8_t *y, uint8_t *cb, uint8_t *cr)
+{
+    return jpgd_stripPart(d, y, cb, cr, 0xFFFFu);
 }
