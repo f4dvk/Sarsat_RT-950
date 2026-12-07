@@ -54,6 +54,18 @@ int rd55_imgBegin(uint32_t len);
 int rd55_imgWrite(uint32_t off, const void *data, size_t len);
 
 /*
+ * RT-950: area of the SSB patch of the SI4732 (16 KB, si4732_RT950.c keeps
+ * its format). Offsets are from the start of the area. rt950_ssbErase()
+ * erases it, only when it is ours (the 4 bytes of `magic` at its start) or
+ * still blank (nothing but 0x00 / 0xFF): -EACCES otherwise. rt950_ssbWrite()
+ * programs erased bytes, read back. 0 when done.
+ */
+#define RT950_SSB_AREA 0x4000u
+int rt950_ssbRead(uint32_t off, void *data, size_t len);
+int rt950_ssbErase(const uint8_t magic[4]);
+int rt950_ssbWrite(uint32_t off, const void *data, size_t len);
+
+/*
  * Text added to the APRS beacon (comment), kept in its own record next to
  * the settings and saved with them. rd55_aprsText() never returns NULL.
  */

@@ -109,9 +109,24 @@ int8_t si4732_freqOffset(bool *valid);
  * SSB 0 = 1.2 kHz, 1 = 2.2, 2 = 3, 3 = 4 kHz */
 bool si4732_setBandwidth(uint8_t bw);
 
-/* the SSB patch appended to the firmware image (tools/rt950_ssb.py), or
- * NULL: SSB unavailable */
-const uint8_t *si4732_patch(uint16_t *len);
+/* Where the SSB patch is: the SPI flash (installed from the application, or
+ * from a personal image at start), only the end of the firmware image
+ * (tools/rt950_ssb.py, its copy failed), or nowhere: no SSB */
+enum { SI4732_PATCH_NONE = 0, SI4732_PATCH_SPI, SI4732_PATCH_IMAGE };
+uint8_t si4732_patchWhere(void);
+
+/* at start, device thread: reads the SPI copy, and copies there the patch of
+ * a personal image when the SPI flash does not already hold it */
+void si4732_patchBoot(void);
+
+/* Install into the SPI flash (Bluetooth link, device thread): begin erases
+ * the area, data must come in order, end checks the whole patch against the
+ * CRC given to begin (the checksum of the SSTV picture transfer) and that it
+ * is made of patch records. 0 done, -1 the area holds other data, -2 flash
+ * error, -3 not the patch announced, -4 bad request. */
+int  si4732_patchBegin(uint32_t len, uint16_t crc);
+int  si4732_patchData(uint32_t off, const uint8_t *data, uint32_t len);
+int  si4732_patchEnd(void);
 
 /* chip revision (GET_REV: part number low byte, 0x20 for the Si4732-A10),
  * 0 when it does not answer */

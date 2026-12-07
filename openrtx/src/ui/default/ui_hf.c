@@ -35,6 +35,7 @@
 #include "ui/ui_default.h"
 #include "core/state.h"
 #include "core/input.h"
+#include "interfaces/delays.h"
 #include "core/graphics.h"
 #include "interfaces/keyboard.h"
 #include "drivers/baseband/si4732_RT950.h"
@@ -241,9 +242,24 @@ static void clamp(void)
     if(mode == SI4732_FM) fmHz = fHz; else hfHz = fHz;
 }
 
+/*
+ * A change between AM, SSB and FM restarts the SI4732, and SSB sends its
+ * patch (about 2 s): browsing the bands with 4 / 6, or the modes with 1,
+ * started one per band and held the navigation (user, 2026-12-07). Such a
+ * change is asked only once the keys rest for HF_COLD_MS; the screen shows
+ * the new band at once. A change within SSB, or of the frequency only,
+ * goes at once.
+ */
+#define HF_COLD_MS 700
+static bool      pushPend = false;
+static long long pushAt   = 0;
+
+static bool ssbMode(uint8_t m) { return (m == SI4732_LSB) || (m == SI4732_USB); }
+
 /* what the SI4732 must do now */
 static void push(void)
 {
+    pushPend = false;
     clamp();
     req.on   = 1;
     req.mode = mode;
@@ -264,6 +280,16 @@ static void push(void)
     (void) si4732_request(&req);
 }
 
+/* the same, or a little later when it restarts the chip */
+static void pushSoon(void)
+{
+    bool cold = !req.on || ((mode != req.mode) && !(ssbMode(mode) && ssbMode(req.mode)));
+    if(!cold) { push(); return; }
+    clamp();
+    pushPend = true;
+    pushAt   = getTick() + HF_COLD_MS;
+}
+
 /* a band, with the frequency and mode it was left on */
 static void gotoBand(uint8_t b)
 {
@@ -273,7 +299,7 @@ static void gotoBand(uint8_t b)
     mode = bandMode[b];
     if(b == 1)                      stepIx[0] = 2;        /* MW: 9 kHz */
     else if((mode == SI4732_AM) && (stepIx[0] == 2)) stepIx[0] = 1;
-    push();
+    pushSoon();
 }
 
 static void nextMode(void)
@@ -289,7 +315,7 @@ static void nextMode(void)
     if(m == SI4732_FM)        fHz = fmHz;
     else if(mode == SI4732_FM) fHz = hfHz;
     mode = m;
-    push();
+    pushSoon();
 }
 
 static void seek(bool up)
@@ -394,7 +420,8 @@ void hf_open(ui_state_t *ui, bool *sync_rtx)
 static void hfClose(ui_state_t *ui, bool *sync_rtx)
 {
     decSet(0, sync_rtx);
-    req.on = 0;
+    pushPend = false;
+    req.on   = 0;
     (void) si4732_request(&req);
     typing          = false;
     state.txDisable = false;
@@ -498,6 +525,9 @@ void hf_draw(ui_state_t *ui)
     gfx_clearScreen();
     rt950_fbMode = 6;
 
+    /* a change of mode held while the keys moved: they rest now */
+    if(pushPend && (getTick() >= pushAt)) push();
+
     si4732_stat_t st;
     si4732_getStatus(&st);
 
@@ -573,7 +603,7 @@ void hf_draw(ui_state_t *ui)
             break;
         case SI4732_ST_ERR:
             snprintf(h.status, sizeof(h.status), "%s", (st.err == SI4732_E_NOPATCH) ?
-                     "SSB : patch absent (tools/rt950_ssb.py)" : "SI4732 : pas de reponse");
+                     "SSB : patch absent (appli, Ecran)" : "SI4732 : pas de reponse");
             h.statusColor = 0xF800;
             break;
         default:

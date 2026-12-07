@@ -72,6 +72,13 @@
  *               on a main screen (not inside a menu), watch the POLL status
  *               to confirm
  *
+ * RT-950: BEGIN with format BTL_FMT_SSB ('S') sends the SSB patch of the
+ * SI4732 instead of a picture, with the same DATA / END and the same
+ * checksum; the radio keeps it in the SPI flash (si4732_RT950.h). The
+ * application takes it from the user's own stock firmware file: no published
+ * file carries it. The POLL status then ends with ssb(1): 0 no patch, 1 in
+ * the SPI flash, 2 only at the end of the firmware image.
+ *
  * BEGIN erases the room for the picture (some seconds for a large one) and
  * answers when it is done. DATA must come in rising order: `next` is the
  * offset the radio expects, a block already written is acknowledged again, so
@@ -92,6 +99,7 @@ extern "C" {
 
 #define BTLINK_SOF      0xA5
 #define BTLINK_MAX_DATA 192
+#define BTL_FMT_SSB     0x53        /* BEGIN format: the SSB patch (RT-950) */
 
 enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_MSGSTATE = 0x10, BTL_MSGSEND, BTL_RPTSEND, BTL_SARSEND,

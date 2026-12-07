@@ -101,8 +101,9 @@ de 64 à 108 MHz. Écran : pastilles mode / bande / filtre, fréquence (dizaines
 de Hz en BLU), S-mètre (S9 = 34 dBµV), niveau, SNR, puis le spectre audio de
 0 à 4 kHz et sa cascade. Le SI4732 a son propre fil d'exécution
 (`si4732_RT950.c`, `si4732_request()`) : la mise sous tension (0,5 s) et le
-chargement du patch BLU (1,5 s) ne bloquent rien. Les deux BK4829 restent en
-réception, muettes ; **l'émission est coupée** tant que l'écran est ouvert
+chargement du patch BLU (2 à 3,5 s ; abandonné si la bande demandée n'est
+plus en BLU) ne bloquent rien. Les deux BK4829 restent en réception, muettes,
+sans la veille (elle reprend en sortant) ; **l'émission est coupée** tant que l'écran est ouvert
 (l'antenne est sur l'entrée du SI4732).
 
 | Touche | Effet |
@@ -111,7 +112,7 @@ réception, muettes ; **l'émission est coupée** tant que l'écran est ouvert
 | ← / → | pas plus fin / plus gros (AM 1-10 kHz, BLU 10 Hz-5 kHz, FM 10-100 kHz) |
 | 1 ou MENU | mode AM → LSB → USB → FM |
 | 2 | filtre (AM 6 à 1 kHz, BLU 0,5 à 4 kHz) |
-| 4 / 6 | bande précédente / suivante (20 bandes radiodiffusion et amateur ; les bandes amateur démarrent sur la fréquence FT8) |
+| 4 / 6 | bande précédente / suivante (20 bandes radiodiffusion et amateur ; les bandes amateur démarrent sur la fréquence FT8). Un passage AM / BLU / FM ne redémarre le SI4732 qu'après 0,7 s sans appui : on fait défiler les bandes sans charger le patch BLU à chacune |
 | 7 / 9 | volume du SI4732 |
 | 8 | recherche de station en AM / FM (maintenu : vers le bas) |
 | # | fréquence en kHz, MENU ou # pour valider |
@@ -125,13 +126,28 @@ de l'EEPROM émulée, `core/hfmem.h`).
 
 **BLU** : le SI4732 a besoin d'un patch de Silicon Labs, qui n'est **ni dans
 ce dépôt ni dans le firmware publié** (sans lui, LSB / USB l'affichent et AM
-/ FM marchent). `tools/rt950_ssb.py` le copie depuis **votre** firmware
-d'usine (V0.27 ou V0.30, vérifié par son SHA-256) à la fin de l'image et
-fabrique un .BTF pour votre poste, à ne pas partager :
+/ FM marchent). Il vient de **votre** firmware d'usine Radtel (V0.18 à V0.30,
+vérifié par son SHA-256), et le poste le garde dans sa flash SPI
+(0x072000-0x075FFF), que les mises à jour ne touchent pas : à installer
+**une seule fois**, les firmwares publiés s'en servent ensuite. Deux façons :
+
+- **par l'appli Android**, onglet **Écran** → « Installer depuis le firmware
+  d'origine… », en choisissant le `.BTF` d'usine (Bluetooth du poste sur ON).
+  L'appli y cherche le patch et l'envoie au poste (format `S` du transfert
+  BEGIN / DATA / END, `btlink_RD55.h`) ; la carte montre ensuite s'il est
+  installé (état du POLL) ;
+- **par le câble** : `tools/rt950_ssb.py` ajoute le patch à la fin de l'image
+  et fabrique un .BTF pour votre poste, à ne pas partager ; au démarrage, ce
+  firmware recopie le patch dans la flash SPI.
 
 ```
 python3 tools/rt950_ssb.py RT_950Pro_V0.27_260203.BTF release/sarsat_rt950.bin release/sarsat_rt950_ssb.BTF
 ```
+
+La zone n'est prise que si elle est vierge (que des 0x00 / 0xFF) ou déjà à
+ce firmware (en-tête `SSB1`) ; le patch y est relu en entier (forme des
+lignes, CRC, somme) avant d'être utilisé. C'est la méthode de Ferrite, qui ne
+publie pas non plus le patch.
 
 Décodeurs de l'écran HF (même audio, entrée PA2) :
 

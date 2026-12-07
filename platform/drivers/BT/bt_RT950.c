@@ -338,6 +338,9 @@ void rd55bt_task(void)
         started = true;
         // the stored picture is checked now, not when the SSTV menu opens
         sstvimg_prime();
+        // the SSB patch of the SI4732: read from the SPI flash, or copied
+        // there from a personal image (si4732_RT950.c)
+        si4732_patchBoot();
     }
 
     #ifdef RT950_BOOTLOG
@@ -439,13 +442,14 @@ void rd55bt_task(void)
         if(done || ((int32_t) ((uint32_t) getTick() - hfLimit) >= 0))
         {
             hfWait = false;
-            bool patch = (si4732_patch(NULL) != NULL);
+            static const char *const where[3] = { "absent", "SPI", "image" };
+            uint8_t w = si4732_patchWhere();
             rt950_log("RT950 si4732 op %u val %lu: %s, st %u, mode %u, rssi %u dBuV, snr %u dB, off %d kHz%s, f %lu, patch %s",
                       (unsigned) hfOp, (unsigned long) hfVal,
                       ((st.state == SI4732_ST_ON) || ((hfOp == 0) && (st.state == SI4732_ST_OFF))) ? "ok" : "ECHEC",
                       (unsigned) st.state, (unsigned) st.mode, st.rssi, st.snr, (int) st.off,
                       st.valid ? " valid" : "", (unsigned long) ((hfOp == 8) ? st.seekKhz : hfKhz),
-                      patch ? "present" : "absent");
+                      where[(w < 3) ? w : 0]);
         }
     }
     if(adcReq >= 0)

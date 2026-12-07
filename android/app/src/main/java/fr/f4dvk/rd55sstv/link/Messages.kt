@@ -73,6 +73,7 @@ data class RadioStatus(
     val sstvPct: Int = 0,
     val rxMode: Int = 0xFF,       // canal FM : b0-1 FM/DISC/AM, b4 narrow ; FF sinon
     val model: Int = 1,           // 1 = RD-55 Pro, 2 = RT-950 Pro
+    val ssb: Int = -1,            // RT-950, patch SSB : 0 absent, 1 en mémoire, 2 dans le firmware ; -1 firmware ancien
     val at: Long = 0,             // dernière mise à jour (périmé si vieux)
 ) {
     /** Nom du poste connecté, pour le titre de l'appli. */
@@ -565,6 +566,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     sstvState = p[8].toInt() and 0xFF, sstvPct = p[9].toInt() and 0xFF,
                     rxMode = if (p.size >= 11) p[10].toInt() and 0xFF else 0xFF,
                     model = if (p.size >= 12) p[11].toInt() and 0xFF else 1,
+                    ssb = if (p.size >= 13) p[12].toInt() and 0xFF else -1,
                     at = System.currentTimeMillis())) }
             }
             pollFast = false

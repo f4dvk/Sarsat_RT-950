@@ -17,12 +17,14 @@
  *                         firmware and of the bootloader (0x0E0000, 0x15C000..)
  *
  * No address of the stock code points between 0x012000 and 0x08FFFF. This
- * firmware uses 0x040000 - 0x071FFF:
+ * firmware uses 0x040000 - 0x075FFF:
  *
  *   0x040000 - 0x05FFFF   one picture for the SSTV transmission (IMG)
  *   0x060000 - 0x061FFF   the cross-mode history (HIST)
  *   0x062000 - 0x071FFF   16 KB of emulated EEPROM for the settings, then
  *                         48 KB for the memory channels (RW window)
+ *   0x072000 - 0x075FFF   the SSB patch of the SI4732 (SSB), installed from
+ *                         the user's own stock firmware (si4732_RT950.c)
  *
  * OpenRTX only ever writes inside these areas, under the rules of the RD-55
  * driver: the only nvmDevice with write and erase operations given to the
@@ -85,6 +87,14 @@ _Static_assert(IMG_START >= 0x012000u,   "picture area overlaps stock data");
 _Static_assert(IMG_END   <= HIST_START,  "picture area overlaps the history");
 _Static_assert((IMG_START % SECTOR) == 0 && (IMG_END % SECTOR) == 0, "picture area not sector aligned");
 _Static_assert(RD55_IMG_SIZE == (IMG_MARK - IMG_START), "RD55_IMG_SIZE");
+
+/* The SSB patch of the SI4732: four sectors after the window */
+#define SSB_START    0x072000u
+#define SSB_END      0x076000u
+
+_Static_assert(SSB_START >= RW_END,   "SSB patch area overlaps the window");
+_Static_assert(SSB_END   <= 0x090000u, "SSB patch area overlaps stock data");
+_Static_assert((SSB_END - SSB_START) == RT950_SSB_AREA, "RT950_SSB_AREA");
 
 /* Virtual addresses of the records */
 #define REC_VFO      0x0001
@@ -963,6 +973,57 @@ int rd55_imgWrite(uint32_t off, const void *data, size_t len)
     if(!flashOk || !inImg(off, len) || (len > imgOpen) || (off > (imgOpen - len))) return -EACCES;
 
     uint32_t address = IMG_START + off;
+    if(nvm_devWrite(&rawFlash, address, data, len) < 0) return -EIO;
+
+    /* read back */
+    const uint8_t *src = (const uint8_t *) data;
+    while(len > 0)
+    {
+        uint8_t chk[32];
+        size_t  n = (len > sizeof(chk)) ? sizeof(chk) : len;
+        if(nvm_devRead(&rawFlash, address, chk, n) < 0) return -EIO;
+        if(memcmp(chk, src, n) != 0) return -EIO;
+        address += n;
+        src     += n;
+        len     -= n;
+    }
+    return 0;
+}
+
+/* --------------------------------------------------- SSB patch area -- */
+
+int rt950_ssbRead(uint32_t off, void *data, size_t len)
+{
+    if(!flashOk || !inRange(SSB_START + off, len, SSB_START, SSB_END)) return -EACCES;
+    return (nvm_devRead(&rawFlash, SSB_START + off, data, len) < 0) ? -EIO : 0;
+}
+
+int rt950_ssbErase(const uint8_t magic[4])
+{
+    if(!flashOk) return -EACCES;
+
+    /* ours: our magic at the start (a cut during an install leaves it, the
+     * rest unfinished); otherwise only an area nobody wrote */
+    uint8_t m[4];
+    if(nvm_devRead(&rawFlash, SSB_START, m, sizeof(m)) < 0) return -EIO;
+    if(memcmp(m, magic, sizeof(m)) != 0)
+    {
+        for(uint32_t a = SSB_START; a < SSB_END; a += 64)
+        {
+            uint8_t buf[64];
+            if(nvm_devRead(&rawFlash, a, buf, sizeof(buf)) < 0) return -EIO;
+            for(size_t i = 0; i < sizeof(buf); i++)
+                if((buf[i] != 0x00) && (buf[i] != 0xFF)) return -EACCES;
+        }
+    }
+    return (nvm_devErase(&rawFlash, SSB_START, SSB_END - SSB_START) < 0) ? -EIO : 0;
+}
+
+int rt950_ssbWrite(uint32_t off, const void *data, size_t len)
+{
+    if(!flashOk || !inRange(SSB_START + off, len, SSB_START, SSB_END)) return -EACCES;
+
+    uint32_t address = SSB_START + off;
     if(nvm_devWrite(&rawFlash, address, data, len) < 0) return -EIO;
 
     /* read back */

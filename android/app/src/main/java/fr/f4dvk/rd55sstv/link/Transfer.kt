@@ -100,7 +100,8 @@ class Transfer(
      * Envoie l'image. [onProgress] recoit le nombre d'octets confirmes par le
      * poste. Leve [TransferException] avec la raison en cas d'echec.
      */
-    suspend fun send(data: ByteArray, format: Int, info: RadioInfo, onProgress: (Int) -> Unit) {
+    suspend fun send(data: ByteArray, format: Int, info: RadioInfo,
+                     statusText: (Int) -> String = Proto::statusText, onProgress: (Int) -> Unit) {
         if (data.isEmpty()) throw TransferException("Image vide.")
         if (data.size > info.room)
             throw TransferException("Image trop grande : ${data.size / 1024} Ko pour ${info.room / 1024} Ko dans le poste.")
@@ -109,7 +110,7 @@ class Transfer(
 
         var st = ask(Proto.BEGIN, Proto.beginPayload(format, data.size, Proto.pictureCrc(data)),
             timeoutMs = slowMs, tries = 2)[0].toInt()
-        if (st != Proto.OK) throw TransferException(Proto.statusText(st).replaceFirstChar { it.uppercase() } + ".")
+        if (st != Proto.OK) throw TransferException(statusText(st).replaceFirstChar { it.uppercase() } + ".")
 
         var acked = 0
         var sent = 0
@@ -137,7 +138,7 @@ class Transfer(
             st = r.payload[0].toInt() and 0xFF
             val next = Proto.readLe32(r.payload, 1)
             if (st != Proto.OK && st != Proto.BADREQ)
-                throw TransferException(Proto.statusText(st).replaceFirstChar { it.uppercase() } + ".")
+                throw TransferException(statusText(st).replaceFirstChar { it.uppercase() } + ".")
             if (next > acked) {
                 acked = next
                 last = now
@@ -152,6 +153,6 @@ class Transfer(
         pending.clear()
 
         st = ask(Proto.END, timeoutMs = slowMs, tries = 2)[0].toInt()
-        if (st != Proto.OK) throw TransferException(Proto.statusText(st).replaceFirstChar { it.uppercase() } + ".")
+        if (st != Proto.OK) throw TransferException(statusText(st).replaceFirstChar { it.uppercase() } + ".")
     }
 }

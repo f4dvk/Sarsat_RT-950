@@ -6,7 +6,10 @@ from Silicon Labs, which is not in this repository nor in the published
 firmware. This tool copies it from YOUR OWN stock Radtel firmware (.BTF or
 its decrypted image) to the end of this firmware's image and makes an
 update file for your radio. Do not share the result: it holds code of
-Silicon Labs.
+Silicon Labs. At start, the firmware copies the patch to its SPI flash,
+where the next updates (published files, without it) find it: one flash of
+this file is enough. The phone application can also send the patch over
+Bluetooth, from the same stock file.
 
     python3 tools/rt950_ssb.py RT_950Pro_V0.27_260203.BTF \\
             release/sarsat_rt950.bin release/sarsat_rt950_ssb.BTF

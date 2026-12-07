@@ -9,6 +9,7 @@ import androidx.lifecycle.viewModelScope
 import fr.f4dvk.rd55sstv.link.BleTransport
 import fr.f4dvk.rd55sstv.link.Link
 import fr.f4dvk.rd55sstv.link.Proto
+import fr.f4dvk.rd55sstv.link.SsbPatch
 import fr.f4dvk.rd55sstv.link.Transfer
 import fr.f4dvk.rd55sstv.link.TransferException
 import kotlinx.coroutines.CancellationException
@@ -184,74 +185,144 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun send() {
         val data = jpeg ?: return
-        if (_state.value.step.busy) return
+        if (_state.value.step.busy || _ssb.value.busy) return
         sendJob = viewModelScope.launch {
-            // liaison messages déjà établie : la photo l'emprunte telle quelle
-            // (même connexion, MTU négocié) ; sinon, connexion dédiée
-            val borrowed = messages.borrowForTransfer()
-            val link = borrowed ?: BleTransport(getApplication())
-            try {
-                if (borrowed == null) {
-                    messages.pause()
-                    if (!link.bluetoothOn) throw TransferException("Le Bluetooth du téléphone est éteint.")
-                    _state.update { it.copy(step = Step.Searching) }
-                    if (link.locationNeeded)
-                        throw TransferException("Activez la position du téléphone : sur cette version d'Android, la recherche Bluetooth ne voit rien sans elle.")
-                    val device = link.find() ?: throw TransferException(when {
-                        link.scanError != 0 ->
-                            "La recherche Bluetooth a échoué (code ${link.scanError}). Coupez puis rallumez le Bluetooth du téléphone."
-                        link.seen == 0 ->
-                            "Le téléphone ne voit aucun appareil Bluetooth : vérifiez l'autorisation « Appareils à proximité » de l'application."
-                        else ->
-                            "Poste introuvable (${link.seen} autres appareils vus). Sur le poste : Service → BT → ON. Fermez aussi toute autre application connectée au poste."
-                    })
-                    _state.update { it.copy(step = Step.Connecting) }
-                    link.connect(device)
-                } else {
-                    link.boost()      // intervalle court redemandé au téléphone
-                    _state.update { it.copy(step = Step.Connecting) }
-                }
-                val transfer = Transfer(link)
-                activeTransfer = transfer
-                val info = transfer.hello()
-                _state.update { it.copy(step = Step.Sending(0, data.size)) }
-                val t0 = System.nanoTime()
-                // le téléphone relâche l'intervalle de connexion court : on le
-                // redemande tout au long du transfert, sinon le débit s'effondre
-                val booster = launch {
-                    while (true) { (link as? BleTransport)?.boost(); kotlinx.coroutines.delay(1_500) }
-                }
-                try {
-                    transfer.send(data, Proto.FORMAT_JPEG, info) { done ->
-                        val live = (done / ((System.nanoTime() - t0) / 1e9).coerceAtLeast(0.5)).toInt()
-                        _state.update { it.copy(step = Step.Sending(done, data.size, live)) }
+            transfer(data, Proto.FORMAT_JPEG, Proto::statusText,
+                show = { s -> _state.update { it.copy(step = s) } },
+                done = { secs, rate ->
+                    prefs.edit().putInt("rate", rate).apply()
+                    _state.update { it.copy(rate = rate) }
+                    "Image dans le poste.\n%d Ko en %.0f s : %d octets/s.".format(
+                        (data.size + 512) / 1024, secs, rate)
+                },
+                cancelled = "Envoi annulé. L'ancienne image du poste est perdue : renvoyez une photo, ou remettez le logo (Image).")
+        }
+    }
+
+    /** Installation du patch SSB du RT-950 : où elle en est. */
+    private val _ssb = MutableStateFlow<Step>(Step.Idle)
+    val ssbStep: StateFlow<Step> = _ssb
+    private var ssbJob: Job? = null
+
+    /**
+     * Cherche le patch SSB dans le firmware d'origine choisi par l'utilisateur
+     * (.BTF Radtel) et l'envoie au poste, qui le garde dans sa mémoire.
+     */
+    fun installSsb(uri: Uri) {
+        if (_state.value.step.busy || _ssb.value.busy) return
+        ssbJob = viewModelScope.launch {
+            _ssb.value = Step.Connecting
+            val file = withContext(Dispatchers.IO) {
+                runCatching {
+                    getApplication<Application>().contentResolver.openInputStream(uri)?.use { s ->
+                        // un firmware fait 0,5 Mo : au-delà de 4 Mo, ce n'en est pas un
+                        val max = 4 * 1024 * 1024
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(64 * 1024)
+                        while (out.size() <= max) {
+                            val n = s.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                        }
+                        if (out.size() > max) null else out.toByteArray()
                     }
-                } finally { booster.cancel() }
-                val secs = (System.nanoTime() - t0) / 1e9
-                val rate = (data.size / secs).toInt().coerceAtLeast(100)
-                prefs.edit().putInt("rate", rate).apply()
-                _state.update {
-                    it.copy(rate = rate, step = Step.Done(
-                        "Image dans le poste.\n%d Ko en %.0f s : %d octets/s.".format(
-                            (data.size + 512) / 1024, secs, rate)))
+                }.getOrNull()
+            }
+            if (file == null) {
+                _ssb.value = Step.Failed("Ce fichier ne peut pas être lu.")
+                return@launch
+            }
+            val patch = withContext(Dispatchers.Default) { SsbPatch.extract(file) }
+            if (patch == null) {
+                _ssb.value = Step.Failed("Pas de patch SSB dans ce fichier : choisissez le firmware Radtel " +
+                    "d'origine du RT-950 Pro (fichier .BTF, V0.18 à V0.30).")
+                return@launch
+            }
+            transfer(patch, Proto.FORMAT_SSB, Proto::ssbStatusText,
+                show = { _ssb.value = it },
+                done = { _, _ -> "Patch SSB installé dans le poste : l'USB et la LSB marchent, " +
+                    "et les mises à jour du firmware le gardent." },
+                cancelled = "Envoi annulé : le poste n'a plus de patch SSB, recommencez l'installation.")
+        }
+    }
+
+    fun cancelSsb() {
+        ssbJob?.cancel()
+    }
+
+    fun dismissSsb() {
+        if (!_ssb.value.busy) _ssb.value = Step.Idle
+    }
+
+    /**
+     * Envoie des données au poste (BEGIN / DATA / END) : la photo SSTV ou le
+     * patch SSB. [show] reçoit les étapes, [done] fait le message de fin à
+     * partir de la durée (s) et du débit (octets/s).
+     */
+    private suspend fun transfer(
+        data: ByteArray, format: Int, statusText: (Int) -> String,
+        show: (Step) -> Unit, done: (Double, Int) -> String, cancelled: String,
+    ) = kotlinx.coroutines.coroutineScope {
+        // liaison messages déjà établie : le transfert l'emprunte telle quelle
+        // (même connexion, MTU négocié) ; sinon, connexion dédiée
+        val borrowed = messages.borrowForTransfer()
+        val link = borrowed ?: BleTransport(getApplication())
+        try {
+            if (borrowed == null) {
+                messages.pause()
+                if (!link.bluetoothOn) throw TransferException("Le Bluetooth du téléphone est éteint.")
+                show(Step.Searching)
+                if (link.locationNeeded)
+                    throw TransferException("Activez la position du téléphone : sur cette version d'Android, la recherche Bluetooth ne voit rien sans elle.")
+                val device = link.find() ?: throw TransferException(when {
+                    link.scanError != 0 ->
+                        "La recherche Bluetooth a échoué (code ${link.scanError}). Coupez puis rallumez le Bluetooth du téléphone."
+                    link.seen == 0 ->
+                        "Le téléphone ne voit aucun appareil Bluetooth : vérifiez l'autorisation « Appareils à proximité » de l'application."
+                    else ->
+                        "Poste introuvable (${link.seen} autres appareils vus). Sur le poste : Service → BT → ON. Fermez aussi toute autre application connectée au poste."
+                })
+                show(Step.Connecting)
+                link.connect(device)
+            } else {
+                link.boost()      // intervalle court redemandé au téléphone
+                show(Step.Connecting)
+            }
+            val transfer = Transfer(link)
+            activeTransfer = transfer
+            val info = transfer.hello()
+            show(Step.Sending(0, data.size))
+            val t0 = System.nanoTime()
+            // le téléphone relâche l'intervalle de connexion court : on le
+            // redemande tout au long du transfert, sinon le débit s'effondre
+            val booster = launch {
+                while (true) { (link as? BleTransport)?.boost(); kotlinx.coroutines.delay(1_500) }
+            }
+            try {
+                transfer.send(data, format, info, statusText) { n ->
+                    val live = (n / ((System.nanoTime() - t0) / 1e9).coerceAtLeast(0.5)).toInt()
+                    show(Step.Sending(n, data.size, live))
                 }
-            } catch (e: CancellationException) {
-                // prévenir le poste : sans ABORT il reste en « transfert actif »
-                // et cesse de pousser les stations vers la carte
-                runCatching { withContext(kotlinx.coroutines.NonCancellable) { activeTransfer?.abort() } }
-                _state.update { it.copy(step = Step.Failed("Envoi annulé. L'ancienne image du poste est perdue : renvoyez une photo, ou remettez le logo (Image).")) }
-                throw e
-            } catch (e: TransferException) {
-                _state.update { it.copy(step = Step.Failed(e.message ?: "Échec de l'envoi.")) }
-            } catch (e: Exception) {
-                _state.update { it.copy(step = Step.Failed("Échec de l'envoi : ${e.javaClass.simpleName}.")) }
-            } finally {
-                activeTransfer = null
-                if (borrowed != null) messages.endBorrow()
-                else {
-                    link.close()
-                    messages.resume()
-                }
+            } finally { booster.cancel() }
+            val secs = (System.nanoTime() - t0) / 1e9
+            val rate = (data.size / secs).toInt().coerceAtLeast(100)
+            show(Step.Done(done(secs, rate)))
+        } catch (e: CancellationException) {
+            // prévenir le poste : sans ABORT il reste en « transfert actif »
+            // et cesse de pousser les stations vers la carte
+            runCatching { withContext(kotlinx.coroutines.NonCancellable) { activeTransfer?.abort() } }
+            show(Step.Failed(cancelled))
+            throw e
+        } catch (e: TransferException) {
+            show(Step.Failed(e.message ?: "Échec de l'envoi."))
+        } catch (e: Exception) {
+            show(Step.Failed("Échec de l'envoi : ${e.javaClass.simpleName}."))
+        } finally {
+            activeTransfer = null
+            if (borrowed != null) messages.endBorrow()
+            else {
+                link.close()
+                messages.resume()
             }
         }
     }

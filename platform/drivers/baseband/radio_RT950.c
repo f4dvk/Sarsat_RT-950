@@ -251,6 +251,10 @@ static void     applyAf(void);
 void radio_rt950HfAudio(bool on)
 {
     hfHold = on;
+    /* the watch set again by the rtx thread (radio_getRssi): none while the
+     * SI4732 is heard -- a chip retuned every 100 ms clicked in the speaker
+     * through the shared amplifier (user, 2026-12-07) -- and back after */
+    wWantSeq++;
     if(on)
     {
         if(ready)
@@ -499,6 +503,8 @@ static void othOff(void)
 static void wReset(freq_t mainHz)
 {
     long long now = getTick();
+    /* the main chip was looking at a member: back on X first */
+    if(mAt >= 0) mainTune(mainHz);
     wSeq   = wWantSeq;
     wMainN = 0;
     wOthN  = 0;

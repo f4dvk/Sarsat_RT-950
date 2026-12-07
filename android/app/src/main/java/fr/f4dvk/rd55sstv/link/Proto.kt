@@ -50,6 +50,8 @@ object Proto {
 
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1
+    /** RT-950 : le patch SSB du SI4732 au lieu d'une image (même BEGIN / DATA / END). */
+    const val FORMAT_SSB = 0x53
 
     const val OK = 0
     const val REFUSED = 1
@@ -73,6 +75,14 @@ object Proto {
         BADREQ -> "demande refusée par le poste"
         BUSY -> "le poste est en train d'émettre une image"
         else -> "réponse inconnue ($status)"
+    }
+
+    /** Les mêmes réponses, pour l'envoi du patch SSB. */
+    fun ssbStatusText(status: Int): String = when (status) {
+        REFUSED -> "refusé : la zone du patch dans la mémoire du poste contient d'autres données"
+        CHECKSUM -> "le patch n'est pas arrivé intact dans le poste"
+        BUSY -> "le poste est en train de charger le patch : quittez l'écran HF et recommencez"
+        else -> statusText(status)
     }
 
     fun crc16(data: ByteArray, from: Int = 0, to: Int = data.size, start: Int = 0): Int {

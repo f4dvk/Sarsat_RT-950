@@ -1,5 +1,7 @@
 package fr.f4dvk.rd55sstv
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -21,6 +23,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -57,6 +60,54 @@ private val ScrLabel = Color(0xFF94969C)
 private val ScrDim = Color(0xFF5A6068)
 private val ScrLine = Color(0xFF283040)
 private val ScrRed = Color(0xFFFF3020)
+
+/**
+ * RT-950 : le patch SSB du SI4732 (USB / LSB du récepteur HF). Il appartient
+ * à Silicon Labs : l'appli le prend dans le firmware Radtel d'origine que
+ * l'utilisateur choisit, et l'envoie au poste, qui le garde en mémoire.
+ */
+@Composable
+private fun SsbCard(model: MainViewModel, connected: Boolean, ssb: Int) {
+    val step by model.ssbStep.collectAsStateWithLifecycle()
+    val pick = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.installSsb(uri)
+    }
+    Column(Modifier.widthIn(max = 380.dp).fillMaxWidth().clip(RoundedCornerShape(10.dp))
+        .background(Color(0xFF14233A)).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Récepteur HF : patch SSB", color = Color.White, fontSize = 15.sp, fontWeight = FontWeight.Bold)
+        val (txt, col) = when (ssb) {
+            1 -> "Installé dans le poste : l'USB et la LSB marchent, les mises à jour du firmware le gardent." to ScrGreen
+            2 -> "Dans le firmware seulement : sa copie dans la mémoire du poste a échoué." to ScrAmber
+            0 -> "Absent : pas d'USB ni de LSB (l'AM et la FM marchent sans lui)." to ScrAmber
+            else -> "Le firmware du poste est trop ancien pour l'installer par Bluetooth." to ScrLabel
+        }
+        Text(txt, color = col, fontSize = 13.sp)
+        when (val s = step) {
+            is Step.Sending -> {
+                LinearProgressIndicator(progress = { s.done.toFloat() / s.total.coerceAtLeast(1) },
+                    modifier = Modifier.fillMaxWidth().height(6.dp))
+                Text("Envoi : %d %%".format(s.done * 100L / s.total.coerceAtLeast(1)),
+                    color = Color.White, fontSize = 13.sp)
+            }
+            Step.Searching, Step.Connecting -> LinearProgressIndicator(Modifier.fillMaxWidth().height(6.dp))
+            is Step.Done -> Text(s.message, color = ScrGreen, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            is Step.Failed -> Text(s.message, color = Color(0xFFFF6B5E), fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Step.Idle -> {}
+        }
+        if (step.busy) {
+            OutlinedButton(onClick = model::cancelSsb, modifier = Modifier.fillMaxWidth()) { Text("Annuler") }
+        } else {
+            Button(onClick = { model.dismissSsb(); pick.launch(arrayOf("*/*")) },
+                enabled = connected && ssb in 0..2, modifier = Modifier.fillMaxWidth()) {
+                Text(if (ssb == 1) "Réinstaller depuis le firmware d'origine…" else "Installer depuis le firmware d'origine…")
+            }
+        }
+        Text("Choisissez le fichier .BTF du firmware Radtel d'origine du RT-950 Pro (V0.18 à V0.30). " +
+            "Le patch appartient à Silicon Labs : l'appli ne le fournit pas, elle le prend dans votre fichier.",
+            color = ScrLabel, fontSize = 12.sp)
+    }
+}
 
 private fun step(hz: Long): String = when {
     hz <= 0L -> "-"
@@ -212,6 +263,11 @@ fun RadioScreen(model: MainViewModel) {
             hasPanel -> "Appui sur un VFO : le mettre en service. Sur sa fréquence : la changer. Sur son mode : le choisir."
             else -> "Appui sur la fréquence : la changer. Sur le mode : le choisir."
         }, color = ScrLabel, fontSize = 12.sp)
+        // RT-950 : le patch SSB du récepteur HF
+        if (st.at != 0L && st.model == 2) {
+            Spacer(Modifier.height(14.dp))
+            SsbCard(model, connected, st.ssb)
+        }
     }
 
     if (pad) FreqPad(onDismiss = { pad = false }, onApply = { hz ->

@@ -17,6 +17,7 @@
 #include "interfaces/cps_io.h"
 #ifdef PLATFORM_RT950
 #include "drivers/display/display_RT950.h"
+#include "drivers/baseband/si4732_RT950.h"
 #endif
 #include "core/state.h"
 #include "interfaces/delays.h"
@@ -33,6 +34,7 @@ static uint16_t have    = 0;
 static uint32_t lastMs  = 0;
 
 static bool     active  = false;        /* between BEGIN and END            */
+static bool     toSsb   = false;        /* RT-950: the transfer is the SSB patch */
 static uint32_t photoMs = 0;            /* last picture-protocol frame      */
 
 static uint32_t total   = 0, next = 0;
@@ -251,10 +253,12 @@ static uint8_t statusPayload(uint8_t *r)
         r[10] = 0xFF;
     #ifdef PLATFORM_RT950
     r[11] = 2;                              /* model: RT-950 Pro */
+    r[12] = si4732_patchWhere();            /* the SSB patch of the SI4732 */
+    return 13;
     #else
     r[11] = 1;                              /* RD-55 Pro */
-    #endif
     return 12;
+    #endif
 }
 
 static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
@@ -289,17 +293,29 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
 
         case BTL_BEGIN:
             active = false;
+            toSsb  = false;
             if(len != 7) r[0] = BTL_BADREQ;
-            else if(sstvsend_state() == SSTVSEND_TX) r[0] = BTL_BUSY;   /* the picture is on the air */
-            else
+            #ifdef PLATFORM_RT950
+            else if(p[0] == BTL_FMT_SSB)
             {
-                r[0] = statusOf(sstvimg_storeBegin(p[0], rd32(p + 1), (uint16_t) (p[5] | (p[6] << 8))));
-                if(r[0] == BTL_OK)
+                /* not while the SI4732 is loading the patch from there */
+                si4732_stat_t st;
+                si4732_getStatus(&st);
+                if(st.state == SI4732_ST_BUSY) r[0] = BTL_BUSY;
+                else
                 {
-                    active = true;
-                    total  = rd32(p + 1);
-                    next   = 0;
+                    r[0]  = statusOf(si4732_patchBegin(rd32(p + 1), (uint16_t) (p[5] | (p[6] << 8))));
+                    toSsb = (r[0] == BTL_OK);
                 }
+            }
+            #endif
+            else if(sstvsend_state() == SSTVSEND_TX) r[0] = BTL_BUSY;   /* the picture is on the air */
+            else r[0] = statusOf(sstvimg_storeBegin(p[0], rd32(p + 1), (uint16_t) (p[5] | (p[6] << 8))));
+            if(r[0] == BTL_OK)
+            {
+                active = true;
+                total  = rd32(p + 1);
+                next   = 0;
             }
             reply(type, seq, r, 1);
             break;
@@ -314,6 +330,10 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
                 else if(off != next)  r[0] = BTL_BADREQ;        /* a block is missing */
                 else
                 {
+                    #ifdef PLATFORM_RT950
+                    if(toSsb) r[0] = statusOf(si4732_patchData(off, p + 4, n));
+                    else
+                    #endif
                     r[0] = statusOf(sstvimg_storeData(off, p + 4, n));
                     if(r[0] == BTL_OK) next += n;
                     else if(r[0] == BTL_FLASH) active = false;
@@ -325,6 +345,14 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
 
         case BTL_END:
             if(!active) r[0] = BTL_BADREQ;
+            #ifdef PLATFORM_RT950
+            else if(toSsb)
+            {
+                r[0]   = statusOf(si4732_patchEnd());
+                active = false;
+                toSsb  = false;
+            }
+            #endif
             else
             {
                 r[0]   = statusOf(sstvimg_storeEnd());
@@ -340,6 +368,7 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
 
         case BTL_ABORT:
             active = false;
+            toSsb  = false;
             r[0]   = BTL_OK;
             reply(type, seq, r, 1);
             break;
