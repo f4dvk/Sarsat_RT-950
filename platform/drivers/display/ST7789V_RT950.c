@@ -30,6 +30,7 @@
 #include <interfaces/delays.h>
 #include <peripherals/gpio.h>
 #include <hwconfig.h>
+#include "overlay_RT950.h"
 #include "fonts/adafruit/gfxfont.h"
 #include "fonts/adafruit/UbuntuRegular6pt7b.h"
 #include "fonts/adafruit/UbuntuRegular9pt7b.h"
@@ -595,6 +596,10 @@ static uint8_t meterLit(void)
     /* squelch closed: no level shown, neither the bar nor the dBm (user,
      * 2026-12-05) */
     if(panel.status == 0) return 0;
+    /* transmitting: the drive of the power amplifier, the whole meter at
+     * the largest value of the DAC (user, 2026-12-07: the power, not the
+     * level of a receiver) */
+    if(panel.status == 2) return (uint8_t) (((uint32_t) panel.txApc * METER_N + 127u) / 255u);
     int32_t r = panel.rssi;
     uint8_t n = 0;
     for(uint8_t i = 0; i < METER_N; i++)
@@ -684,6 +689,16 @@ static uint16_t textW(const GFXfont *f, const char *s)
         w += f->glyph[c - f->first].xAdvance;
     }
     return w;
+}
+
+/* a text against the right edge of its box, the rest of the box cleared */
+static void textRight(uint16_t x0, uint16_t xr, uint16_t y, uint16_t h, const GFXfont *f,
+                      int16_t base, const char *s, uint16_t fg)
+{
+    uint16_t w = textW(f, s), box = (uint16_t) (xr - x0);
+    if(w > box) w = box;
+    if(w < box) fill(x0, y, (uint16_t) (box - w), h, C_BG);
+    if(w > 0) drawText((uint16_t) (xr - w), y, w, h, f, base, s, fg, C_BG);
 }
 
 /* a small label in grey followed by its value in colour; returns the next
@@ -800,6 +815,7 @@ static void drawMeter(uint8_t lit, uint8_t from, uint8_t to)
 static int16_t   shownDbm = 0x7FFF;
 static long long dbmAt    = 0;
 static bool      dbmOn    = false;
+static bool      dbmApc   = false;          /* drawn with the drive known */
 
 static void drawDbm(void)
 {
@@ -807,6 +823,7 @@ static void drawDbm(void)
     uint16_t bg = meterBg();
     char t[12];
     dbmOn    = (panel.status != 0);
+    dbmApc   = (panel.txApc != 0);
     shownDbm = panel.rssi;
     dbmAt    = getTick();
     if(!dbmOn)
@@ -814,7 +831,13 @@ static void drawDbm(void)
         fill(154, y, 82, 16, bg);
         return;
     }
-    snprintf(t, sizeof(t), "%d dBm", (int) panel.rssi);
+    if(panel.status == 2)
+    {
+        /* transmitting: the power level */
+        if(panel.txApc == 0) snprintf(t, sizeof(t), "PWR --");
+        else                 snprintf(t, sizeof(t), "PWR %c", panel.vfo[panel.active].pwr);
+    }
+    else snprintf(t, sizeof(t), "%d dBm", (int) panel.rssi);
     /* against the right edge of a fixed box ("-127 dBm" is 80 pixels wide:
      * in a 70 pixel box the m was cut), the rest of the box in background */
     uint16_t w = textW(&UbuntuRegular9pt7b, t);
@@ -2034,12 +2057,15 @@ static void drawSplash(void)
 #define F8_MSG_Y  214
 
 static rt950Hf_t hf;
-static uint32_t  shownHf;
+/* the waterfall of the largest view: FT8 / CW / RTTY or the audio spectrum */
+#define HF_WF_BYTES (((FT8_UI_BINS * F8_WF_H) > (AFSPEC_BARS * HF_WF_H)) ? \
+                     (FT8_UI_BINS * F8_WF_H) : (AFSPEC_BARS * HF_WF_H))
+static uint32_t  shownHf, shownHfTop, shownHfStatus, shownHfScale, shownHfLine[5];
 static uint8_t   shownHfLive[4];
 static uint8_t  *wf = NULL;                         /* waterfall rows, a ring */
 static uint8_t   wfW, wfH, wfDec = 0xFF;
 static uint8_t   wfHead, wfCount;
-static long long wfAt;
+static long long wfAt, wfTry;
 static uint32_t  wfSeq;
 static uint16_t  wfLut[64];
 
@@ -2242,21 +2268,35 @@ static void drawHf(bool full)
 {
     /* the waterfall of the view: rows of 51 bars (audio spectrum) or of
      * FT8_UI_BINS (FT8), its memory taken again when the view changes */
+    /* one block for every view, the size of the largest, taken once while
+     * the screen is open and given back when it is left: freed and taken
+     * again at each change of view, it no longer fitted in the heap the FM
+     * spectrum had just cut up -- no waterfall in FT8 (2026-12-07: 12.7 kB
+     * free in pieces, 6.7 kB wanted) */
+    if((wf == NULL) && ((hf.dec != wfDec) || ((getTick() - wfTry) >= 1000)))
+    {
+        wfTry = getTick();
+        wf    = malloc(HF_WF_BYTES);
+        #ifdef RT950_BOOTLOG
+        if(wf == NULL) rt950_log("RT950 hf: no memory for the waterfall");
+        #endif
+    }
     if(hf.dec != wfDec)
     {
-        free(wf);
         wfDec   = hf.dec;
         bool text = (hf.dec == 1) || (hf.dec >= 3);
         wfW     = text ? FT8_UI_BINS : AFSPEC_BARS;
         wfH     = text ? F8_WF_H : HF_WF_H;
-        wf      = (hf.dec == 2) ? NULL : malloc((size_t) wfW * wfH);
         wfHead  = 0;
         wfCount = 0;
         full    = true;
     }
 
-    uint32_t sig = fnv(2166136261u, &hf, offsetof(rt950Hf_t, on));
-    if(full || (sig != shownHf))
+    /* the frame; the status line, the title text, the scale and the
+     * message lines each on their own (see rt950Hf_t) */
+    uint32_t sig   = fnv(2166136261u, &hf, offsetof(rt950Hf_t, top));
+    bool     frame = full || (sig != shownHf);
+    if(frame)
     {
         shownHf = sig;
         memset(shownHfLive, 0xFF, sizeof(shownHfLive));
@@ -2270,9 +2310,6 @@ static void drawHf(bool full)
         hfChip(4, 52, hf.mode, hf.accent, C_BG);
         hfChip(60, 48, hf.band, dim, C_TEXT);
         hfChip(112, 52, hf.filt, C_ROW, C_TEXT);
-        uint16_t tw = textW(&UbuntuRegular6pt7b, hf.top);
-        if(tw > 64) tw = 64;
-        drawText((uint16_t) (236 - tw), 9, tw, 12, &UbuntuRegular6pt7b, 9, hf.top, C_LABEL, C_BG);
         fill(0, 28, PANEL_W, 1, hf.accent);
 
         /* frequency */
@@ -2292,29 +2329,14 @@ static void drawHf(bool full)
         }
         else
         {
-        /* step, volume, status */
-        uint16_t x = labelValue(6, 110, "PAS", hf.step, C_AMBER, C_BG);
-        (void) labelValue(x, 110, "VOL", hf.vol, C_AMBER, C_BG);
-        drawText(6, 128, 228, 14, &UbuntuRegular6pt7b, 10, hf.status, hf.statusColor, C_BG);
+            /* step, volume */
+            uint16_t x = labelValue(6, 110, "PAS", hf.step, C_AMBER, C_BG);
+            (void) labelValue(x, 110, "VOL", hf.vol, C_AMBER, C_BG);
         }
 
         if(hf.dec == 2) { }
         else if((hf.dec == 1) || (hf.dec >= 3))
-        {
-            hfScale(F8_SC_Y, FT8_LO_HZ, FT8_HI_HZ, 250, 500);
-            /* CW / RTTY: the tones followed, on the scale */
-            uint16_t mk[2] = { hf.markA, hf.markB };
-            for(uint8_t i = 0; i < 2; i++)
-                if((mk[i] > FT8_LO_HZ) && (mk[i] < FT8_HI_HZ))
-                {
-                    uint16_t xm = (uint16_t) (((uint32_t) (mk[i] - FT8_LO_HZ) * PANEL_W) / (FT8_HI_HZ - FT8_LO_HZ));
-                    fill((uint16_t) ((xm > 0) ? xm - 1 : 0), F8_SC_Y, 3, 12, (i == 0) ? C_AMBER : C_MAGENTA);
-                }
             fill(0, F8_WF_Y + F8_WF_H, PANEL_W, HF_HINT_Y - 1 - F8_WF_Y - F8_WF_H, C_BG);
-            for(uint8_t i = 0; i < hf.nlines; i++)
-                drawText(4, (uint16_t) (F8_MSG_Y + i * 15), 232, 15, &UbuntuRegular9pt7b, 12,
-                         hf.line[i], hf.lineColor[i], C_BG);
-        }
         else
         {
             hfScale(HF_SC_Y, 0, 3960, 500, 1000);
@@ -2327,6 +2349,56 @@ static void drawHf(bool full)
             fill(0, HF_HINT_Y - 1, PANEL_W, 1, C_LINE);
             drawText(6, HF_HINT_Y + 1, 228, 13, &UbuntuRegular6pt7b, 10, hf.hint1, C_LABEL, C_BG);
             drawText(6, HF_HINT_Y + 15, 228, 13, &UbuntuRegular6pt7b, 10, hf.hint2, C_LABEL, C_BG);
+        }
+    }
+
+    /* right of the title band (the SSTV progress) */
+    sig = fnv(2166136261u, hf.top, sizeof(hf.top));
+    if(frame || (sig != shownHfTop))
+    {
+        shownHfTop = sig;
+        textRight(172, 236, 9, 12, &UbuntuRegular6pt7b, 9, hf.top, C_LABEL);
+    }
+
+    if(hf.dec != 2)
+    {
+        /* the status line (FT8: the clock, every second) */
+        sig = fnv(fnv(2166136261u, hf.status, sizeof(hf.status)), &hf.statusColor, sizeof(hf.statusColor));
+        if(frame || (sig != shownHfStatus))
+        {
+            shownHfStatus = sig;
+            drawText(6, 128, 228, 14, &UbuntuRegular6pt7b, 10, hf.status, hf.statusColor, C_BG);
+        }
+    }
+
+    if((hf.dec == 1) || (hf.dec >= 3))
+    {
+        /* the scale; CW / RTTY: the tones followed, on it */
+        uint16_t mk[2] = { hf.markA, hf.markB };
+        sig = fnv(2166136261u, mk, sizeof(mk));
+        if(frame || (sig != shownHfScale))
+        {
+            shownHfScale = sig;
+            hfScale(F8_SC_Y, FT8_LO_HZ, FT8_HI_HZ, 250, 500);
+            for(uint8_t i = 0; i < 2; i++)
+                if((mk[i] > FT8_LO_HZ) && (mk[i] < FT8_HI_HZ))
+                {
+                    uint16_t xm = (uint16_t) (((uint32_t) (mk[i] - FT8_LO_HZ) * PANEL_W) / (FT8_HI_HZ - FT8_LO_HZ));
+                    fill((uint16_t) ((xm > 0) ? xm - 1 : 0), F8_SC_Y, 3, 12, (i == 0) ? C_AMBER : C_MAGENTA);
+                }
+        }
+        /* the message lines, each one that changed */
+        for(uint8_t i = 0; i < 5; i++)
+        {
+            bool     have = (i < hf.nlines);
+            uint16_t col  = have ? hf.lineColor[i] : 0;
+            sig = fnv(2166136261u, &col, sizeof(col));
+            if(have) sig = fnv(sig, hf.line[i], strnlen(hf.line[i], sizeof(hf.line[i])));
+            if(!frame && (sig == shownHfLine[i])) continue;
+            shownHfLine[i] = sig;
+            uint16_t y = (uint16_t) (F8_MSG_Y + i * 15);
+            if(have) drawText(4, y, 232, 15, &UbuntuRegular9pt7b, 12, hf.line[i], col, C_BG);
+            else     fill(4, y, 232, 15, C_BG);
         }
     }
 
@@ -2397,6 +2469,355 @@ static void drawHf(bool full)
     }
 }
 
+/* ------------------------------------------------------------------------
+ * Satellites, rt950_fbMode 7 (2026-12-07)
+ *
+ *   rows   0..28   title band: title, clock
+ *   rows  31..44   status
+ *   list:  rows 50..280, eleven rows of 21: name, next pass, its height
+ *   one satellite:
+ *   rows  45..57   N
+ *   rows  58..198  the sky plot, 70 pixels of radius: the horizon on the
+ *                  edge, rings at 30 and 60 degrees, the pass (green at its
+ *                  rise, red at its set), the points where the satellite was
+ *                  heard in the colour of their level, the satellite in amber
+ *   columns 182..238, right of the plot: the level of the receiver, the S
+ *                  reading (rows 45..60), 22 segments from the bottom (rows
+ *                  62..193, the colours of the S-meter of the VFO screen,
+ *                  grey while the squelch is closed, the peak in white), the
+ *                  level in dBm (rows 196..211)
+ *   rows 213..291  the lines of text (frequencies in 12 pt)
+ *   rows 292..319  two hint lines
+ *
+ * The plot goes out row by row, each pixel once in its final colour: it is
+ * drawn again whenever the satellite moves by a pixel, without a blink.
+ * --------------------------------------------------------------------- */
+
+#define SAT_CX      120
+#define SAT_CY      128
+#define SAT_R       70
+#define SAT_S       (2 * SAT_R + 1)
+#define SAT_LIST_Y  50
+#define SAT_ROW_H   21
+#define SAT_LINE_Y  213
+#define SAT_HINT_Y  292
+#define SAT_COL_X   182                     /* the level: its texts         */
+#define SAT_COL_R   238                     /*   right-aligned here         */
+#define SAT_BAR_X   218                     /*   its segments               */
+#define SAT_BAR_W   16
+#define SAT_BAR_Y   62
+#define SAT_SEG_P   6                       /*   4 rows lit, 2 apart        */
+#define SAT_SEG_H   4
+#define C_SKY       0x0841
+#define C_NOISE     0x8410                  /* level under the squelch      */
+
+static rt950SatScr_t satScr;
+static uint32_t      shownSat, shownSatTitle, shownSatLines, shownSatPlot, shownSatPts;
+static uint32_t      shownSatBar, shownSatRead;
+static uint8_t       shownSatView = 0xFF;
+/* the satellite screen runs from the RAM overlay of the satellites
+ * (overlay_RT950.h), loaded while it is open; not in the fast flash */
+#define OV_SAT __attribute__((noinline, section(".ov_sat")))
+
+static uint8_t      *satMask = NULL;        /* the pass, a bit a pixel of the plot */
+static int16_t       satHx[RT950_SAT_HEARD], satHy[RT950_SAT_HEARD];
+
+void rt950_satScrSet(const rt950SatScr_t *s)
+{
+    satScr = *s;
+}
+
+/* a point of the sky in the square of the plot, 0..SAT_S-1 */
+OV_SAT static void satXY(int16_t az, int8_t el, int16_t *x, int16_t *y)
+{
+    int32_t e = (el < 0) ? 0 : ((el > 90) ? 90 : el);
+    int32_t r = (SAT_R * (90 - e)) / 90;
+    *x = (int16_t) (SAT_R + (r * isin(az)) / 1024);
+    *y = (int16_t) (SAT_R - (r * isin(az + 90)) / 1024);
+}
+
+OV_SAT static void satMaskSet(int16_t x, int16_t y)
+{
+    for(int16_t k = 0; k < 2; k++)
+    {
+        int16_t xx = (int16_t) (x + k);
+        if((xx < 0) || (y < 0) || (xx >= SAT_S) || (y >= SAT_S)) continue;
+        uint32_t b = (uint32_t) y * SAT_S + (uint32_t) xx;
+        satMask[b >> 3] |= (uint8_t) (1u << (b & 7));
+    }
+}
+
+/* the pass into the mask: a line from point to point */
+OV_SAT static void satMaskBuild(void)
+{
+    memset(satMask, 0, (SAT_S * SAT_S + 7) / 8);
+    int16_t px = 0, py = 0;
+    for(uint8_t i = 0; i < satScr.npts; i++)
+    {
+        int16_t x, y;
+        satXY(satScr.ptAz[i], satScr.ptEl[i], &x, &y);
+        if(i == 0) { satMaskSet(x, y); px = x; py = y; continue; }
+        int16_t dx = (int16_t) ((x > px) ? (x - px) : (px - x)), sx = (px < x) ? 1 : -1;
+        int16_t dy = (int16_t) ((y > py) ? (py - y) : (y - py)), sy = (py < y) ? 1 : -1;
+        int16_t err = (int16_t) (dx + dy);
+        while(1)
+        {
+            satMaskSet(px, py);
+            if((px == x) && (py == y)) break;
+            int16_t e2 = (int16_t) (2 * err);
+            if(e2 >= dy) { err = (int16_t) (err + dy); px = (int16_t) (px + sx); }
+            if(e2 <= dx) { err = (int16_t) (err + dx); py = (int16_t) (py + sy); }
+        }
+    }
+}
+
+OV_SAT static void satPlot(void)
+{
+    const int32_t R = SAT_R, r30 = (2 * SAT_R) / 3, r60 = SAT_R / 3;
+    int16_t mx = -100, my = -100, ax = -100, ay = -100, lx = -100, ly = -100;
+    if(satScr.up) satXY(satScr.az, satScr.el, &mx, &my);
+    if(satScr.npts >= 2)
+    {
+        satXY(satScr.ptAz[0], satScr.ptEl[0], &ax, &ay);
+        satXY(satScr.ptAz[satScr.npts - 1], satScr.ptEl[satScr.npts - 1], &lx, &ly);
+    }
+    uint8_t nh = (satScr.nheard <= RT950_SAT_HEARD) ? satScr.nheard : RT950_SAT_HEARD;
+    for(uint8_t i = 0; i < nh; i++) satXY(satScr.hAz[i], satScr.hEl[i], &satHx[i], &satHy[i]);
+    window(SAT_CX - SAT_R, SAT_CY - SAT_R, SAT_CX + SAT_R, SAT_CY + SAT_R);
+    for(int32_t y = 0; y < SAT_S; y++)
+    {
+        int32_t dy = y - R;
+        /* the points heard near this row: a dot of 3 x 3 in the colour of
+         * its level, the stronger over the weaker, ringed in black */
+        uint8_t near[RT950_SAT_HEARD], nn = 0;
+        for(uint8_t i = 0; i < nh; i++)
+            if((satHy[i] >= y - 2) && (satHy[i] <= y + 2)) near[nn++] = i;
+        for(int32_t x = 0; x < SAT_S; x++)
+        {
+            int32_t  dx = x - R;
+            int32_t  d2 = dx * dx + dy * dy;
+            uint16_t c  = C_BG;
+            if(d2 <= R * R + R)
+            {
+                int32_t a = d2 - r30 * r30, b = d2 - r60 * r60;
+                if(d2 >= R * R - R)                             c = C_LABEL;
+                else if(((a <= r30) && (a >= -r30)) || ((b <= r60) && (b >= -r60))) c = C_LINE;
+                else if((dx == 0) || (dy == 0))                 c = C_LINE;
+                else                                            c = C_SKY;
+                uint32_t bit = (uint32_t) y * SAT_S + (uint32_t) x;
+                if((satMask != NULL) && (satMask[bit >> 3] & (1u << (bit & 7)))) c = C_CYAN;
+                uint8_t lv = 0;
+                bool    ring = false;
+                for(uint8_t k = 0; k < nn; k++)
+                {
+                    uint8_t i  = near[k];
+                    int32_t hx = x - satHx[i], hy = y - satHy[i];
+                    int32_t d  = hx * hx + hy * hy;
+                    if((d <= 2) && (satScr.hLv[i] > lv)) lv = satScr.hLv[i];
+                    else if(d <= 5)                      ring = true;
+                }
+                if(lv != 0)  c = meterColor((uint8_t) (((lv > RT950_SAT_SEGS) ? RT950_SAT_SEGS : lv) - 1));
+                else if(ring) c = C_BG;
+                int32_t ea = (x - ax) * (x - ax) + (y - ay) * (y - ay);
+                int32_t el = (x - lx) * (x - lx) + (y - ly) * (y - ly);
+                if(ea <= 5) c = C_GREEN;
+                if(el <= 5) c = C_TX;
+                int32_t em = (x - mx) * (x - mx) + (y - my) * (y - my);
+                if(em <= 30) c = (em >= 17) ? C_BG : C_AMBER;
+            }
+            pixel(c);
+        }
+    }
+}
+
+/* the level of the receiver, right of the plot */
+OV_SAT static void satLevel(bool full)
+{
+    if(full)
+    {
+        /* the scale: S1, S5, S9 and +20 dB left of the segments */
+        static const uint8_t     seg[] = { 0, 8, 16, 19 };
+        static const char *const lab[] = { "1", "5", "9", "+20" };
+        for(uint8_t i = 0; i < 4; i++)
+        {
+            uint16_t y = (uint16_t) (SAT_BAR_Y + (RT950_SAT_SEGS - 1 - seg[i]) * SAT_SEG_P + SAT_SEG_H / 2 - 6);
+            textRight(192, SAT_BAR_X - 2, y, 12, &UbuntuRegular6pt7b, 9, lab[i], C_LABEL);
+        }
+        shownSatBar  = 0;
+        shownSatRead = 0;
+    }
+    uint32_t sig = fnv(2166136261u, &satScr.rx, 1);
+    sig = fnv(sig, &satScr.lit, 1);
+    sig = fnv(sig, &satScr.peak, 1);
+    if(full || (sig != shownSatBar))
+    {
+        shownSatBar = sig;
+        for(uint8_t i = 0; i < RT950_SAT_SEGS; i++)
+        {
+            uint16_t c  = meterColor(i);
+            bool     on = (i < satScr.lit);
+            if(on && (satScr.rx == 1)) c = C_NOISE;
+            else if(!on && (satScr.peak != 0) && (i == satScr.peak - 1)) c = C_TEXT;
+            else if(!on) c = (uint16_t) ((c >> 2) & 0x39E7);
+            fill(SAT_BAR_X, (uint16_t) (SAT_BAR_Y + (RT950_SAT_SEGS - 1 - i) * SAT_SEG_P),
+                 SAT_BAR_W, SAT_SEG_H, c);
+        }
+    }
+    sig = fnv(2166136261u, satScr.sRead, sizeof(satScr.sRead));
+    sig = fnv(sig, satScr.dbm, sizeof(satScr.dbm));
+    sig = fnv(sig, &satScr.rx, 1);
+    if(full || (sig != shownSatRead))
+    {
+        shownSatRead = sig;
+        uint16_t c = (satScr.rx == 3) ? C_TX : ((satScr.rx == 2) ? C_GREEN : C_LABEL);
+        textRight(192, SAT_COL_R, 45, 16, &UbuntuRegular9pt7b, 13, satScr.sRead, c);
+        textRight(SAT_COL_X, SAT_COL_R, 199, 13, &UbuntuRegular6pt7b, 10, satScr.dbm, c);
+    }
+}
+
+OV_SAT static void drawSat(bool full)
+{
+    bool track = (satScr.view == 1);
+    if(track && (satMask == NULL))
+    {
+        satMask = malloc((SAT_S * SAT_S + 7) / 8);
+        shownSatPts = 0;
+        full = true;
+    }
+    else if(!track && (satMask != NULL))
+    {
+        free(satMask);
+        satMask = NULL;
+    }
+
+    /* title band and clock */
+    uint32_t sig = fnv(fnv(2166136261u, satScr.title, sizeof(satScr.title)),
+                       satScr.clock, sizeof(satScr.clock));
+    sig = fnv(sig, &satScr.accent, sizeof(satScr.accent));
+    if(full || (sig != shownSatTitle))
+    {
+        shownSatTitle = sig;
+        uint16_t tb = (uint16_t) ((satScr.accent >> 2) & 0x39E7);
+        fill(0, 0, PANEL_W, 28, tb);
+        fill(0, 28, PANEL_W, 1, satScr.accent);
+        uint16_t w = textW(&UbuntuRegular12pt7b, satScr.clock);
+        if(w > 96) w = 96;
+        drawText(6, 3, (uint16_t) (228 - w - 6), 22, &UbuntuRegular12pt7b, 18, satScr.title, C_TEXT, tb);
+        drawText((uint16_t) (234 - w), 3, w, 22, &UbuntuRegular12pt7b, 18, satScr.clock, C_AMBER, tb);
+    }
+
+    /* status, list or labels, hints */
+    sig = fnv(2166136261u, satScr.status, sizeof(satScr.status));
+    sig = fnv(sig, &satScr.statusColor, sizeof(satScr.statusColor));
+    sig = fnv(sig, satScr.hint1, sizeof(satScr.hint1));
+    sig = fnv(sig, satScr.hint2, sizeof(satScr.hint2));
+    sig = fnv(sig, &satScr.view, 1);
+    if(!track)
+    {
+        sig = fnv(sig, &satScr.nrows, 1);
+        sig = fnv(sig, &satScr.sel, 1);
+        sig = fnv(sig, satScr.rowName, sizeof(satScr.rowName));
+        sig = fnv(sig, satScr.rowWhen, sizeof(satScr.rowWhen));
+        sig = fnv(sig, satScr.rowInfo, sizeof(satScr.rowInfo));
+        sig = fnv(sig, satScr.rowColor, sizeof(satScr.rowColor));
+    }
+    if(full || (sig != shownSat) || (satScr.view != shownSatView))
+    {
+        bool viewChanged = full || (satScr.view != shownSatView);
+        shownSat     = sig;
+        shownSatView = satScr.view;
+        fill(0, 29, PANEL_W, 16, C_BG);
+        drawText(6, 31, 228, 14, &UbuntuRegular6pt7b, 10, satScr.status, satScr.statusColor, C_BG);
+        if(!track)
+        {
+            fill(0, 45, PANEL_W, SAT_LIST_Y - 45, C_BG);
+            for(uint8_t i = 0; i < RT950_SAT_ROWS; i++)
+            {
+                uint16_t y = (uint16_t) (SAT_LIST_Y + i * SAT_ROW_H);
+                if(i >= satScr.nrows) { fill(0, y, PANEL_W, SAT_ROW_H, C_BG); continue; }
+                bool     sel = (i == satScr.sel);
+                uint16_t bg  = sel ? C_ROW : C_BG;
+                fill(0, y, PANEL_W, SAT_ROW_H, bg);
+                if(sel) fill(0, y, 3, SAT_ROW_H, satScr.accent);
+                drawText(8, (uint16_t) (y + 2), 98, 17, &UbuntuRegular9pt7b, 13,
+                         satScr.rowName[i], C_TEXT, bg);
+                fill(106, (uint16_t) (y + 2), 8, 17, bg);
+                drawText(114, (uint16_t) (y + 2), 64, 17, &UbuntuRegular9pt7b, 13,
+                         satScr.rowWhen[i], satScr.rowColor[i], bg);
+                drawText(180, (uint16_t) (y + 2), 56, 17, &UbuntuRegular9pt7b, 13,
+                         satScr.rowInfo[i], C_LABEL, bg);
+            }
+            fill(0, SAT_LIST_Y + RT950_SAT_ROWS * SAT_ROW_H, PANEL_W,
+                 SAT_HINT_Y - 1 - (SAT_LIST_Y + RT950_SAT_ROWS * SAT_ROW_H), C_BG);
+        }
+        else if(viewChanged)
+        {
+            /* around the plot: the cardinal points */
+            fill(0, 45, PANEL_W, SAT_CY - SAT_R - 45, C_BG);
+            fill(0, SAT_CY - SAT_R, SAT_CX - SAT_R, SAT_S, C_BG);
+            fill(SAT_CX + SAT_R + 1, SAT_CY - SAT_R, PANEL_W - (SAT_CX + SAT_R + 1), SAT_S, C_BG);
+            fill(0, SAT_CY + SAT_R + 1, PANEL_W, SAT_LINE_Y - (SAT_CY + SAT_R + 1), C_BG);
+            drawText(SAT_CX - 4, SAT_CY - SAT_R - 13, 10, 12, &UbuntuRegular6pt7b, 10, "N", C_AMBER, C_BG);
+            drawText(SAT_CX - 3, SAT_CY + SAT_R + 2, 10, 12, &UbuntuRegular6pt7b, 10, "S", C_LABEL, C_BG);
+            drawText(SAT_CX + SAT_R + 4, SAT_CY - 6, 10, 12, &UbuntuRegular6pt7b, 10, "E", C_LABEL, C_BG);
+            drawText(SAT_CX - SAT_R - 13, SAT_CY - 6, 12, 12, &UbuntuRegular6pt7b, 10, "O", C_LABEL, C_BG);
+            shownSatLines = 0;
+            shownSatPlot  = 0;
+            shownSatBar   = 0;                  /* the column, and its scale */
+        }
+        fill(0, SAT_HINT_Y - 1, PANEL_W, 1, C_LINE);
+        fill(0, SAT_HINT_Y, PANEL_W, PANEL_H - SAT_HINT_Y, C_BG);
+        drawText(6, SAT_HINT_Y + 1, 228, 13, &UbuntuRegular6pt7b, 10, satScr.hint1, C_LABEL, C_BG);
+        drawText(6, SAT_HINT_Y + 15, 228, 13, &UbuntuRegular6pt7b, 10, satScr.hint2, C_LABEL, C_BG);
+    }
+    if(!track) return;
+
+    /* the plot: again when the pass or the satellite moved by a pixel */
+    uint32_t ps = fnv(2166136261u, &satScr.npts, 1);
+    ps = fnv(ps, satScr.ptAz, sizeof(satScr.ptAz));
+    ps = fnv(ps, satScr.ptEl, sizeof(satScr.ptEl));
+    if((satMask != NULL) && (ps != shownSatPts))
+    {
+        shownSatPts = ps;
+        satMaskBuild();
+        shownSatPlot = 0;
+    }
+    int16_t mx = -1, my = -1;
+    if(satScr.up) satXY(satScr.az, satScr.el, &mx, &my);
+    uint32_t pp = fnv(ps, &mx, sizeof(mx));
+    pp = fnv(pp, &my, sizeof(my));
+    pp = fnv(pp, &satScr.nheard, 1);
+    pp = fnv(pp, satScr.hAz, sizeof(satScr.hAz));
+    pp = fnv(pp, satScr.hEl, sizeof(satScr.hEl));
+    pp = fnv(pp, satScr.hLv, sizeof(satScr.hLv));
+    if(full || (pp != shownSatPlot))
+    {
+        shownSatPlot = pp;
+        satPlot();
+    }
+    satLevel(full || (shownSatBar == 0));
+
+    /* the lines */
+    sig = fnv(2166136261u, satScr.line, sizeof(satScr.line));
+    sig = fnv(sig, satScr.lineColor, sizeof(satScr.lineColor));
+    sig = fnv(sig, &satScr.lineBig, 1);
+    if(full || (sig != shownSatLines))
+    {
+        shownSatLines = sig;
+        fill(0, SAT_LINE_Y, PANEL_W, SAT_HINT_Y - 1 - SAT_LINE_Y, C_BG);
+        uint16_t y = SAT_LINE_Y;
+        for(uint8_t i = 0; i < RT950_SAT_LINES; i++)
+        {
+            bool big = (satScr.lineBig >> i) & 1;
+            uint16_t h = big ? 22 : 17;
+            drawText(6, y, 228, h, big ? &UbuntuRegular12pt7b : &UbuntuRegular9pt7b,
+                     big ? 17 : 13, satScr.line[i], satScr.lineColor[i], C_BG);
+            y = (uint16_t) (y + h);
+        }
+        if(y < SAT_HINT_Y - 1) fill(0, y, PANEL_W, (uint16_t) (SAT_HINT_Y - 1 - y), C_BG);
+    }
+}
+
 static void drawNative(bool full)
 {
     uint32_t sig = barSig();
@@ -2429,6 +2850,7 @@ static void drawNative(bool full)
              * moves at every frame, drawing it each time slowed the screen */
             int16_t dd = (int16_t) (panel.rssi - shownDbm);
             if((panel.status != 0) != dbmOn) drawDbm();
+            else if(panel.status == 2) { if((panel.txApc != 0) != dbmApc) drawDbm(); }
             else if(dbmOn && ((dd >= 2) || (dd <= -2)) && ((getTick() - dbmAt) >= 500)) drawDbm();
             if(panel.spectrum && (panel.status != 2)) drawSpectrum();
         }
@@ -2524,7 +2946,8 @@ void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
     static uint8_t shownKind = 0xFF, shownMode = 0;
     uint8_t mode = rt950_fbMode;
     uint8_t kind = panel.popup ? 3 : (panel.native ? 0 : ((mode == 3) ? 4 : ((mode == 4) ? 6 :
-                   ((mode == 5) ? 7 : ((mode == 6) ? 8 : ((mode != 0) ? 2 : 1))))));
+                   ((mode == 5) ? 7 : ((mode == 6) ? 8 : ((mode == 7) ? 9 :
+                   ((mode != 0) ? 2 : 1)))))));
     if(splashOn) kind = 5;
 
     lcdSelect();
@@ -2568,6 +2991,18 @@ void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
     if(kind == 8)
     {
         drawHf(full);
+        lcdDeselect();
+        return;
+    }
+    if((kind != 9) && (satMask != NULL))
+    {
+        free(satMask);                      /* the satellite screen was left */
+        satMask = NULL;
+    }
+    if(kind == 9)
+    {
+        /* its code is in the RAM area only while the screen holds it */
+        if(rt950_ovIs(RT950_OV_SAT)) drawSat(full);
         lcdDeselect();
         return;
     }

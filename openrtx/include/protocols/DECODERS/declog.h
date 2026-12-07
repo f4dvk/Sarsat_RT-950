@@ -146,6 +146,8 @@ int      declog_histNvmSave(void);
  * now; 0 when unknown. */
 void     declog_setUtc(uint32_t utc);
 uint32_t declog_utcNow(void);
+/* the same in milliseconds, the tick giving the fraction (satellites) */
+uint64_t declog_utcNowMs(void);
 uint32_t declog_entryUtc(const declog_entry_t *e);
 
 /* Receiver level stored with a pushed entry, dBm, 0 = unknown. Weak default

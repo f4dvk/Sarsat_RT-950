@@ -166,13 +166,16 @@ private fun Tabs(model: MainViewModel) {
                 }, fontWeight = FontWeight.Bold)
             }
         }
-        // les onglets Écran (9) et Canaux (10) sont les premiers de la rangée
-        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = when (tab) { 9 -> 0; 10 -> 1; else -> tab + 2 },
+        // les onglets Écran (9), Canaux (10) et Satellites (11) sont les premiers de la rangée,
+        // HF (12) le dernier
+        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = when (tab) { 9 -> 0; 10 -> 1; 11 -> 2; 12 -> 12; else -> tab + 3 },
             containerColor = Navy, edgePadding = 0.dp) {
             androidx.compose.material3.Tab(selected = tab == 9, onClick = { tab = 9 },
                 text = { TabLabel("Écran") })
             androidx.compose.material3.Tab(selected = tab == 10, onClick = { tab = 10 },
                 text = { TabLabel("Canaux") })
+            androidx.compose.material3.Tab(selected = tab == 11, onClick = { tab = 11 },
+                text = { TabLabel("Satellites") })
             androidx.compose.material3.Tab(selected = tab == 0, onClick = { tab = 0 },
                 text = { TabLabel("Photo") })
             androidx.compose.material3.Tab(selected = tab == 1, onClick = { tab = 1 },
@@ -191,6 +194,8 @@ private fun Tabs(model: MainViewModel) {
                 text = { TabLabel("Décodage") })
             androidx.compose.material3.Tab(selected = tab == 8, onClick = { tab = 8 },
                 text = { TabLabel("RX SSTV") })
+            androidx.compose.material3.Tab(selected = tab == 12, onClick = { tab = 12 },
+                text = { TabLabel("HF") })
         }
         // clipToBounds : la carte (vue Android) ne doit jamais peindre
         // par-dessus les onglets
@@ -210,6 +215,8 @@ private fun Tabs(model: MainViewModel) {
                 7 -> DecodeScreen(model)
                 9 -> RadioScreen(model)
                 10 -> ChannelsScreen(model)
+                11 -> SatellitesScreen(model)
+                12 -> HfScreen(model)
                 else -> SstvRxScreen(model)
             }
         }

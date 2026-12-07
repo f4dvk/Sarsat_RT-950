@@ -306,6 +306,7 @@ enum v6Item
     V_M_ACARS,                                    /* ACARS mode: air band datalink */
     V_AMGAIN,                                     /* AM audio level, channels and ACARS (Service) */
     V_M_HF,                                       /* RT-950: HF receiver, the SI4732 (ui_hf.c) */
+    V_M_SAT,                                      /* RT-950: the satellites (ui_sat.c) */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -432,7 +433,7 @@ static const v6item_t catModes[]   =
     {"Sonde", V_M_SONDE},   {"SSTV", V_M_SSTV}, {"ISM 433", V_M_ISM},
     {"Marine", V_M_MARINE}, {"ACARS", V_M_ACARS}, {"Histo", V_HISTO},
 #ifdef PLATFORM_RT950
-    {"HF", V_M_HF},
+    {"HF", V_M_HF},         {"Satellites", V_M_SAT},
 #endif
 };
 #ifdef PLATFORM_RD55
@@ -556,6 +557,7 @@ static color_t itemColor(uint8_t id)
         case V_M_MARINE: return th_modeColor(DEC_MARINE);
         case V_M_ACARS:  return th_modeColor(DEC_ACARS);
         case V_M_HF:     return th_rgb(  0, 255, 255);
+        case V_M_SAT:    return th_rgb( 90, 170, 255);
         case V_M_DMR:    return th_rgb(255, 150,  40);
         case V_DMRID:    return th_rgb(255, 176,   0);
         case V_DMRTG:    return th_rgb(  0, 224, 255);
@@ -681,6 +683,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_M_MARINE: *a = icon_radio_a;    *b = icon_radio_b;    break;
         case V_M_ACARS:  *a = icon_acars_a;    *b = icon_acars_b;    break;
         case V_M_HF:     *a = icon_afspec_a;   *b = icon_afspec_b;   break;
+        case V_M_SAT:    *a = icon_satellites_a; *b = icon_satellites_b; break;
         case V_M_DMR:    *a = icon_mic_a;      *b = icon_mic_b;      break;
         case V_DMRID:    *a = icon_sysinf_a;   *b = icon_sysinf_b;   break;
         case V_DMRTG:    *a = icon_banks_a;    *b = icon_banks_b;    break;
@@ -738,6 +741,7 @@ static bool isAction(uint8_t id)
         case V_CHSAVE: case V_CHDEL: case V_CHAPRS: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX:
         case V_M_SARSAT: case V_M_APRS: case V_M_POCSAG: case V_APRSRX: case V_M_MARINE: case V_M_ACARS:
         case V_M_SONDE: case V_M_SSTV: case V_M_ISM: case V_M_DMR: case V_HISTO: case V_M_HF:
+        case V_M_SAT:
             return true;
         default:
             return false;
@@ -1699,6 +1703,7 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_M_MARINE: snprintf(buf, len, "AIS DSC"); break;
         case V_M_ACARS:  snprintf(buf, len, "131.725"); break;
         case V_M_HF:     snprintf(buf, len, "SI4732"); break;
+        case V_M_SAT:    snprintf(buf, len, "Doppler"); break;
         case V_M_DMR:    snprintf(buf, len, "VFO"); break;
         default:
             buf[0] = '\0';
@@ -1958,6 +1963,12 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             if(state.channel.mode == OPMODE_DECODER) _ui_closeMode(sync_rtx);
             state.ui_screen = MENU_TOP;
             hf_open(ui, sync_rtx);
+            break;
+        case V_M_SAT:
+            /* the VFO in FM: the screen follows a satellite with it */
+            if(state.channel.mode == OPMODE_DECODER) _ui_closeMode(sync_rtx);
+            state.ui_screen = MENU_TOP;
+            sat_open(ui, sync_rtx);
             break;
 #endif
 #ifndef CONFIG_NO_DMR

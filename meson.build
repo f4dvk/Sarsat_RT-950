@@ -861,6 +861,9 @@ rt950_src = ['platform/targets/RT-950/platform.c',
              'platform/drivers/GPS/nmea_rbuf.c',
              'platform/drivers/baseband/radio_RT950.c',
              'platform/drivers/baseband/si4732_RT950.c',
+             'openrtx/src/core/satorbit.c',
+             'openrtx/src/core/sattable.c',
+             'openrtx/src/ui/default/ui_sat.c',
              'openrtx/src/protocols/DECODERS/dec_ft8.c',
              'openrtx/src/protocols/DECODERS/dec_ft8_ui.c',
              'openrtx/src/protocols/DECODERS/dec_hftext.c',
@@ -1158,7 +1161,10 @@ foreach f : rt950_src
     rt950_main_src += f
   endif
 endforeach
-rt950_fpu_args = rt950_args + ['-mcpu=cortex-m4', '-mfpu=fpv4-sp-d16', '-mfloat-abi=softfp']
+rt950_fpu_args = rt950_args + ['-mcpu=cortex-m4', '-mfpu=fpv4-sp-d16', '-mfloat-abi=softfp',
+                               # sqrtf() as the vsqrt instruction, not the software
+                               # function of the library (errno is never read)
+                               '-fno-math-errno']
 rt950_fpu_lib  = static_library('rt950_fpu', rt950_fpu_files,
                                 include_directories : rt950_inc,
                                 c_args              : rt950_fpu_args,

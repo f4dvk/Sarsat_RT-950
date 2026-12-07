@@ -74,8 +74,13 @@ data class RadioStatus(
     val rxMode: Int = 0xFF,       // canal FM : b0-1 FM/DISC/AM, b4 narrow ; FF sinon
     val model: Int = 1,           // 1 = RD-55 Pro, 2 = RT-950 Pro
     val ssb: Int = -1,            // RT-950, patch SSB : 0 absent, 1 en mémoire, 2 dans le firmware ; -1 firmware ancien
+    val sats: Int = -1,           // RT-950, satellites dans le poste ; -1 firmware sans satellites
+    val satMade: Long = 0,        // date de cette table (s UTC), celle que l'appli lui a donnée
+    val hf: Int = -1,             // RT-950 : b7 écran HF ouvert, b0-2 son décodeur (1 FT8, 2 SSTV, 3 CW, 4 RTTY) ; -1 firmware sans HFREAD
     val at: Long = 0,             // dernière mise à jour (périmé si vieux)
 ) {
+    val hfOpen: Boolean get() = hf >= 0 && (hf and 0x80) != 0
+
     /** Nom du poste connecté, pour le titre de l'appli. */
     val modelName: String get() = if (model == 2) "RT-950" else "RD-55"
 
@@ -83,7 +88,11 @@ data class RadioStatus(
     val narrow: Boolean get() = (rxMode and 0x10) != 0
 
     companion object {
-        val KINDS = arrayOf("SARSAT", "APRS", "POCSAG", "SONDE", "SSTV", "ISM", "MARINE", "ACARS")
+        val KINDS = arrayOf("SARSAT", "APRS", "POCSAG", "SONDE", "SSTV", "ISM", "MARINE", "ACARS",
+            "FT8", "CW", "RTTY")
+        /** Les modes que la télécommande sait choisir (MODESET) : FT8, CW et RTTY
+         *  sont ceux de l'écran HF du poste, choisis sur le poste. */
+        val SWITCHABLE: List<String> = KINDS.take(8)
         fun kindName(k: Int): String = KINDS.getOrNull(k) ?: if (k == 0xFF) "FM" else "?"
     }
 }
@@ -230,6 +239,8 @@ data class MsgUi(
     val sstv: SstvRx = SstvRx(),               // l'image SSTV reçue par le poste
     val panel: RadioPanel = RadioPanel(),      // l'écran du RT-950 (onglet Écran)
     val channels: ChannelList = ChannelList(), // canaux mémoire (onglet Canaux)
+    val hf: HfUi = HfUi(),                     // récepteur HF du RT-950 (onglet HF)
+    val spots: Map<String, Ft8Spot> = emptyMap(), // stations FT8 à locator (carte)
 )
 
 /**
@@ -339,6 +350,8 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                 _state.update { it.copy(link = LinkState.Connected, note = "") }
                 // rattrapage : où en est l'ack (le poste a continué sans nous)
                 t.write(Proto.frame(Proto.MSGSTATE, nextSeq()))
+                // l'heure du téléphone : les satellites en ont besoin sans GPS
+                t.write(timeFrame())
                 // Interrogation régulière : chaque POLL maintient la liaison
                 // active et tire un élément (état / station / message). Plus
                 // vite quand ça défile, au ralenti sinon. En pause pendant la
@@ -381,6 +394,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                             lending = false
                             // la liaison a pu tomber pendant le transfert
                             t.write(Proto.frame(Proto.MSGSTATE, nextSeq()))
+                            t.write(timeFrame())
                         }
                         is ByteArray -> for (r in parser.feed(got)) dispatch(r)
                         else -> throw TransferException("liaison coupée")
@@ -400,6 +414,10 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
     }
 
     private fun nextSeq(): Int { seq = seq % 255 + 1; return seq }
+
+    /** TIMESET : l'heure UTC du téléphone, en secondes. */
+    private fun timeFrame(): ByteArray =
+        Proto.frame(Proto.TIMESET, nextSeq(), Proto.le32((System.currentTimeMillis() / 1000).toInt()))
 
     /**
      * La prochaine requête du poller : POLL d'ordinaire ; quand l'écran
@@ -431,6 +449,18 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
             if (now - panelAsked > 500) {
                 panelAsked = now
                 return Proto.frame(Proto.PANEL, nextSeq())
+            }
+        }
+        // Récepteur HF du RT-950 : messages FT8 et texte CW / RTTY, chaque
+        // seconde quand son écran est ouvert (ou l'onglet HF visible), aussitôt
+        // tant que le poste en a d'autres (1 POLL sur 3 gardé)
+        if (hfWatch || _state.value.status.hfOpen) {
+            hfTick++
+            val now = System.currentTimeMillis()
+            if ((hfMore && hfTick % 3 != 0) || now - hfAsked > 1_000) {
+                hfAsked = now
+                return Proto.frame(Proto.HFREAD, nextSeq(),
+                    Proto.le32(ft8Last.toInt()) + Proto.le32(txtPos.toInt()))
             }
         }
         if (imgWatch) {
@@ -495,6 +525,60 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
     @Volatile private var panelAsked = 0L
     fun watchPanel(on: Boolean) { panelWatch = on; panelAsked = 0 }
 
+    /* Récepteur HF : où en est l'appli dans les messages FT8 et le texte du poste */
+    @Volatile private var hfWatch = false
+    @Volatile private var hfMore = false
+    @Volatile private var hfAsked = 0L
+    private var hfTick = 0
+    @Volatile private var ft8Last = 0L
+    private var ft8Uid = 0L                       // numéro des messages dans l'appli (Ft8Msg.uid)
+    @Volatile private var txtPos = 0L
+    private var txtSynced = false
+
+    /** L'onglet HF est visible : interroger le poste même s'il n'a pas l'écran HF. */
+    fun watchHf(on: Boolean) { hfWatch = on; if (on) hfAsked = 0 }
+
+    /** Vide les messages FT8 et le texte reçus (côté appli). */
+    fun clearHf() { _state.update { it.copy(hf = it.hf.copy(ft8 = emptyList(), text = "")) } }
+
+    /** Retire de la carte les stations FT8. */
+    fun clearSpots() { _state.update { it.copy(spots = emptyMap()) } }
+
+    private fun hfReply(h: HfReply) {
+        val now = System.currentTimeMillis()
+        // FT8 : une numérotation qui recule = le poste a redémarré
+        if (h.ft8Newest < ft8Last) ft8Last = 0
+        val fresh = h.ft8.filter { it.seq > ft8Last }.map { it.copy(uid = ++ft8Uid) }
+        if (h.ft8.isNotEmpty()) ft8Last = maxOf(ft8Last, h.ft8.last().seq)
+        else if (h.ft8First > h.ft8Newest) ft8Last = h.ft8Newest    // effacés dans le poste
+        // texte : un total qui recule = redémarrage ; un saut = des caractères perdus
+        if (h.txtTotal < txtPos) txtPos = h.txtStart
+        var add = ""
+        if (txtSynced && h.txtStart > txtPos) add = " … "
+        add += h.text
+        txtPos = h.txtStart + h.text.length
+        txtSynced = true
+        hfMore = h.ft8Newest > ft8Last || h.txtTotal > txtPos
+
+        _state.update { st ->
+            var spots = st.spots
+            for (m in fresh) {
+                val (call, grid) = m.grid ?: continue
+                val (lat, lon) = HfParse.center(grid)
+                val n = (spots[call]?.count ?: 0) + 1
+                spots = spots + (call to Ft8Spot(call, grid, lat, lon, m.snr, m.hz, m.text, m.at, n))
+            }
+            if (spots.size > 600)
+                spots = spots.values.sortedByDescending { it.at }.take(500).associateBy { it.call }
+            st.copy(spots = spots, hf = st.hf.copy(open = h.open, dec = h.dec, mode = h.mode,
+                hz = h.hz, clock = h.clock, status = h.status,
+                ft8 = if (fresh.isEmpty()) st.hf.ft8 else (fresh.asReversed() + st.hf.ft8).take(HfUi.FT8_KEEP),
+                text = if (add.isEmpty()) st.hf.text else (st.hf.text + add).takeLast(HfUi.TEXT_KEEP),
+                at = now))
+        }
+        if (fresh.isNotEmpty()) log("← FT8 ${fresh.size} message(s)")
+    }
+
     /** VFO en service du RT-950 (0 = A, 1 = B, 2 = C), comme sa touche A/B/C. */
     suspend fun vfoSel(vfo: Int): Boolean = send(Proto.VFOSEL, byteArrayOf(vfo.toByte()))
 
@@ -540,6 +624,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         Proto.HELLO -> "HELLO"; Proto.MSGSEND -> "ENVOI"; Proto.RPTSEND -> "REPORT"
         Proto.SARSEND -> "SARSAT"; Proto.DECRX -> "DECODE"; Proto.IMGINFO -> "IMGINFO"
         Proto.IMGREAD -> "IMGLIGNE"; Proto.SSTVTX -> "SSTVTX"; Proto.MODESET -> "MODE"
+        Proto.HFREAD -> "HF"
         else -> "0x%02X".format(type)
     }
 
@@ -567,6 +652,10 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     rxMode = if (p.size >= 11) p[10].toInt() and 0xFF else 0xFF,
                     model = if (p.size >= 12) p[11].toInt() and 0xFF else 1,
                     ssb = if (p.size >= 13) p[12].toInt() and 0xFF else -1,
+                    sats = if (p.size >= 18) p[13].toInt() and 0xFF else -1,
+                    satMade = if (p.size >= 18) ((p[14].toLong() and 0xFF) or ((p[15].toLong() and 0xFF) shl 8) or
+                        ((p[16].toLong() and 0xFF) shl 16) or ((p[17].toLong() and 0xFF) shl 24)) else 0,
+                    hf = if (p.size >= 19) p[18].toInt() and 0xFF else -1,
                     at = System.currentTimeMillis())) }
             }
             pollFast = false
@@ -617,6 +706,11 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                 _state.update { it.copy(channels = it.channels.copy(
                     items = it.channels.items + (pos to c), loading = left > 0)) }
             } else _state.update { it.copy(channels = it.channels.copy(loading = left > 0)) }
+            return
+        }
+        // Le récepteur HF du RT-950 : son état, ses messages FT8, son texte
+        if (type == Proto.HFREAD) {
+            HfParse.reply(r.payload)?.let { hfReply(it) }
             return
         }
         // L'écran du RT-950 : état commun (13 octets) puis trois VFO de 25 octets

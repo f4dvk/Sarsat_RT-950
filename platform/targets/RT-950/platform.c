@@ -551,3 +551,117 @@ uint16_t rd55_adc1(uint8_t channel)
 }
 #endif
 
+
+/*
+ * Code overlays (overlay_RT950.h, linker_script.ld): one shared RAM area,
+ * the group in use copied there from the flash. Who may take it is decided
+ * under ovMtx: a running decoder (rtx thread) or the satellites screen (user
+ * interface thread) hold it.
+ */
+#include "overlay_RT950.h"
+#include "rtx/decoders.h"
+#include <string.h>
+#include <interfaces/delays.h>
+
+#define OV_SPAN(n) extern uint8_t __load_start_##n[], __load_stop_##n[];
+OV_SPAN(ov_sat) OV_SPAN(ov_hf) OV_SPAN(ov_sstv) OV_SPAN(ov_pocsag)
+OV_SPAN(ov_sonde) OV_SPAN(ov_ism) OV_SPAN(ov_marine) OV_SPAN(ov_acars)
+extern uint8_t _ov_vma[];
+
+static const struct { const uint8_t *from, *to; } ovSpan[RT950_OV_COUNT] =
+{
+    [RT950_OV_SAT]    = { __load_start_ov_sat,    __load_stop_ov_sat    },
+    [RT950_OV_HF]     = { __load_start_ov_hf,     __load_stop_ov_hf     },
+    [RT950_OV_SSTV]   = { __load_start_ov_sstv,   __load_stop_ov_sstv   },
+    [RT950_OV_POCSAG] = { __load_start_ov_pocsag, __load_stop_ov_pocsag },
+    [RT950_OV_SONDE]  = { __load_start_ov_sonde,  __load_stop_ov_sonde  },
+    [RT950_OV_ISM]    = { __load_start_ov_ism,    __load_stop_ov_ism    },
+    [RT950_OV_MARINE] = { __load_start_ov_marine, __load_stop_ov_marine },
+    [RT950_OV_ACARS]  = { __load_start_ov_acars,  __load_stop_ov_acars  },
+};
+
+static pthread_mutex_t  ovMtx   = PTHREAD_MUTEX_INITIALIZER;
+static volatile uint8_t ovNow   = RT950_OV_NONE;
+static volatile bool    ovDec   = false;    /* a decoder of the area runs  */
+static volatile bool    ovSat   = false;    /* the satellites hold it      */
+
+uint8_t rt950_ovOfDecoder(uint8_t kind)
+{
+    switch(kind)
+    {
+        case DEC_SSTV:   return RT950_OV_SSTV;
+        case DEC_POCSAG: return RT950_OV_POCSAG;
+        case DEC_SONDE:  return RT950_OV_SONDE;
+        case DEC_ISM:    return RT950_OV_ISM;
+        case DEC_MARINE: return RT950_OV_MARINE;
+        case DEC_ACARS:  return RT950_OV_ACARS;
+        case DEC_FT8:
+        case DEC_CW:
+        case DEC_RTTY:   return RT950_OV_HF;
+        default:         return RT950_OV_NONE;  /* SARSAT, APRS: in the flash */
+    }
+}
+
+/* under ovMtx */
+static void ovCopy(uint8_t id)
+{
+    if(ovNow == id) return;
+    ovNow = RT950_OV_NONE;
+    memcpy(_ov_vma, ovSpan[id].from, (size_t) (ovSpan[id].to - ovSpan[id].from));
+    __DSB();
+    __ISB();
+    ovNow = id;
+}
+
+bool rt950_ovDecoderBegin(uint8_t id)
+{
+    if((id == RT950_OV_NONE) || (id >= RT950_OV_COUNT)) return true;
+    pthread_mutex_lock(&ovMtx);
+    bool ok = !ovSat;
+    if(ok)
+    {
+        ovCopy(id);
+        ovDec = true;
+    }
+    pthread_mutex_unlock(&ovMtx);
+    return ok;
+}
+
+void rt950_ovDecoderEnd(void)
+{
+    ovDec = false;
+}
+
+bool rt950_ovSatTry(void)
+{
+    pthread_mutex_lock(&ovMtx);
+    ovSat = true;                           /* no decoder of the area starts */
+    bool ok = !ovDec;
+    if(ok) ovCopy(RT950_OV_SAT);
+    pthread_mutex_unlock(&ovMtx);
+    return ok;
+}
+
+void rt950_ovSatRelease(void)
+{
+    ovSat = false;
+}
+
+bool rt950_ovIs(uint8_t id)
+{
+    return ovNow == id;
+}
+
+uint32_t rt950_ovCheck(uint8_t *id, uint32_t *bytes)
+{
+    uint8_t g = ovNow;
+    *id    = g;
+    *bytes = 0;
+    if((g == RT950_OV_NONE) || (g >= RT950_OV_COUNT)) return 0;
+    uint32_t n = (uint32_t) (ovSpan[g].to - ovSpan[g].from);
+    *bytes = n;
+    uint32_t bad = 0;
+    const uint32_t *r = (const uint32_t *) _ov_vma, *f = (const uint32_t *) ovSpan[g].from;
+    for(uint32_t i = 0; i < n / 4u; i++) if(r[i] != f[i]) bad++;
+    return bad;
+}

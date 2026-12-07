@@ -275,7 +275,7 @@ fun DecodeScreen(model: MainViewModel) {
             FilterChip(selected = ui.status.kind == 0xFF && ui.status.at != 0L,
                 onClick = { scope.launch { model.messages.setMode(0xFF) } },
                 enabled = connected, colors = chipGreen(), label = { Text("FM") })
-            RadioStatus.KINDS.forEachIndexed { k, name ->
+            RadioStatus.SWITCHABLE.forEachIndexed { k, name ->
                 FilterChip(selected = ui.status.kind == k,
                     onClick = { scope.launch { model.messages.setMode(k) } },
                     enabled = connected, colors = chipGreen(), label = { Text(name) })

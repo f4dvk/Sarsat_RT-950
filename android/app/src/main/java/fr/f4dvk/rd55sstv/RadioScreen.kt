@@ -289,7 +289,7 @@ fun RadioScreen(model: MainViewModel) {
                             containerColor = if (cur) Color(0xFF1F7A43) else Color(0xFF2F7BFF))) { Text(name) }
                 }
                 Text("Décodeurs", color = ScrLabel, fontSize = 12.sp)
-                RadioStatus.KINDS.toList().chunked(4).forEachIndexed { row, names ->
+                RadioStatus.SWITCHABLE.chunked(4).forEachIndexed { row, names ->
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         names.forEachIndexed { j, name ->
                             val k = row * 4 + j

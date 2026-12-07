@@ -47,11 +47,15 @@ object Proto {
     const val CHREAD = 0x21    // lire un canal (position)
     const val CHWRITE = 0x22   // écrire un canal (position, FFFF = nouveau)
     const val CHDEL = 0x23     // supprimer un canal
+    const val TIMESET = 0x24   // RT-950 : l'heure du téléphone (UTC), pour les satellites
+    const val HFREAD = 0x25    // RT-950 : récepteur HF, messages FT8 et texte CW / RTTY
 
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1
     /** RT-950 : le patch SSB du SI4732 au lieu d'une image (même BEGIN / DATA / END). */
     const val FORMAT_SSB = 0x53
+    /** RT-950 : la table des satellites (éléments et fréquences). */
+    const val FORMAT_SAT = 0x4B
 
     const val OK = 0
     const val REFUSED = 1
@@ -82,6 +86,14 @@ object Proto {
         REFUSED -> "refusé : la zone du patch dans la mémoire du poste contient d'autres données"
         CHECKSUM -> "le patch n'est pas arrivé intact dans le poste"
         BUSY -> "le poste est en train de charger le patch : quittez l'écran HF et recommencez"
+        else -> statusText(status)
+    }
+
+    /** Les mêmes réponses, pour l'envoi de la table des satellites. */
+    fun satStatusText(status: Int): String = when (status) {
+        REFUSED -> "refusé : la zone des satellites dans la mémoire du poste contient d'autres données"
+        CHECKSUM -> "la table n'est pas arrivée intacte dans le poste"
+        BADREQ -> "table refusée par le poste (firmware trop ancien ?)"
         else -> statusText(status)
     }
 
@@ -161,7 +173,7 @@ class ReplyParser {
             // un octet de type hors protocole = pas un début de trame : on se
             // resynchronise tout de suite au lieu d'attendre une longueur fantôme
             val t = buf[i + 1].toInt() and 0x7F
-            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.CHDEL) { i++; continue }
+            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.HFREAD) { i++; continue }
             val n = buf[i + 3].toInt() and 0xFF
             if (n > 168) { i++; continue }              // IMGREAD 161, DECRX ≤ 160
             if (buf.size - i < n + 6) break

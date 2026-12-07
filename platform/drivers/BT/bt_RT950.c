@@ -387,6 +387,14 @@ void rd55bt_task(void)
         rt950_log("RT950 ramcode %08lx-%08lx: %lu words differ, first at %08lx",
                   (unsigned long) &_ramcode, (unsigned long) &_eramcode,
                   (unsigned long) bad, (unsigned long) first);
+        /* the overlay in the RAM area against its copy (overlay_RT950.h) */
+        {
+            extern uint32_t rt950_ovCheck(uint8_t *id, uint32_t *bytes);
+            uint8_t  g = 0;
+            uint32_t n = 0, d = rt950_ovCheck(&g, &n);
+            rt950_log("RT950 overlay %u: %lu bytes, %lu words differ", g,
+                      (unsigned long) n, (unsigned long) d);
+        }
     }
     if(hfReq)
     {

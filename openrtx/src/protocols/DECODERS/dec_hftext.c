@@ -15,6 +15,30 @@ static char     status[40];
 static uint16_t markA = 0, markB = 0;
 static volatile bool lsb = false, rev = false, rst = false;
 
+/* the stream for the application: what was written, newlines included */
+static char     ring[HFT_RING];
+static uint32_t ringN = 0;
+
+static void ringPut(char c)
+{
+    if((c == '\n') && ((ringN == 0) || (ring[(ringN - 1u) % HFT_RING] == '\n'))) return;
+    ring[ringN % HFT_RING] = c;
+    ringN++;
+}
+
+uint8_t hft_textSince(uint32_t pos, char *out, uint8_t max, uint32_t *start, uint32_t *total)
+{
+    pthread_mutex_lock(&mx);
+    uint32_t oldest = (ringN > HFT_RING) ? (ringN - HFT_RING) : 0;
+    if((pos < oldest) || (pos > ringN)) pos = oldest;
+    uint8_t n = 0;
+    for(uint32_t i = pos; (i < ringN) && (n < max); i++) out[n++] = ring[i % HFT_RING];
+    *start = pos;
+    *total = ringN;
+    pthread_mutex_unlock(&mx);
+    return n;
+}
+
 static void newLine(void)
 {
     cur = (uint8_t) ((cur + 1) % HFT_LINES);
@@ -25,6 +49,7 @@ static void newLine(void)
 void hft_clear(void)
 {
     pthread_mutex_lock(&mx);
+    ringPut('\n');                      /* the application starts a line   */
     memset(lines, 0, sizeof(lines));
     cur = 0;
     col = 0;
@@ -39,10 +64,12 @@ void hft_putc(char c)
     if((c == '\n') || (c == '\r'))
     {
         if(col > 0) newLine();
+        ringPut('\n');
     }
     else if((c >= ' ') && (c <= '~'))
     {
         if((c == ' ') && (col == 0)) { pthread_mutex_unlock(&mx); return; }
+        ringPut(c);
         if(col >= HFT_COLS)
         {
             /* the word goes on the next line when there is a space to cut at */

@@ -240,6 +240,11 @@ static void savedChannel(channel_t *ch)
 {
     // from a codeplug channel the VFO is the one put aside (MR <-> VFO)
     *ch = state.chan_mem ? state.vfo_channel : state.channel;
+    #ifdef PLATFORM_RT950
+    // a satellite followed: the channel as it was before (its Doppler steps
+    // would write the flash every few seconds)
+    if(state.sat_on && !state.chan_mem) *ch = state.sat_prev;
+    #endif
     if(ch->mode == OPMODE_DECODER)
     {
         ch->mode = OPMODE_FM;

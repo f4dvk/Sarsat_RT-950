@@ -29,6 +29,13 @@ void    hft_putc(char c);
 /* the last n lines, oldest first, the line being written last; returns
  * how many */
 uint8_t hft_lines(char out[][HFT_COLS + 1], uint8_t n);
+/* for the application (btlink HFREAD): the characters written since the
+ * start, a newline for each line ended (and for a clear), numbered from 0;
+ * copies those from position pos (the oldest kept when pos is too old or
+ * ahead), returns how many; *start the position of the first one copied,
+ * *total the number written so far */
+#define HFT_RING   512
+uint8_t hft_textSince(uint32_t pos, char *out, uint8_t max, uint32_t *start, uint32_t *total);
 void    hft_setStatus(const char *s);
 void    hft_status(char *out, uint8_t len);
 /* tones shown on the scale (Hz, 0: none) */

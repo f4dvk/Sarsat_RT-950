@@ -18,6 +18,10 @@
 #ifdef PLATFORM_RT950
 #include "drivers/display/display_RT950.h"
 #include "drivers/baseband/si4732_RT950.h"
+#include "core/sattable.h"
+#include "protocols/DECODERS/dec_ft8.h"
+#include "protocols/DECODERS/dec_hftext.h"
+extern bool hf_linkState(uint8_t *dec, uint8_t *md, uint32_t *hz);     /* ui_hf.c */
 #endif
 #include "core/state.h"
 #include "interfaces/delays.h"
@@ -35,6 +39,7 @@ static uint32_t lastMs  = 0;
 
 static bool     active  = false;        /* between BEGIN and END            */
 static bool     toSsb   = false;        /* RT-950: the transfer is the SSB patch */
+static bool     toSat   = false;        /* RT-950: the table of the satellites */
 static uint32_t photoMs = 0;            /* last picture-protocol frame      */
 
 static uint32_t total   = 0, next = 0;
@@ -254,16 +259,84 @@ static uint8_t statusPayload(uint8_t *r)
     #ifdef PLATFORM_RT950
     r[11] = 2;                              /* model: RT-950 Pro */
     r[12] = si4732_patchWhere();            /* the SSB patch of the SI4732 */
-    return 13;
+    uint32_t made = 0;
+    r[13] = satt_count(&made);              /* the table of the satellites */
+    wr32(r + 14, made);
+    {
+        uint8_t  hd, hm;
+        uint32_t hz;
+        r[18] = hf_linkState(&hd, &hm, &hz) ? (uint8_t) (0x80u | (hd & 7u)) : 0;
+    }
+    return 19;
     #else
     r[11] = 1;                              /* RD-55 Pro */
     return 12;
     #endif
 }
 
+#ifdef PLATFORM_RT950
+/* HFREAD: the HF receiver, then its FT8 messages and the CW / RTTY text
+ * from where the application is, as much as one frame carries (sendFrame:
+ * 168 bytes); see btlink_RD55.h */
+#define HF_MAX  168
+static uint8_t   hfBuf[HF_MAX];
+static ft8_msg_t hfMsgs[4];
+
+static uint8_t hfPayload(const uint8_t *p, uint8_t len)
+{
+    uint32_t after = (len >= 4) ? rd32(p) : 0;
+    uint32_t pos   = (len >= 8) ? rd32(p + 4) : 0;
+    uint8_t  dec = 0, md = 0;
+    uint32_t hz  = 0;
+    bool     open = hf_linkState(&dec, &md, &hz);
+    ft8_info_t fi;
+    ft8_info(&fi);
+
+    uint8_t *b = hfBuf;
+    b[0] = (uint8_t) ((open ? 1u : 0u) | ((dec & 7u) << 1) | ((fi.clock & 3u) << 4));
+    b[1] = md;
+    wr32(b + 2, hz);
+    /* the line of state of the text decoders (speed, tones) */
+    char st[25] = "";
+    if(open && ((dec == 3) || (dec == 4))) hft_status(st, sizeof(st));
+    uint8_t sl = (uint8_t) strlen(st);
+    b[24] = sl;
+    memcpy(b + 25, st, sl);
+    uint8_t k = (uint8_t) (25u + sl);
+
+    uint32_t first = 0, newest = 0;
+    uint8_t  n = ft8_messagesAfter(after, hfMsgs, 4, &first, &newest), nf = 0;
+    for(; nf < n; nf++)
+    {
+        const ft8_msg_t *m = &hfMsgs[nf];
+        const char *z = memchr(m->text, 0, sizeof(m->text));
+        uint8_t tl = (uint8_t) ((z != NULL) ? (size_t) (z - m->text) : (sizeof(m->text) - 1));
+        if(k + 9u + tl > HF_MAX) break;             /* the next frame */
+        wr32(b + k, m->sod);
+        b[k + 4] = (uint8_t) m->snr;
+        b[k + 5] = (uint8_t) m->dt;
+        b[k + 6] = (uint8_t) m->hz;
+        b[k + 7] = (uint8_t) (m->hz >> 8);
+        b[k + 8] = tl;
+        memcpy(b + k + 9, m->text, tl);
+        k = (uint8_t) (k + 9u + tl);
+    }
+    wr32(b + 6, newest);
+    wr32(b + 10, first);
+    b[14] = nf;
+
+    uint32_t start = 0, total = 0;
+    uint8_t  nt = hft_textSince(pos, (char *) (b + k), (uint8_t) (HF_MAX - k), &start, &total);
+    wr32(b + 15, total);
+    wr32(b + 19, start);
+    b[23] = nt;
+    return (uint8_t) (k + nt);
+}
+#endif
+
 static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
 {
-    uint8_t r[16];
+    uint8_t r[20];
 
     /* a picture transfer owns the thin radio -> phone pipe: its frames
      * mark the moment, and the APRS pushes hold off (the station frames
@@ -294,8 +367,14 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
         case BTL_BEGIN:
             active = false;
             toSsb  = false;
+            toSat  = false;
             if(len != 7) r[0] = BTL_BADREQ;
             #ifdef PLATFORM_RT950
+            else if(p[0] == BTL_FMT_SAT)
+            {
+                r[0]  = statusOf(satt_begin(rd32(p + 1), (uint16_t) (p[5] | (p[6] << 8))));
+                toSat = (r[0] == BTL_OK);
+            }
             else if(p[0] == BTL_FMT_SSB)
             {
                 /* not while the SI4732 is loading the patch from there */
@@ -331,7 +410,8 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
                 else
                 {
                     #ifdef PLATFORM_RT950
-                    if(toSsb) r[0] = statusOf(si4732_patchData(off, p + 4, n));
+                    if(toSsb)      r[0] = statusOf(si4732_patchData(off, p + 4, n));
+                    else if(toSat) r[0] = statusOf(satt_data(off, p + 4, n));
                     else
                     #endif
                     r[0] = statusOf(sstvimg_storeData(off, p + 4, n));
@@ -352,6 +432,12 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
                 active = false;
                 toSsb  = false;
             }
+            else if(toSat)
+            {
+                r[0]   = statusOf(satt_end());
+                active = false;
+                toSat  = false;
+            }
             #endif
             else
             {
@@ -369,6 +455,7 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
         case BTL_ABORT:
             active = false;
             toSsb  = false;
+            toSat  = false;
             r[0]   = BTL_OK;
             reply(type, seq, r, 1);
             break;
@@ -638,6 +725,24 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             reply(type, seq, r, 2);
             break;
         }
+
+        case BTL_TIMESET:
+            /* the clock of the phone: the satellites need the time, a radio
+             * without a GPS fix has none (the GPS sets it again) */
+            if((len >= 4) && (rd32(p) > 1700000000u))
+            {
+                declog_setUtc(rd32(p));
+                r[0] = BTL_OK;
+            }
+            else r[0] = BTL_BADREQ;
+            reply(type, seq, r, 1);
+            break;
+
+        #ifdef PLATFORM_RT950
+        case BTL_HFREAD:
+            reply(type, seq, hfBuf, hfPayload(p, len));
+            break;
+        #endif
 
         default:
             break;

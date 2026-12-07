@@ -90,6 +90,13 @@ SECTIONS
          */
         *miosix-kernel*(.text .text.*)
         *mcu_AT32F403A*(.text .text.*)
+        /* called from everywhere: first, never past the fast part */
+        *lib_a-memcpy*(.text .text.*)
+        *lib_a-memset*(.text .text.*)
+        *libgcc.a:*(.text .text.*)
+        *core_input*(.text .text.*)
+        /* (core_threads, the loop of the user interface: ui.c around it is
+         * in the slow area anyway; room for the per-sample code, 2026-12-07) */
         *adc_stream_RT950*(.text .text.*)
         *dac_stream_RT950*(.text .text.*)
         *keyboard_RT950*(.text .text.*)
@@ -103,25 +110,24 @@ SECTIONS
         *OpMode_FM*(.text .text.*)
         *DECODERS_aprs_rx*(.text .text.* .rodata .rodata.*)
         *DECODERS_dec_aprs*(.text .text.*)
+        *OpMode_Decoder*(.text .text.*)
         /* SARSAT: every sample goes through the slicer, in double precision
          * software arithmetic (libgcc): left in the slow area, the decoder
          * stopped decoding once the 224 KB mode was on (2026-12-05) */
         *protocols_SARSAT_audio_slicer*(.text .text.*)
         *protocols_SARSAT_sarsat_decoder*(.text .text.*)
-        *SARSAT_dec406*(.text .text.*)
+        /* (SARSAT_dec406, the decoding of a frame once per burst every 50 s,
+         * left to the slow area: the fast one was full, 2026-12-07) */
         *SARSAT_sarsat_engine*(.text .text.*)
         *DECODERS_dec_sarsat*(.text .text.*)
-        *OpMode_Decoder*(.text .text.*)
-        *libgcc.a:*(.text .text.*)
-        *core_threads*(.text .text.*)
-        *core_input*(.text .text.*)
-        *lib_a-memcpy*(.text .text.*)
-        *lib_a-memset*(.text .text.*)
         _hot_end = .;
 
         /* the decoders that run from the RAM are left out here, see .data */
-        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35*) .text)
-        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35*) .text.*)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_hfspec*) .text)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_hfspec*) .text.*)
+        /* what the rest of the firmware calls in an overlay file while that
+         * group is not loaded (sstv_getView) */
+        *(.restext .restext.*)
         *(.gnu.linkonce.t.*)
         /* these sections for thumb interwork? */
         *(.glue_7)
@@ -134,8 +140,8 @@ SECTIONS
 
         . = ALIGN(4);
         /* .rodata: constant data */
-        *(.rodata)
-        *(.rodata.*)
+        *(EXCLUDE_FILE(*ft8_lib_ft8_constants*) .rodata)
+        *(EXCLUDE_FILE(*ft8_lib_ft8_constants*) .rodata.*)
         *(.gnu.linkonce.r.*)
 
         /* C++ Static constructors/destructors (eabi) */
@@ -199,47 +205,11 @@ SECTIONS
         _data = .;
         *(.data)
         *(.data.*)
-        /*
-         * Code run from the RAM. The fast part of the flash is full (hot
-         * block above) and what is left of it is slow in the 224 KB mode:
-         * the SSTV decoder, which works on every sample, made the whole
-         * radio lag (user, 2026-12-05). The RAM has no wait state and the
-         * 224 KB mode leaves room: the decoders that work sample by sample
-         * are copied there with .data at start-up. The linker adds the long
-         * branches between the flash and the RAM.
-         */
+        /* (The decoders that work sample by sample were copied here at
+         * start-up, all of them: 52 kB of the RAM for good. They are now
+         * overlays below, one at a time.) */
         . = ALIGN(4);
         _ramcode = .;
-        *DECODERS_sstv_decoder*(.text .text.*)
-        *DECODERS_dec_sstv*(.text .text.*)
-        *DECODERS_cordic*(.text .text.*)
-        *DECODERS_half_band_filter2*(.text .text.*)
-        *DECODERS_pocsag*(.text .text.*)
-        *DECODERS_flex*(.text .text.*)
-        *DECODERS_dec_pocsag*(.text .text.*)
-        *DECODERS_sonde_*(.text .text.*)
-        *DECODERS_dec_sonde*(.text .text.*)
-        *DECODERS_dec_ism*(.text .text.*)
-        *DECODERS_ookpulse*(.text .text.*)
-        *DECODERS_fskburst*(.text .text.*)
-        *DECODERS_ais*(.text .text.*)
-        *DECODERS_dsc*(.text .text.*)
-        *DECODERS_dec_marine*(.text .text.*)
-        *DECODERS_dec_acars*(.text .text.*)
-        /* ISM, analysis of an FSK burst: five devices, six phases, two
-         * polarities, eight bit flips each -- 450 ms from the slow flash
-         * in software floating point, and the hiss alone starts it several
-         * times a second: the decoder was deaf most of the time
-         * (2026-12-06) */
-        *rtl433_rtl433_glue*(.text .text.*)
-        *rtl433_bitbuffer*(.text .text.*)
-        *rtl433_util*(.text .text.*)
-        *rtl433_bresser_5in1*(.text .text.*)
-        *rtl433_bresser_6in1*(.text .text.*)
-        *rtl433_bresser_7in1*(.text .text.*)
-        *rtl433_lacrosse_tx34*(.text .text.*)
-        *rtl433_lacrosse_tx35*(.text .text.*)
-        . = ALIGN(4);
         _eramcode = .;
         *(.gnu.linkonce.d.*)
         . = ALIGN(8);
@@ -247,6 +217,90 @@ SECTIONS
     } > ram AT > flash
 
     _etext = LOADADDR(.data);
+
+    /*
+     * Overlays (platform.c, rt950_ov*): code that never runs together shares
+     * one RAM area, where it runs without wait states; each group is copied
+     * there from the flash when it starts. A decoder works sample by sample:
+     * from the slow part of the flash it made the whole radio lag (SSTV,
+     * 2026-12-05), and kept in the RAM for good, all of them took 52 kB of
+     * it. One decoder runs at a time (OpMode_Decoder loads its group); the
+     * satellites screen runs none of these (user, 2026-12-07: what can never
+     * run together is not kept in the background). NOCROSSREFS: a group may
+     * not call another one. What the rest of the firmware reads of a decoder
+     * while it is not running stays in the flash (section .restext).
+     */
+    OVERLAY : NOCROSSREFS AT (LOADADDR(.data) + SIZEOF(.data))
+    {
+        .ov_sat
+        {
+            *core_satorbit*(.text .text.*)
+            *(.ov_sat .ov_sat.*)
+            . = ALIGN(4);
+        }
+        .ov_hf
+        {
+            *DECODERS_dec_ft8.c.o(.text .text.*)
+            *DECODERS_dec_cw*(.text .text.*)
+            *DECODERS_dec_rtty*(.text .text.*)
+            *DECODERS_hfspec*(.text .text.*)
+            *ft8_lib_ft8_constants*(.rodata .rodata.*)
+            . = ALIGN(4);
+        }
+        .ov_sstv
+        {
+            *DECODERS_sstv_decoder*(.text .text.*)
+            *DECODERS_dec_sstv*(.text .text.*)
+            *DECODERS_cordic*(.text .text.*)
+            *DECODERS_half_band_filter2*(.text .text.*)
+            . = ALIGN(4);
+        }
+        .ov_pocsag
+        {
+            *DECODERS_pocsag*(.text .text.*)
+            *DECODERS_flex*(.text .text.*)
+            *DECODERS_dec_pocsag*(.text .text.*)
+            . = ALIGN(4);
+        }
+        .ov_sonde
+        {
+            *DECODERS_sonde_*(.text .text.*)
+            *DECODERS_dec_sonde*(.text .text.*)
+            . = ALIGN(4);
+        }
+        .ov_ism
+        {
+            *DECODERS_dec_ism*(.text .text.*)
+            *DECODERS_ookpulse*(.text .text.*)
+            *DECODERS_fskburst*(.text .text.*)
+            /* analysis of an FSK burst: five devices, six phases, two
+             * polarities, eight bit flips each -- 450 ms from the slow flash
+             * in software floating point, the decoder was deaf most of the
+             * time (2026-12-06) */
+            *rtl433_rtl433_glue*(.text .text.*)
+            *rtl433_bitbuffer*(.text .text.*)
+            *rtl433_util*(.text .text.*)
+            *rtl433_bresser_5in1*(.text .text.*)
+            *rtl433_bresser_6in1*(.text .text.*)
+            *rtl433_bresser_7in1*(.text .text.*)
+            *rtl433_lacrosse_tx34*(.text .text.*)
+            *rtl433_lacrosse_tx35*(.text .text.*)
+            . = ALIGN(4);
+        }
+        .ov_marine
+        {
+            *DECODERS_ais*(.text .text.*)
+            *DECODERS_dsc*(.text .text.*)
+            *DECODERS_dec_marine*(.text .text.*)
+            . = ALIGN(4);
+        }
+        .ov_acars
+        {
+            *DECODERS_dec_acars*(.text .text.*)
+            . = ALIGN(4);
+        }
+    } > ram
+    _ov_vma = ADDR(.ov_sat);
 
     /* .bss section: uninitialized global variables go to ram */
     _bss_start = .;

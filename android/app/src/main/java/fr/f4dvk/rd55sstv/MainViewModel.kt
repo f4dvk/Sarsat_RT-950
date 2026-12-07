@@ -12,6 +12,8 @@ import fr.f4dvk.rd55sstv.link.Proto
 import fr.f4dvk.rd55sstv.link.SsbPatch
 import fr.f4dvk.rd55sstv.link.Transfer
 import fr.f4dvk.rd55sstv.link.TransferException
+import fr.f4dvk.rd55sstv.link.LinkState
+import fr.f4dvk.rd55sstv.sat.SatRepo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -185,7 +187,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun send() {
         val data = jpeg ?: return
-        if (_state.value.step.busy || _ssb.value.busy) return
+        if (_state.value.step.busy || _ssb.value.busy || _satStep.value.busy) return
         sendJob = viewModelScope.launch {
             transfer(data, Proto.FORMAT_JPEG, Proto::statusText,
                 show = { s -> _state.update { it.copy(step = s) } },
@@ -209,7 +211,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * (.BTF Radtel) et l'envoie au poste, qui le garde dans sa mémoire.
      */
     fun installSsb(uri: Uri) {
-        if (_state.value.step.busy || _ssb.value.busy) return
+        if (_state.value.step.busy || _ssb.value.busy || _satStep.value.busy) return
         ssbJob = viewModelScope.launch {
             _ssb.value = Step.Connecting
             val file = withContext(Dispatchers.IO) {
@@ -252,6 +254,70 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun dismissSsb() {
         if (!_ssb.value.busy) _ssb.value = Step.Idle
+    }
+
+    /** Les satellites du RT-950 : données téléchargées, choix, table du poste. */
+    val sats = SatRepo(app)
+
+    /** Envoi de la table des satellites au poste : où il en est. */
+    private val _satStep = MutableStateFlow<Step>(Step.Idle)
+    val satStep: StateFlow<Step> = _satStep
+    private var satJob: Job? = null
+    private var satAutoAt = 0L
+
+    init {
+        // éléments et fréquences : téléchargés d'office quand ils vieillissent
+        viewModelScope.launch {
+            while (true) {
+                runCatching { sats.refresh() }
+                kotlinx.coroutines.delay(3600_000L)
+            }
+        }
+        // le poste connecté reçoit la table quand la sienne n'est pas la même
+        viewModelScope.launch {
+            messages.state.collect { ui ->
+                val st = ui.status
+                if (ui.link != LinkState.Connected || st.model != 2 || st.sats < 0 || st.at == 0L) return@collect
+                val s = sats.ui.value
+                val now = System.currentTimeMillis()
+                if (s.auto && !s.downloading && s.selected > 0 && st.satMade != s.made &&
+                    now - satAutoAt > 10 * 60_000L && !_state.value.step.busy && !_ssb.value.busy &&
+                    !_satStep.value.busy) {
+                    satAutoAt = now
+                    sendSatellites(auto = true)
+                }
+            }
+        }
+    }
+
+    /** Envoie la table des satellites au poste. */
+    fun sendSatellites(auto: Boolean = false) {
+        if (_state.value.step.busy || _ssb.value.busy || _satStep.value.busy) return
+        val data = sats.table()
+        if (data == null) {
+            _satStep.value = Step.Failed("Aucun satellite choisi, ou aucune fréquence.")
+            return
+        }
+        val n = data[5].toInt() and 0xFF
+        satJob = viewModelScope.launch {
+            transfer(data, Proto.FORMAT_SAT, Proto::satStatusText,
+                show = { _satStep.value = it },
+                done = { _, _ -> (if (auto) "Mise à jour automatique : " else "") +
+                    "$n satellites dans le poste (Modes → Satellites)." },
+                cancelled = "Envoi annulé : le poste n'a plus de satellites, renvoyez la table.")
+        }
+    }
+
+    fun cancelSatellites() {
+        satJob?.cancel()
+    }
+
+    fun dismissSatellites() {
+        if (!_satStep.value.busy) _satStep.value = Step.Idle
+    }
+
+    fun refreshSatellites() {
+        viewModelScope.launch { sats.refresh(force = true) }
     }
 
     /**

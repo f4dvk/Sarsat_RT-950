@@ -1516,6 +1516,10 @@ static void rt950Panel(void)
     p.spectrum = (last_state.settings.afspec_off == 0) &&
                  (last_state.channel.mode == OPMODE_FM);
     p.rssi     = (int16_t) last_state.rssi;
+    {
+        extern uint8_t radio_rt950TxApc(void);
+        p.txApc = radio_rt950TxApc();
+    }
     p.vbat     = last_state.v_bat;
     p.charge   = last_state.charge;
 
@@ -1541,8 +1545,9 @@ static void rt950Panel(void)
         uint8_t a = last_state.settings.aprs_vfo;
         if((a >= 1) && (a <= 3)) p.vfo[a - 1].aprs = 1;
         p.dual = radio_rt950WatchOn();
-        /* the watch plays another VFO than the one in use: marked */
-        freq_t h = radio_rt950Heard();
+        /* the watch plays another VFO than the one in use: marked (never
+         * while transmitting: the meter shows the power of the VFO in use) */
+        freq_t h = tx ? 0 : radio_rt950Heard();
         p.rxRow = -1;
         for(uint8_t i = 0; (i < 3) && (h != 0); i++)
             if((i != sel) && (p.vfo[i].rxHz == h)) { p.vfo[i].heard = 1; p.rxRow = (int8_t) i; }
@@ -2181,6 +2186,13 @@ void ui_updateFSM(bool *sync_rtx)
     // UI redraw request is cancelled if we're in standby mode.
     redraw_needed = true;
     if(standby) redraw_needed = false;
+
+#ifdef PLATFORM_RT950
+    /* the satellites: passes, and the Doppler of the one followed, also
+     * while the screen is in standby */
+    if(state.ui_screen == MAIN_SAT) sat_tick(sync_rtx);
+    else                            sat_away();
+#endif
 
 #ifdef PLATFORM_RD55
     /* Remote control from the Bluetooth app (BTL_MODESET): switch the mode,
@@ -3151,6 +3163,10 @@ void ui_updateFSM(bool *sync_rtx)
             case MAIN_HF:
                 hf_key(&ui_state, msg, sync_rtx);
                 break;
+            // the satellites
+            case MAIN_SAT:
+                sat_key(&ui_state, msg, sync_rtx);
+                break;
             #endif
             // Zone menu screen
             case MENU_BANK:
@@ -3970,6 +3986,12 @@ void ui_updateFSM(bool *sync_rtx)
         // screen (DMR transmission with the PTT)
         bool inMemOrVfo = (state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM) ||
                           (state.ui_screen == MENU_DMRRX);
+#ifdef PLATFORM_RT950
+        /* and on the satellite followed, when its uplink can be sent: this
+         * rule switched it off at every key, the PTT did nothing there
+         * (user, 2026-12-07) */
+        if((state.ui_screen == MAIN_SAT) && sat_txAllowed()) inMemOrVfo = true;
+#endif
         if ((macro_menu == true) || ((inMemOrVfo == false) && (state.txDisable == false)))
         {
             state.txDisable = true;
@@ -4140,6 +4162,9 @@ bool ui_updateGUI()
         #ifdef PLATFORM_RT950
         case MAIN_HF:
             hf_draw(&ui_state);
+            break;
+        case MAIN_SAT:
+            sat_draw(&ui_state);
             break;
         #endif
         // Zone menu screen

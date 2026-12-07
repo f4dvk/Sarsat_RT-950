@@ -10,8 +10,10 @@
  * give a 1024-point FFT, bins of 6.25 Hz, the tone spacing: one row of the
  * waterfall of the slot, 440 columns from 200 to 2950 Hz, 4 bits each (3 dB
  * steps above the median of the row, the noise), for the first 88 symbols
- * (14.08 s): 38.7 kB of the 52 kB of the decoder arena; the FFT buffers
- * (7 kB) come from the heap while the decoder runs. The rows are kept on the
+ * (14.08 s): 41.5 kB of the 52 kB of the decoder arena, the FFT buffers
+ * (7 kB) too, with the audio stream: 51 kB. (They came from the heap, which
+ * the code overlays of the RT-950 made shorter: no waterfall, 2026-12-07.)
+ * The rows are kept on the
  * grid of the slot (20 ms after its start: a signal on time starts at
  * symbol 3).
  *
@@ -137,7 +139,7 @@ typedef struct
 }
 ft8_t;
 
-/* on the heap */
+/* in the decoder arena too */
 typedef struct
 {
     float     re[NCPX], im[NCPX];       /* FFT                            */
@@ -207,6 +209,20 @@ static void fftC(void)
     }
 }
 
+/* 20 log10(x), x >= 1, to 0.01 dB: log2 from the exponent of the float and
+ * a cubic on its mantissa. log10f() of the library is software floating
+ * point here (the main build has no FPU), from the slow flash: 440 calls a
+ * row, 12.5 rows a second, it held the radio (2026-12-07). */
+static inline float db20(float x)
+{
+    union { float f; uint32_t u; } v = { x };
+    float e = (float) ((int32_t) ((v.u >> 23) & 0xFFu) - 127);
+    v.u = (v.u & 0x007FFFFFu) | 0x3F800000u;                /* 1 <= m < 2 */
+    float m = v.f;
+    float l = ((0.15391353f * m - 1.0294928f) * m + 3.0107303f) * m - 2.1338165f;
+    return 6.0205999f * (e + l);
+}
+
 /* levels of the columns of the symbol in buf[], 0.5 dB steps: the real FFT
  * (zero-padded when FOSR is 2) done as a complex one of half the size */
 static void levels(uint8_t *out)
@@ -237,7 +253,7 @@ static void levels(uint8_t *out)
         float c = cosq(k), sn = sinq(k);
         float xr = er + c * orr + sn * oi;
         float xi = ei + c * oi - sn * orr;
-        float db2 = 20.0f * log10f(xr * xr + xi * xi + 1.0f);     /* 2 x dB */
+        float db2 = db20(xr * xr + xi * xi + 1.0f);                /* 2 x dB */
         int v = (int) db2;
         out[j] = (uint8_t) ((v < 0) ? 0 : ((v > 255) ? 255 : v));
     }
@@ -650,10 +666,14 @@ static bool ft8Start(uint32_t rate)
 {
     (void) rate;
     s = (ft8_t *) dec_alloc(sizeof(ft8_t));
-    F = (ft8_fft_t *) malloc(sizeof(ft8_fft_t));
+    F = (ft8_fft_t *) dec_alloc(sizeof(ft8_fft_t));
     if((s == NULL) || (F == NULL))
     {
-        free(F);
+        #ifdef RT950_BOOTLOG
+        extern void rt950_log(const char *fmt, ...);
+        rt950_log("RT950 ft8: no memory (state %s, fft %s)", s ? "ok" : "NO", F ? "ok" : "NO");
+        #endif
+        dec_free(F);
         F = NULL;
         dec_free(s);
         s = NULL;
@@ -724,7 +744,7 @@ static void ft8Feed(const int16_t *adc, size_t n)
 static void ft8Stop(void)
 {
     ft8_setRun(false, false, 0, 0);
-    free(F);
+    dec_free(F);
     F = NULL;
     dec_free(s);
     s = NULL;

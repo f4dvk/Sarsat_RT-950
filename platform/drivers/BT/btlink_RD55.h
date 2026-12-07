@@ -79,6 +79,31 @@
  * file carries it. The POLL status then ends with ssb(1): 0 no patch, 1 in
  * the SPI flash, 2 only at the end of the firmware image.
  *
+ * RT-950: BEGIN with format BTL_FMT_SAT ('K') sends the table of the
+ * satellites (core/sattable.h: elements, transmitters) the same way; the
+ * POLL status then goes on with sats(1): satellites in the table (0 none)
+ * and made(4): when the application made it (UTC).
+ *
+ *   24 TIMESET  utc(4)                        -> status(1)
+ *               the clock of the phone, for the satellites: a radio without
+ *               a GPS fix has no time (the GPS sets it again at its next fix)
+ *
+ * RT-950, the HF receiver (Modes -> HF) and its decoders; the POLL status
+ * then ends with hf(1): b7 the HF screen is open, b0-2 its decoder (0 none,
+ * 1 FT8, 2 SSTV, 3 CW, 4 RTTY). SSTV goes through IMGINFO / IMGREAD.
+ *
+ *   25 HFREAD   ft8(4) txt(4)  -> flags(1: b0 HF screen open, b1-3 decoder,
+ *               b4-5 FT8 clock 0 none 1 manual 2 GPS) mode(1: enum
+ *               si4732_mode) hz(4) ft8Newest(4) ft8First(4) nft8(1)
+ *               txtTotal(4) txtStart(4) ntxt(1) slen(1) status[slen], then
+ *               nft8 x [sod(4) snr(1 s8) dt(1 s8, 0.1 s) hz(2) len(1)
+ *               text[len]] (FT8 messages numbered ft8First, ft8First+1...),
+ *               then ntxt characters of the CW / RTTY text from txtStart
+ *               ('\n' ends a line). ft8: the number of the last FT8 message
+ *               the application has (0 none); txt: the position of the next
+ *               character it wants. As much as fits in a frame: the
+ *               application asks again while ft8Newest or txtTotal is ahead.
+ *
  * BEGIN erases the room for the picture (some seconds for a large one) and
  * answers when it is done. DATA must come in rising order: `next` is the
  * offset the radio expects, a block already written is acknowledged again, so
@@ -100,13 +125,15 @@ extern "C" {
 #define BTLINK_SOF      0xA5
 #define BTLINK_MAX_DATA 192
 #define BTL_FMT_SSB     0x53        /* BEGIN format: the SSB patch (RT-950) */
+#define BTL_FMT_SAT     0x4B        /* BEGIN format: the satellites (RT-950) */
 
 enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_MSGSTATE = 0x10, BTL_MSGSEND, BTL_RPTSEND, BTL_SARSEND,
                     BTL_MSGRX, BTL_STNRX, BTL_POLL, BTL_TRAFFIC,
                     BTL_DECRX, BTL_IMGINFO, BTL_IMGREAD, BTL_SSTVTX,
                     BTL_MODESET, BTL_SPEED, BTL_PANEL, BTL_VFOSEL,
-                    BTL_CHLIST, BTL_CHREAD, BTL_CHWRITE, BTL_CHDEL };
+                    BTL_CHLIST, BTL_CHREAD, BTL_CHWRITE, BTL_CHDEL,
+                    BTL_TIMESET, BTL_HFREAD };
 /*
  * Memory channels (the list of the radio: positions 0..count-1, and 199, the
  * APRS channel, always there). A channel on the link, 34 bytes:

@@ -12,7 +12,11 @@
 /**
  * Threads' stack sizes
  */
+#ifdef PLATFORM_RT950
+#define UI_THREAD_STKSIZE     4096   // the satellites: SGP4 in double, soft-float
+#else
 #define UI_THREAD_STKSIZE     2048
+#endif
 #define RTX_THREAD_STKSIZE    4096   // SARSAT decoder runs in the rtx thread
 #define CODEC2_THREAD_STKSIZE 16384
 #define AUDIO_THREAD_STKSIZE  512

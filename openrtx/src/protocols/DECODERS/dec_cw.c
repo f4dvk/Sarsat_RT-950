@@ -27,6 +27,26 @@
 #include "protocols/DECODERS/dec_mem.h"
 #include "protocols/DECODERS/dec_hftext.h"
 
+/* sin and cos of a phase 0 <= p < 2 pi, to 0.001 (a parabola and its
+ * correction): sinf() and cosf() of the library are software floating point
+ * from the slow flash, and the oscillators ask for them at every sample;
+ * the radio slowed down (2026-12-07) */
+static inline float fsin(float x)                   /* -pi <= x <= pi */
+{
+    float y = 1.27323954f * x - 0.405284735f * x * fabsf(x);
+    return 0.225f * (y * fabsf(y) - y) + y;
+}
+
+static inline void fsincos(float p, float *sn, float *cs)
+{
+    float x = p - 3.14159265f;
+    *sn = -fsin(x);
+    float xc = x + 1.57079633f;
+    if(xc > 3.14159265f) xc -= 6.28318531f;
+    *cs = -fsin(xc);
+}
+
+
 #define FS      8000u
 #define TICK    40u                     /* samples per tick: 5 ms         */
 #define TICK_MS 5.0f
@@ -186,8 +206,10 @@ static void cwFeed(const int16_t *adc, size_t n)
 
         s->ph += s->dph;
         if(s->ph > 6.28318530718f) s->ph -= 6.28318530718f;
-        s->ai += (float) y * cosf(s->ph);
-        s->aq += (float) y * sinf(s->ph);
+        float sn, cs;
+        fsincos(s->ph, &sn, &cs);
+        s->ai += (float) y * cs;
+        s->aq += (float) y * sn;
         if(++s->n >= TICK)
         {
             tick(s->ai / (float) TICK, s->aq / (float) TICK);

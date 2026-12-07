@@ -40,6 +40,13 @@ uint32_t declog_utcNow(void)
     return base + (uint32_t) (getTick() / 1000);
 }
 
+uint64_t declog_utcNowMs(void)
+{
+    uint32_t base = utcBase_;
+    if(base == 0) return 0;
+    return (uint64_t) base * 1000u + (uint64_t) getTick();
+}
+
 uint32_t declog_entryUtc(const declog_entry_t *e)
 {
     if(e->utc != 0) return e->utc;

@@ -65,6 +65,13 @@ int rt950_ssbRead(uint32_t off, void *data, size_t len);
 int rt950_ssbErase(const uint8_t magic[4]);
 int rt950_ssbWrite(uint32_t off, const void *data, size_t len);
 
+/* RT-950: area of the table of the satellites (16 KB, core/sattable.h
+ * keeps its format), under the same rules as the SSB area */
+#define RT950_SAT_AREA 0x4000u
+int rt950_satRead(uint32_t off, void *data, size_t len);
+int rt950_satErase(const uint8_t magic[4]);
+int rt950_satWrite(uint32_t off, const void *data, size_t len);
+
 /*
  * Text added to the APRS beacon (comment), kept in its own record next to
  * the settings and saved with them. rd55_aprsText() never returns NULL.

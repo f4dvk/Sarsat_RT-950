@@ -68,6 +68,7 @@ enum uiScreen
     MENU_RPTWIZ,                  /* "Send report" wizard: signal, bearing */
     MENU_MSGDIR,                  /* callsign directory + free messages   */
     MAIN_HF,                      /* RT-950: HF receiver, the SI4732 (ui_hf.c) */
+    MAIN_SAT,                     /* RT-950: the satellites (ui_sat.c) */
     LOW_BAT
 };
 
@@ -398,6 +399,16 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx);
 void hf_open(ui_state_t *ui, bool *sync_rtx);
 void hf_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
 void hf_draw(ui_state_t *ui);
+/* the satellites (ui_sat.c) */
+void sat_open(ui_state_t *ui, bool *sync_rtx);
+void sat_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
+void sat_tick(bool *sync_rtx);
+void sat_draw(ui_state_t *ui);
+/* a satellite followed whose uplink the radio can transmit on: the PTT is
+ * allowed on its screen */
+bool sat_txAllowed(void);
+/* the screen is not shown (left by another way than its EXIT key) */
+void sat_away(void);
 #endif
 void _ui_closeMode(bool *sync_rtx);
 

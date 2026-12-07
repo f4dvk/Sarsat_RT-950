@@ -113,6 +113,23 @@ uint8_t ft8_messages(ft8_msg_t *out, uint8_t max)
     return n;
 }
 
+uint8_t ft8_messagesAfter(uint32_t after, ft8_msg_t *out, uint8_t max,
+                          uint32_t *first, uint32_t *newest)
+{
+    pthread_mutex_lock(&mx);
+    /* the message numbered msgSeq sits at msgHead; msgN of them are kept */
+    uint32_t oldest = msgSeq - msgN + 1u;
+    if(after > msgSeq) after = 0;                  /* the radio started again */
+    uint32_t from = (after + 1u > oldest) ? after + 1u : oldest;
+    uint8_t  n    = 0;
+    for(uint32_t s = from; (s <= msgSeq) && (n < max); s++, n++)
+        out[n] = msgs[(uint8_t) ((msgHead + FT8_MSG_N - (msgSeq - s)) % FT8_MSG_N)];
+    *first  = from;
+    *newest = msgSeq;
+    pthread_mutex_unlock(&mx);
+    return n;
+}
+
 void ft8_clearMessages(void)
 {
     pthread_mutex_lock(&mx);

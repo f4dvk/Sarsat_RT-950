@@ -42,6 +42,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import fr.f4dvk.rd55sstv.link.Ft8Spot
 import fr.f4dvk.rd55sstv.link.Station
 import org.osmdroid.config.Configuration
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
@@ -157,15 +158,69 @@ private fun markerBitmap(ctx: Context, table: Char, code: Char, px: Int, label: 
     return out to (px / 2f) / h
 }
 
+/** Couleur d'une station FT8 selon son SNR : vert fort, ambre moyen, rouge faible. */
+private fun ft8Color(snr: Int): Int = when {
+    snr >= -5 -> 0xFF55E08A.toInt()
+    snr >= -15 -> 0xFFFFB340.toInt()
+    else -> 0xFFFF6B5E.toInt()
+}
+
+/**
+ * Marqueur d'une station FT8 : un losange (le centre de son carré locator,
+ * pas sa position exacte) dans la couleur de son SNR, l'indicatif et le
+ * locator dessous. Renvoie le bitmap et l'ancre verticale du losange.
+ */
+private val ft8Cache = object : LinkedHashMap<String, Pair<Bitmap, Float>>(64, 0.75f, true) {
+    override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Pair<Bitmap, Float>>) = size > 800
+}
+
+private fun ft8MarkerBitmap(px: Int, label: String, color: Int): Pair<Bitmap, Float> =
+    ft8Cache.getOrPut("$px|$color|$label") { ft8MarkerDraw(px, label, color) }
+
+private fun ft8MarkerDraw(px: Int, label: String, color: Int): Pair<Bitmap, Float> {
+    val p = Paint(Paint.ANTI_ALIAS_FLAG)
+    p.textSize = px * 0.5f
+    p.textAlign = Paint.Align.CENTER
+    val tw = p.measureText(label)
+    val padX = p.textSize * 0.4f
+    val boxW = tw + 2 * padX
+    val boxH = p.textSize * 1.35f
+    val gap = px * 0.12f
+    val w = maxOf(px.toFloat(), boxW).toInt()
+    val boxTop = px + gap
+    val h = (boxTop + boxH).toInt() + 1
+    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val c = Canvas(out)
+    val cx = w / 2f; val r = px / 2f - 1f
+    val path = android.graphics.Path().apply {
+        moveTo(cx, 1f); lineTo(cx + r, r + 1f); lineTo(cx, 2 * r + 1f); lineTo(cx - r, r + 1f); close()
+    }
+    p.style = Paint.Style.FILL; p.color = color
+    c.drawPath(path, p)
+    p.style = Paint.Style.STROKE; p.strokeWidth = px * 0.08f; p.color = 0xFF0E1626.toInt()
+    c.drawPath(path, p)
+    p.style = Paint.Style.FILL
+    val bx = (w - boxW) / 2f
+    p.color = 0xD90E1626.toInt()
+    c.drawRoundRect(bx, boxTop, bx + boxW, boxTop + boxH, boxH * 0.28f, boxH * 0.28f, p)
+    val fm = p.fontMetrics
+    p.color = color
+    c.drawText(label, w / 2f, boxTop + boxH / 2f - (fm.ascent + fm.descent) / 2f, p)
+    return out to (r + 1f) / h
+}
+
 /**
  * Onglet Carte : toutes les stations APRS entendues par le poste, poussées
- * par Bluetooth. Un appui sur un marqueur ouvre sa fiche (chemin, trame)
+ * par Bluetooth, et les stations FT8 de l'écran HF du RT-950 au centre de
+ * leur carré locator. Un appui sur un marqueur ouvre sa fiche (chemin, trame)
  * avec l'envoi d'un message vers cet indicatif.
  */
 @Composable
 fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
     val ui by model.messages.state.collectAsStateWithLifecycle()
     var selected by remember { mutableStateOf<String?>(null) }
+    var selectedFt8 by remember { mutableStateOf<String?>(null) }
+    var showFt8 by remember { mutableStateOf(true) }
     var centered by remember { mutableStateOf(false) }
     var mapRef by remember { mutableStateOf<MapView?>(null) }
 
@@ -193,14 +248,34 @@ fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
                     m.setAnchor(Marker.ANCHOR_CENTER, anchorV)
                     m.icon = BitmapDrawable(map.resources, bmp)
                     m.title = call
-                    m.setOnMarkerClickListener { _, _ -> selected = call; true }
+                    m.setOnMarkerClickListener { _, _ -> selected = call; selectedFt8 = null; true }
                     map.overlays.add(m)
+                }
+                // stations FT8 : sous les stations APRS (ajoutées avant elles)
+                if (showFt8) {
+                    val px = (16f * map.resources.displayMetrics.density).toInt().coerceIn(16, 44)
+                    for ((call, f) in ui.spots) {
+                        val m = Marker(map)
+                        m.position = GeoPoint(f.lat, f.lon)
+                        val (bmp, anchorV) = ft8MarkerBitmap(px, "$call ${f.grid}", ft8Color(f.snr))
+                        m.setAnchor(Marker.ANCHOR_CENTER, anchorV)
+                        m.icon = BitmapDrawable(map.resources, bmp)
+                        m.title = call
+                        m.setOnMarkerClickListener { _, _ -> selectedFt8 = call; selected = null; true }
+                        map.overlays.add(0, m)
+                    }
                 }
                 if (!centered) {
                     val s = ui.stations.values.filter { it.hasPos }.maxByOrNull { it.at }
+                    val f = ui.spots.values.maxByOrNull { it.at }
                     if (s != null) {
                         centered = true
                         map.controller.setCenter(GeoPoint(s.lat, s.lon))
+                    } else if (f != null && showFt8) {
+                        // le FT8 s'entend loin : vue large
+                        centered = true
+                        map.controller.setZoom(4.0)
+                        map.controller.setCenter(GeoPoint(f.lat, f.lon))
                     }
                 }
                 map.invalidate()
@@ -210,19 +285,56 @@ fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
             onDispose { mapRef?.onDetach() }
         }
 
-        if (ui.stations.isEmpty())
+        if (ui.stations.isEmpty() && ui.spots.isEmpty())
             Text(
                 "Aucune station pour l'instant : les trames à position entendues " +
-                    "par le poste arrivent ici quand la liaison est établie.",
+                    "par le poste arrivent ici quand la liaison est établie, et les " +
+                    "locators FT8 de son écran HF.",
                 color = Color.White, fontSize = 13.sp,
                 modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)
                     .clip(RoundedCornerShape(8.dp)).background(Panel).padding(10.dp))
+
+        // les stations FT8 se montrent ou se cachent
+        if (ui.spots.isNotEmpty())
+            Text(if (showFt8) "◆ FT8 ${ui.spots.size}" else "◇ FT8 masqué",
+                color = if (showFt8) Color(0xFFFFB340) else Dim, fontSize = 13.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.align(Alignment.TopEnd).padding(10.dp)
+                    .clip(RoundedCornerShape(8.dp)).background(Panel)
+                    .clickable { showFt8 = !showFt8; if (!showFt8) selectedFt8 = null }
+                    .padding(horizontal = 10.dp, vertical = 6.dp))
 
         // fiche de la station choisie
         val s = selected?.let { ui.stations[it] }
         if (s != null)
             StationFiche(s, Modifier.align(Alignment.BottomCenter),
                 onClose = { selected = null }, onMessage = { onMessageTo(s.src) })
+        val f = selectedFt8?.let { ui.spots[it] }
+        if (f != null)
+            Ft8Fiche(f, Modifier.align(Alignment.BottomCenter), onClose = { selectedFt8 = null })
+    }
+}
+
+/** Fiche d'une station FT8 : son carré, son dernier message, son SNR. */
+@Composable
+private fun Ft8Fiche(f: Ft8Spot, modifier: Modifier = Modifier, onClose: () -> Unit) {
+    Column(
+        modifier.fillMaxWidth().padding(10.dp)
+            .clip(RoundedCornerShape(12.dp)).background(Panel).padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("${f.call}  ·  ${f.grid}", color = Blue, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("✕", color = Dim, fontSize = 16.sp,
+                modifier = Modifier.padding(start = 8.dp).clickable { onClose() })
+        }
+        val fmt = SimpleDateFormat("HH:mm:ss", Locale.FRANCE)
+        Text("FT8 · %d dB · %d Hz · %s · %d message(s)".format(f.snr, f.hz, fmt.format(Date(f.at)), f.count),
+            color = Color(ft8Color(f.snr)), fontSize = 13.sp)
+        Text(f.text, color = Color.White, fontSize = 14.sp,
+            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace)
+        Text("Placée au centre du carré ${f.grid} (1° de latitude sur 2° de longitude).",
+            color = Dim, fontSize = 12.sp)
     }
 }
 

@@ -24,6 +24,26 @@
 #include "protocols/DECODERS/dec_mem.h"
 #include "protocols/DECODERS/dec_hftext.h"
 
+/* sin and cos of a phase 0 <= p < 2 pi, to 0.001 (a parabola and its
+ * correction): sinf() and cosf() of the library are software floating point
+ * from the slow flash, and the oscillators ask for them at every sample;
+ * the radio slowed down (2026-12-07) */
+static inline float fsin(float x)                   /* -pi <= x <= pi */
+{
+    float y = 1.27323954f * x - 0.405284735f * x * fabsf(x);
+    return 0.225f * (y * fabsf(y) - y) + y;
+}
+
+static inline void fsincos(float p, float *sn, float *cs)
+{
+    float x = p - 3.14159265f;
+    *sn = -fsin(x);
+    float xc = x + 1.57079633f;
+    if(xc > 3.14159265f) xc -= 6.28318531f;
+    *cs = -fsin(xc);
+}
+
+
 #define FS      8000u
 #define BAUD    45.45f
 #define SHIFT   170.0f
@@ -143,10 +163,13 @@ static void rttyFeed(const int16_t *adc, size_t n)
 
         s->pm += s->dm; if(s->pm > 6.28318530718f) s->pm -= 6.28318530718f;
         s->ps += s->ds; if(s->ps > 6.28318530718f) s->ps -= 6.28318530718f;
-        s->mi += (y * cosf(s->pm) - s->mi) * s->a;
-        s->mq += (y * sinf(s->pm) - s->mq) * s->a;
-        s->si += (y * cosf(s->ps) - s->si) * s->a;
-        s->sq += (y * sinf(s->ps) - s->sq) * s->a;
+        float smk, cmk, ssp, csp;
+        fsincos(s->pm, &smk, &cmk);
+        fsincos(s->ps, &ssp, &csp);
+        s->mi += (y * cmk - s->mi) * s->a;
+        s->mq += (y * smk - s->mq) * s->a;
+        s->si += (y * csp - s->si) * s->a;
+        s->sq += (y * ssp - s->sq) * s->a;
         float em = sqrtf(s->mi * s->mi + s->mq * s->mq);
         float es = sqrtf(s->si * s->si + s->sq * s->sq);
         s->d = (em - es) / (em + es + 1e-3f);

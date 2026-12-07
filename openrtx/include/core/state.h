@@ -56,6 +56,8 @@ typedef struct {
 #ifdef PLATFORM_RT950
     vfoMem_t  vfo_third;          // RT-950, VFO A / B / C: the one after vfo_other
                                   // (shown = vfo_sel, other = vfo_sel + 1, third = + 2)
+    bool      sat_on;             // a satellite is followed (ui_sat.c): the channel
+    channel_t sat_prev;           // follows its Doppler, this one is what gets saved
 #endif
     bool bank_enabled;
     uint16_t bank;

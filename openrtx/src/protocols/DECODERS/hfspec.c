@@ -27,6 +27,18 @@ static inline float cosq(const hfspec_t *h, uint32_t k)
 
 static inline float sinq(const hfspec_t *h, uint32_t k) { return cosq(h, k + 3u * (N / 4u)); }
 
+/* 10 log10(x), x >= 1, to 0.005 dB (as dec_ft8.c): log10f() of the library
+ * is software floating point from the slow flash, 255 calls a block */
+static inline float db10(float x)
+{
+    union { float f; uint32_t u; } v = { x };
+    float e = (float) ((int32_t) ((v.u >> 23) & 0xFFu) - 127);
+    v.u = (v.u & 0x007FFFFFu) | 0x3F800000u;
+    float m = v.f;
+    float l = ((0.15391353f * m - 1.0294928f) * m + 3.0107303f) * m - 2.1338165f;
+    return 3.0103f * (e + l);
+}
+
 void hfspec_init(hfspec_t *h)
 {
     memset(h, 0, sizeof(*h));
@@ -92,7 +104,7 @@ bool hfspec_put(hfspec_t *h, int16_t x)
         float c = cosq(h, k), sn = sinq(h, k);
         float xr = er + c * orr + sn * oi;
         float xi = ei + c * oi - sn * orr;
-        float db2 = 10.0f * log10f(xr * xr + xi * xi + 1.0f);      /* dB */
+        float db2 = db10(xr * xr + xi * xi + 1.0f);                /* dB */
         int v = (int) (2.0f * db2);
         h->lv[k] = (uint8_t) ((v < 0) ? 0 : ((v > 255) ? 255 : v));
         h->avg[k] += (db2 - h->avg[k]) * ((h->frames < 8) ? 0.5f : 0.08f);

@@ -45,6 +45,9 @@
 #include "protocols/DECODERS/dec_hftext.h"
 #include "core/hfmem.h"
 #include "rtx/decoders.h"
+#include "overlay_RT950.h"
+#include <malloc.h>
+#include <hwconfig.h>
 
 extern volatile uint8_t rt950_fbMode;
 
@@ -404,8 +407,32 @@ bool hf_isOpen(void)
     return state.ui_screen == MAIN_HF;
 }
 
+/* for the application (btlink HFREAD): the decoder (0 none, 1 FT8, 2 SSTV,
+ * 3 CW, 4 RTTY), the mode (enum si4732_mode) and the frequency; false when
+ * the screen is not open */
+bool hf_linkState(uint8_t *dec, uint8_t *md, uint32_t *hz)
+{
+    *dec = hfDec;
+    *md  = mode;
+    *hz  = fHz;
+    return hf_isOpen();
+}
+
 void hf_open(ui_state_t *ui, bool *sync_rtx)
 {
+    /* (its decoders load their code to the RAM area when they start,
+     * overlay_RT950.h) */
+    #ifdef RT950_BOOTLOG
+    {
+        /* bench: the room left on the heap (overlays, 2026-12-07) */
+        extern void rt950_log(const char *fmt, ...);
+        extern char _end[], _heap_end[];
+        struct mallinfo mi = mallinfo();
+        long top = (long) (_heap_end - _end) - (long) mi.arena;
+        rt950_log("RT950 heap: used %ld, free %ld + %ld at the top",
+                  (long) mi.uordblks, (long) mi.fordblks, top);
+    }
+    #endif
     init();
     (void) ui;
     fromMenu        = (state.ui_screen == MENU_TOP);

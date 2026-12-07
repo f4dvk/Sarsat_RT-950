@@ -62,6 +62,12 @@ void     ft8_clockManual(void);
 void     ft8_info(ft8_info_t *i);
 /* newest first; returns how many were copied */
 uint8_t  ft8_messages(ft8_msg_t *out, uint8_t max);
+/* for the application (btlink HFREAD): the messages after the number
+ * `after` (msgSeq of the last one it has, 0 none), oldest first; *first is
+ * the number of the first one copied, *newest the number of the last
+ * message decoded. Messages are numbered from 1 since the start. */
+uint8_t  ft8_messagesAfter(uint32_t after, ft8_msg_t *out, uint8_t max,
+                           uint32_t *first, uint32_t *newest);
 void     ft8_clearMessages(void);
 /* the latest row of the waterfall, FT8_UI_BINS levels 0..255 from
  * FT8_LO_HZ to FT8_HI_HZ; returns its sequence number (0: none yet) */

@@ -22,6 +22,13 @@
 /* equaliser of the audio input, defined below */
 static void eqStart(uint8_t kind, uint32_t rate);
 static void eqBlock(stream_sample_t *s, size_t n);
+
+/* the decoders run from a RAM overlay (overlay_RT950.h): their group is
+ * loaded when they start, the area held while they run; while the
+ * satellites screen holds it the decoder is tried again every 300 ms */
+#include "overlay_RT950.h"
+static bool      ovWait   = false;
+static long long ovWaitAt = 0;
 #endif
 
 OpMode_Decoder::OpMode_Decoder() : enterRx(true), rfSqlOpen(false), spkOpen(false),
@@ -189,6 +196,15 @@ void OpMode_Decoder::startCapture(uint8_t k)
     eqStart(k, dec->rate);
     #endif
 
+    #ifdef PLATFORM_RT950
+    ovWait = !rt950_ovDecoderBegin(rt950_ovOfDecoder(k));
+    if(ovWait)
+    {
+        ovWaitAt = getTick();
+        return;                             /* code not in the RAM: later */
+    }
+    #endif
+
     // 50 ms halves of a circular double buffer
     streamHalf = dec->rate / 20;
     streamBuf  = (stream_sample_t *) dec_alloc(2 * streamHalf * sizeof(stream_sample_t));
@@ -197,6 +213,9 @@ void OpMode_Decoder::startCapture(uint8_t k)
         dec_free(streamBuf);
         streamBuf = NULL;
         declog_noMemory();
+        #ifdef PLATFORM_RT950
+        rt950_ovDecoderEnd();
+        #endif
         return;
     }
     running = true;
@@ -219,6 +238,10 @@ void OpMode_Decoder::stopCapture()
     if(running && (dec != NULL))
         dec->stop();
     running = false;
+    #ifdef PLATFORM_RT950
+    rt950_ovDecoderEnd();
+    ovWait = false;
+    #endif
 
     dec_free(streamBuf);
     streamBuf = NULL;
@@ -365,6 +388,10 @@ void OpMode_Decoder::update(rtxStatus_t *const status, const bool newCfg)
     // Decoder selection: (re)start the capture at that decoder's rate
     if(status->decoder != kind)
         startCapture(status->decoder);
+    #ifdef PLATFORM_RT950
+    else if(ovWait && ((getTick() - ovWaitAt) >= 300))
+        startCapture(kind);                 /* the RAM area was held */
+    #endif
 
     if(status->opStatus == RX)
     {

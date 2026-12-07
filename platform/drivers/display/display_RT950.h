@@ -42,6 +42,9 @@ typedef struct
     uint8_t    status;      /* 0 standby, 1 receiving, 2 transmitting     */
     bool       spectrum;    /* audio spectrum on: in the VFO in use       */
     int16_t    rssi;        /* dBm                                        */
+    uint8_t    txApc;       /* transmitting: the drive of the power
+                             * amplifier, 0..255 (no power detector): the
+                             * S-meter shows it, and the level L / M / H  */
     uint16_t   vbat;        /* mV                                         */
     uint8_t    charge;      /* %                                          */
     bool       dual;        /* the second receiver is running             */
@@ -182,24 +185,28 @@ rt950Dec_t *rt950_decBuf(void);
  */
 typedef struct
 {
+    /* the frame: the whole screen is drawn again when one of these changes */
     uint16_t accent;        /* colour of the mode, RGB565                  */
-    uint16_t statusColor;
     char     mode[6];       /* "USB"                                       */
     char     band[6];       /* "20m"                                       */
     char     filt[8];       /* "3k"                                        */
-    char     top[12];       /* right of the title band                     */
     char     freq[12];      /* "14.074", or the digits being typed         */
     char     sub[4];        /* "00": 10 Hz digits, after the frequency     */
     char     unit[4];       /* "MHz", "kHz"                                */
     uint8_t  input;         /* the frequency is being typed                */
     char     step[10];      /* "100 Hz"                                    */
     char     vol[4];        /* "63"                                        */
-    char     status[40];
     char     hint1[44], hint2[44];
     uint8_t  dec;           /* decoder: 0 none (audio spectrum), 1 FT8,
                              * 2 SSTV (the picture of protocols/DECODERS/
                              * sstv_view.h drawn by the driver), 3 CW,
                              * 4 RTTY (text, as FT8)                       */
+    /* each drawn on its own when it changes: the FT8 clock of the status
+     * line moves every second, the SSTV progress at each percent -- drawing
+     * the whole screen for them froze the waterfall (2026-12-07) */
+    char     top[12];       /* right of the title band                     */
+    uint16_t statusColor;
+    char     status[40];
     uint16_t markA, markB;  /* CW / RTTY: tones on the scale, Hz, 0 none   */
     uint8_t  nlines;        /* FT8: the last messages, newest first        */
     uint16_t lineColor[5];
@@ -212,6 +219,67 @@ typedef struct
 rt950Hf_t;
 
 void rt950_hfSet(const rt950Hf_t *h);
+
+/*
+ * The satellites (ui_sat.c), drawn full screen at the panel resolution
+ * (rt950_fbMode 7). View 0: the list of the next passes. View 1: one
+ * satellite: its pass on a sky plot (north up, the horizon on the edge,
+ * zenith in the centre) with the satellite on it and the points where it
+ * was heard, the level of the receiver in a column on the right, then the
+ * lines of text (position, receive and transmit frequencies with their
+ * Doppler).
+ */
+#define RT950_SAT_ROWS  11
+#define RT950_SAT_PTS   40
+#define RT950_SAT_LINES 4
+#define RT950_SAT_SEGS  22      /* the scale of the S-meter of the VFO screen */
+#define RT950_SAT_HEARD 64
+typedef struct
+{
+    uint8_t  view;          /* 0 list, 1 one satellite                     */
+    uint16_t accent;        /* RGB565                                      */
+    char     title[18];
+    char     clock[10];     /* "14:32:05"                                  */
+    char     status[40];
+    uint16_t statusColor;
+    char     hint1[44], hint2[44];
+    /* the list */
+    uint8_t  nrows;
+    uint8_t  sel;           /* selected row, 0xFF none                     */
+    char     rowName[RT950_SAT_ROWS][12];
+    char     rowWhen[RT950_SAT_ROWS][10];
+    char     rowInfo[RT950_SAT_ROWS][10];
+    uint16_t rowColor[RT950_SAT_ROWS];  /* of rowWhen                      */
+    /* one satellite */
+    uint8_t  npts;          /* its pass, from rise to set                  */
+    int16_t  ptAz[RT950_SAT_PTS];       /* degrees                         */
+    int8_t   ptEl[RT950_SAT_PTS];
+    uint8_t  up;            /* in view: drawn at az, el                    */
+    int16_t  az;
+    int8_t   el;
+    char     line[RT950_SAT_LINES][30];
+    uint16_t lineColor[RT950_SAT_LINES];
+    uint8_t  lineBig;       /* bit i: line i in 12 pt (frequencies)        */
+    /* the receiver, a column right of the plot: segments from the bottom,
+     * the peak of the last seconds over them, the S reading above, the
+     * level in dBm under it */
+    uint8_t  rx;            /* 0 not on the satellite, 1 squelch closed
+                             * (the noise, in grey), 2 open, 3 transmitting */
+    uint8_t  lit;           /* segments lit, 0..RT950_SAT_SEGS; when
+                             * transmitting, the drive of the amplifier    */
+    uint8_t  peak;          /* the peak held: its segment + 1, 0 none      */
+    char     sRead[8];      /* "S9+20", "TX"                               */
+    char     dbm[10];       /* "-97 dBm", "PWR H"                          */
+    /* where the satellite was heard (squelch open) on this pass: on the
+     * plot, in the colour of its level on the column */
+    uint8_t  nheard;
+    int16_t  hAz[RT950_SAT_HEARD];
+    int8_t   hEl[RT950_SAT_HEARD];
+    uint8_t  hLv[RT950_SAT_HEARD];      /* segments, 1..RT950_SAT_SEGS     */
+}
+rt950SatScr_t;
+
+void rt950_satScrSet(const rt950SatScr_t *s);
 
 /* Called by the user interface with its copy of the state (ui_saveState);
  * drawn at the next display_render(). */

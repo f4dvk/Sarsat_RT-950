@@ -171,6 +171,80 @@ Décodeurs de l'écran HF (même audio, entrée PA2) :
 
 Bancs hôte : `tests/decoders/hf`.
 
+Dans l'appli, onglet **HF** : la fréquence et le mode du récepteur, le
+décodeur choisi sur le poste, les messages FT8 (heure UTC du créneau, SNR,
+dt, fréquence audio, texte ; CQ en vert, locator en bleu) et le texte CW /
+RTTY. Les locators FT8 (« CQ F4DVK JN18 », « F4ABC F4DVK JN18 ») vont sur la
+**carte** : un losange au centre du carré (1° sur 2°), vert / ambre / rouge
+selon le SNR, avec sa fiche ; « FT8 » en haut à droite les masque. Le
+décodage reste dans le poste ; l'appli tire messages et texte par HFREAD
+(`btlink_RD55.h`), là où elle en est, chaque seconde tant que l'écran HF du
+poste est ouvert. Le mode HF se choisit sur le poste, pas depuis l'appli.
+
+### Satellites (Modes → Satellites)
+
+Suivi des satellites amateurs avec correction de l'effet Doppler
+(`ui_sat.c`, calcul d'orbite `core/satorbit.c`, table `core/sattable.c`).
+
+- **Les données viennent de l'appli**, onglet **Satellites** : éléments
+  képlériens de CelesTrak (groupe « amateur ») et de l'AMSAT
+  (`nasabare.txt`), réunis — le jeu le plus récent de chaque satellite, l'un
+  suffit quand l'autre est en panne — et retéléchargés toutes les 12 h, et
+  fréquences de la base SatNOGS (chaque semaine), téléchargés d'office. On y coche les satellites qui vont au poste (64 au plus ; les
+  relais FM et digipeaters APRS sont cochés d'office) et on modifie leurs
+  fréquences (4 par satellite : descente, montée, CTCSS, mode, 12,5 kHz) ;
+  ces choix passent avant SatNOGS. La table part par Bluetooth (format
+  BEGIN `K`), toute seule à la connexion quand celle du poste n'est pas la
+  dernière (interrupteur « Mettre le poste à jour tout seul »), et le poste
+  la garde dans sa flash SPI (0x076000-0x079FFF), vérifiée par sa somme de
+  contrôle avant d'être prise.
+- **Heure et position** : celles du GPS ; sans GPS, l'heure du téléphone
+  (envoyée à chaque connexion de l'appli) et la position Lat / Lon du menu
+  APRS.
+- **La liste** : chaque satellite avec son prochain passage, ceux en vue
+  d'abord (« EN VUE »), puis par heure de lever (compte à rebours dans
+  l'heure qui vient, heure locale du réglage Fuseau sinon), avec l'élévation
+  la plus haute du passage. Haut / Bas choisit, MENU suit, EXIT sort.
+- **Un satellite** : son passage sur le ciel (nord en haut, horizon au bord,
+  zénith au centre, vert au lever, rouge au coucher, le satellite en orange),
+  azimut, élévation et distance, et le poste le suit : réception sur la
+  descente corrigée du Doppler, émission (PTT) sur la montée corrigée pour
+  que le satellite l'entende sur sa fréquence, avec son CTCSS. Les
+  fréquences bougent par pas de 250 Hz, seule la puce est réaccordée, jamais
+  pendant une émission ; pas de veille double pendant le suivi ; le décodeur
+  APRS tourne sur un digipeater (ISS 145,825). Haut / Bas : autre fréquence
+  du satellite ; gauche / droite : correction de la réception par 250 Hz,
+  0 la remet à zéro ; 1 : Doppler coupé / remis ; EXIT : la liste, le canal
+  d'avant revient (c'est lui que la sauvegarde garde pendant le suivi).
+- **Le niveau**, autrement que sur l'écran VFO : une colonne de 22 segments
+  à droite du ciel (échelle et couleurs du S-mètre, S1 à S9+40, lecture en S
+  au-dessus, dBm dessous). Squelch fermé, le bruit en gris : un satellite
+  encore sous le squelch se voit monter ; ouvert, en couleur, avec la crête
+  des 2 dernières secondes en blanc. Sur le ciel, les points du passage où
+  le satellite a été entendu, dans la couleur de leur niveau (64 points,
+  toutes les 3 s puis moins souvent sur un long passage) ; ils repartent à
+  zéro au passage suivant ou sur une autre fréquence du satellite.
+- **En émission**, ici comme sur l'écran VFO, la colonne (le S-mètre) montre
+  la commande du PA (tension APC de l'étalonnage d'usine pour la fréquence
+  et le niveau, réglage fin compris ; pleine à 255) et « PWR H / M / L » :
+  le poste n'a pas de mesure de puissance de sortie.
+- **Calcul** : SGP4 en double précision (orbites basses, période sous
+  225 min ; les orbites hautes sont marquées « haute »), passages cherchés
+  quelques positions à la fois pour que l'écran garde son rythme. Au banc
+  sur les 94 satellites de CelesTrak : positions à 1 mm de la bibliothèque
+  `sgp4` de référence (3 m avec les éléments en simple précision de la
+  table), azimut et élévation à 0,001°, vitesse radiale à 0,02 m/s (moins
+  de 0,1 Hz de Doppler à 437 MHz) et passages à 0,3 s de Skyfield.
+- **LED** : verte squelch ouvert, rouge en émission, comme sur l'écran VFO.
+- **Mémoire** : le calcul d'orbite et le dessin du ciel tournent en RAM, mais
+  seulement pendant que l'écran est ouvert (zone partagée avec les
+  décodeurs, voir « Mémoire ») ; un décodeur en cours est arrêté à
+  l'ouverture (le poste passe en FM, le mode revient à la sortie), l'écran
+  affiche « Satellites... » le temps qu'il s'arrête.
+- Limites : FM seulement (pas de transpondeur linéaire en BLU), à
+  l'alternat (le poste n'écoute pas la descente pendant qu'il émet).
+  Émission vérifiée par l'utilisateur le 7 décembre 2026.
+
 ### Entrée audio du microcontrôleur
 
 Mesuré sur le poste : l'audio des puces radio arrive au microcontrôleur (PA2)
@@ -254,9 +328,35 @@ monte la valeur réglée dans un menu.
 Le firmware fait passer la puce en mode 224 Ko de RAM (octet d'option EOPB0 ;
 la protection en lecture n'est jamais touchée). Dans ce mode, seuls les 128
 premiers Ko de la flash sont rapides : le code critique y est regroupé (bloc
-« hot » du script d'édition de liens, `_hot_end` doit rester sous 0x08020000)
-et les décodeurs qui travaillent échantillon par échantillon sont copiés et
-exécutés en RAM.
+« hot » du script d'édition de liens, `_hot_end` doit rester sous 0x08020000
+-- vérifier après chaque ajout : en le dépassant, `memcpy`, l'arithmétique
+logicielle et les boucles de réception passaient dans la partie lente et
+tout le poste ralentissait).
+
+Le code qui travaille échantillon par échantillon tourne en RAM, sans
+attente, mais seulement quand il sert : ce qui ne tourne jamais en même
+temps partage **une seule zone** (OVERLAY du script d'édition de liens,
+`platform/targets/RT-950/overlay_RT950.h`), où chaque groupe est copié
+depuis la flash au moment où il démarre :
+
+| Groupe | Contenu |
+|---|---|
+| satellites | SGP4 (`satorbit.c`) et dessin du ciel, pendant l'écran Satellites |
+| HF | FT8, CW, RTTY et leur spectre (écran HF) |
+| SSTV, POCSAG, sondes, ISM, marine, ACARS | le décodeur en cours |
+
+Un décodeur charge son groupe à son démarrage et le garde jusqu'à son arrêt ;
+l'écran Satellites attend, sans bloquer, que le décodeur de la zone se soit
+arrêté. SARSAT et APRS (qui tournent aussi en fond) restent dans la flash
+rapide. La zone fait la taille du plus gros groupe (ISM, 19,5 Ko) : 47 Ko de
+RAM rendus au tas par rapport à des décodeurs tous en RAM à demeure. Ce que
+le reste du firmware lit d'un décodeur arrêté reste en flash (section
+`.restext`, `sstv_getView`).
+
+Les bibliothèques mathématiques liées sont en virgule flottante logicielle
+et dans la flash lente : dans les décodeurs compilés pour le FPU, pas de
+`log10f`, `sinf`, `cosf` par échantillon (approximations en ligne), et
+`-fno-math-errno` pour que `sqrtf` soit l'instruction `vsqrt`.
 
 L'image ne tient plus dans 96 Ko. Sur un poste encore dans ce mode (un poste
 neuf), la toute première chose faite au démarrage (`rt950_ramEarly`, appelée
@@ -316,7 +416,7 @@ des commandes de banc (ESC `!` puis) :
 | `A3` / `A4` | la même mesure sur PA0 (VOX du firmware d'usine) et PA1 (batterie) |
 | `D0` | restitue jusqu'à 1,4 s de l'audio vu par le décodeur (8 bits, en hexadécimal) ; bloque le décodeur ~7 s |
 | `T1` / `T0` | charge du décodeur affichée toutes les 5 s, compteurs AIS ; `T2` : de plus, pas d'analyse FSK en ISM |
-| `C0` | compare le code exécuté en RAM à sa copie en flash |
+| `C0` | compare le groupe chargé dans la zone de code en RAM à sa copie en flash |
 | `M0` | mémoire des décodeurs (arène, pic, blocs) et du tas ; trames du journal du décodeur en cours, salves SARSAT |
 | `Hovvvvv` | SI4732 par son fil : `o` = 0 arrêt, 1 FM, 2 AM, 3 LSB, 4 USB (`vvvvv` = kHz en hexadécimal), 5 volume, 6 BFO, 7 filtre, 8 recherche (1 haut, 0 bas), 9 accord ; répond niveau, SNR, écart de fréquence, état du patch. Ne pas s'en servir avec l'écran HF ouvert (il reprend la main) |
 | `Kpppnvv` | broche `n` (hex) du port `pp` (0A..0E) en sortie, `vv` = 00 / 01 |

@@ -32,6 +32,12 @@ static int16_t *dbuf  = NULL;
 static size_t   dsize = 0;
 
 
+/* read by the screens and the Bluetooth link at any time: on the RT-950 it
+ * stays in the flash while the rest of this file is an overlay, loaded only
+ * while the decoder runs (linker_script.ld) */
+#ifdef PLATFORM_RT950
+extern "C" const sstv_view_t *sstv_getView(void) __attribute__((section(".restext")));
+#endif
 extern "C" const sstv_view_t *sstv_getView(void)
 {
     return &view;

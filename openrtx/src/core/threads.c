@@ -204,12 +204,15 @@ void *ui_threadFunc(void *arg)
             // the decoder runs while no VFO is heard.
             {
                 extern bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz);
+                extern bool sat_aprsWanted(void);
                 bool   act = false;
                 bool   fm  = (state.channel.mode == OPMODE_FM);
-                freq_t sec = fm ? rt950_aprsVfoFreq(&state, &act) : 0;
+                /* a satellite followed: no watch, the receiver stays on it */
+                bool   sat = state.sat_on;
+                freq_t sec = (fm && !sat) ? rt950_aprsVfoFreq(&state, &act) : 0;
                 freq_t y[2] = { 0, 0 };
                 uint8_t a = state.settings.aprs_vfo;
-                if(fm && (a >= 1) && (a <= 3))
+                if(fm && !sat && (a >= 1) && (a <= 3))
                 {
                     /* the VFOs that are neither in use nor the APRS one */
                     uint8_t sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
@@ -225,6 +228,10 @@ void *ui_threadFunc(void *arg)
                 bool dual = radio_rt950Watch(sec, y[0], y[1], state.channel.rx_frequency);
                 if((state.settings.aprs_fm_off == 0) && fm && (act || dual))
                     rtx_cfg.aprsListen = true;
+                /* its APRS digipeater (ISS on 145.825): the decoder on it */
+                if(sat)
+                    rtx_cfg.aprsListen = (state.settings.aprs_fm_off == 0) && fm &&
+                                         sat_aprsWanted();
             }
 #endif
 #else

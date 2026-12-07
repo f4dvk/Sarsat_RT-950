@@ -25,6 +25,7 @@
 #include <peripherals/gpio.h>
 #include <hwconfig.h>
 #include <pthread.h>
+#include <string.h>
 #include "core/settings.h"
 #include "core/dcs.h"
 #include "rtx/decoders.h"
@@ -1115,8 +1116,38 @@ void radio_disableAfOutput()
     if(ready && (radioStatus == RX)) applyAf();
 }
 
+/*
+ * Satellites (ui_sat.c): the Doppler correction moves the receive frequency
+ * by a few hundred hertz every few seconds. While radio_rt950SatFine() is
+ * on, a change of the frequency alone, on the same chip and path, only
+ * retunes the chip (radio_tuneRx) instead of starting the reception again.
+ */
+static volatile bool satFine = false;
+static freq_t        rxOnHz  = 0;               /* what startRx() set up */
+static uint8_t       rxOnCfg[9];
+
+static void rxCfgSnap(uint8_t *c)
+{
+    c[0] = config->bandwidth;
+    c[1] = config->fmAm;
+    c[2] = config->fmDiscri;
+    c[3] = config->rxToneEn;
+    c[4] = (uint8_t) config->rxTone;
+    c[5] = (uint8_t) (config->rxTone >> 8);
+    c[6] = config->rxDcs;
+    c[7] = config->decoder;
+    c[8] = opMode;
+}
+
+void radio_rt950SatFine(bool on)
+{
+    satFine = on;
+}
+
 static void startRx(freq_t freq)
 {
+    rxOnHz = freq;
+    rxCfgSnap(rxOnCfg);
     selectRx(freq);
     amFixReset();
     writeReg(0x13, (freq > 630000000) ? 0x03FF : gainIdle);
@@ -1166,6 +1197,15 @@ void radio_enableRx()
  * --------------------------------------------------------------------- */
 
 int rd55_flashRead(uint32_t address, void *data, size_t len);
+
+/* the APC value on the DAC now, 0 when not transmitting: the radio has no
+ * power detector, the screens show this drive (ui_sat.c, the VFO meter) */
+static volatile uint8_t txApcNow = 0;
+
+uint8_t radio_rt950TxApc(void)
+{
+    return txApcNow;
+}
 
 /* APC value for the frequency and the level (0 low, 1 medium, 2 high); 0
  * when the calibration cannot be read: no power then */
@@ -1260,6 +1300,7 @@ void radio_enableTx()
 
     /* both receivers off, no power, speaker off, every path off */
     DAC->DHR12R2 = 0;
+    txApcNow     = 0;
     for(uint8_t c = CHIP_A; c <= CHIP_B; c++)
     {
         bkWrite(c, 0x47, 0x6042);
@@ -1322,6 +1363,7 @@ void radio_enableTx()
         if(apc > 0xFF) apc = 0xFF;
     }
     DAC->DHR8R2 = (uint32_t) apc;
+    txApcNow    = (uint8_t) apc;
     #ifdef RT950_BOOTLOG
     rt950_log("RT950 tx: %lu kHz level %u apc %ld | 36=%04X 51=%04X 07=%04X 40=%04X 7D=%04X 2B=%04X 30=%04X",
               (unsigned long) (freq / 1000u), level, (long) apc, readReg(0x36), readReg(0x51),
@@ -1336,6 +1378,7 @@ void radio_disableRtx()
 {
     if(ready) amFixReset();
     DAC->DHR12R2 = 0;                       /* PA power: none, first */
+    txApcNow     = 0;
     gpio_setPin(AUDIO_MIC_SEL);
     gpio_clearPin(AUDIO_DAC_SEL);
     if(ready)
@@ -1366,6 +1409,20 @@ void radio_disableRtx()
 
 void radio_updateConfiguration()
 {
+    if(satFine && (radioStatus == RX) && (rxOnHz != 0))
+    {
+        freq_t  f = config->rxFrequency;
+        uint8_t c[sizeof(rxOnCfg)];
+        rxCfgSnap(c);
+        int32_t d = (int32_t) (f - rxOnHz);
+        if((memcmp(c, rxOnCfg, sizeof(c)) == 0) && (d > -50000) && (d < 50000) &&
+           (chipFor(f) == cur) && (pathFor(f) == pathOn))
+        {
+            if(d != 0) radio_tuneRx(f);
+            rxOnHz = f;
+            return;
+        }
+    }
     if(radioStatus == RX) radio_enableRx();
     else if(ready) setBandwidth();
 }
@@ -1411,9 +1468,15 @@ rssi_t radio_getRssi()
     {
         long long now = getTick();
         if(wWantSeq != wSeq) wReset(config->rxFrequency);
-        mainStep(now);
-        othStep(now);
+        if(!hfHold)
+        {
+            mainStep(now);
+            othStep(now);
+        }
     }
+    /* the SI4732 heard (HF screen): the BK4829 are left alone, no step of
+     * the watch, no level read on the bus (user, 2026-12-07) */
+    if(hfHold) return -127;
     /* the level of the APRS frequency, while a chip is on it */
     {
         int8_t onP = -1;
@@ -1504,7 +1567,7 @@ bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr)
  */
 uint8_t radio_getNoise()
 {
-    if(!ready) return 127;
+    if(!ready || hfHold) return 127;           /* HF screen: not read */
     if(radioStatus != RX) return noiseOf(cur);
     /* the watch: the noise of what the speaker would play (src); closed
      * while a chip looks around or is on the APRS frequency */
