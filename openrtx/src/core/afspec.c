@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include "hwconfig.h"
 #include "interfaces/delays.h"
+#include "protocols/DECODERS/dec_mem.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -104,11 +105,16 @@ static void fft(fft_t *re, fft_t *im)
 /* rtx thread: only keeps the last N samples and publishes a copy; the FFT
  * runs in afspec_get(), in the UI thread, so that the spectrum never delays
  * the audio blocks that the APRS decoder of the same loop needs in time. */
-/* FM only: the N-sized buffers (snap here, re / im in compute(): ~6 KB) live
- * on the heap while the spectrum runs and are given back when a decoder mode
- * starts (afspec_release): POCSAG + FLEX then have the RAM they need. */
+/* FM only: the N-sized buffers (snap, and re / im of compute(): ~6 KB) are
+ * one block of the decoder arena, taken by the rtx thread at the first block
+ * of audio and given back when the capture stops or a decoder mode starts
+ * (afspec_release): the spectrum and the decoders never run together, and
+ * the heap keeps the 6 kB -- on the RD-55 it was what tipped the start-up
+ * into a loop (2026-11-28; 2026-12-07). The UI thread only reads them, under
+ * afMtx. */
 static int16_t           (*snap)[N] = NULL;        /* [2][N] */
 static fft_t             *reB = NULL, *imB = NULL;
+static void              *afMem = NULL;
 static pthread_mutex_t   afMtx = PTHREAD_MUTEX_INITIALIZER;
 static volatile uint8_t  pub = 0;
 static volatile uint32_t snapSeq = 0;
@@ -119,11 +125,16 @@ void afspec_feed(const int16_t *s, size_t n, uint32_t rate)
 {
     if(snap == NULL)
     {
-        /* first block since boot or since a decoder mode had the RAM */
-        int16_t (*sn)[N] = (int16_t (*)[N]) malloc(2 * sizeof(*sn));
-        if(sn == NULL) return;              /* heap busy: no spectrum */
-        memset(sn, 0, 2 * sizeof(*sn));
-        snap = sn;
+        /* first block since the capture started: the buffers from the arena */
+        uint8_t *m = (uint8_t *) dec_alloc(2 * N * sizeof(int16_t) + 2 * N * sizeof(fft_t));
+        if(m == NULL) return;               /* arena busy: no spectrum */
+        memset(m, 0, 2 * N * sizeof(int16_t));
+        pthread_mutex_lock(&afMtx);
+        afMem = m;
+        reB   = (fft_t *) (m + 2 * N * sizeof(int16_t));
+        imB   = reB + N;
+        snap  = (int16_t (*)[N]) m;
+        pthread_mutex_unlock(&afMtx);
     }
     lastFeed = getTick();
     /* the last N samples go to the buffer that is not published, built from
@@ -149,14 +160,7 @@ static void compute(void)
     /* read in place: the feeder only writes the other buffer, and needs two
      * blocks (60 ms) to come back to this one */
     const int16_t *p = snap[pub];
-    if(reB == NULL)
-    {
-        /* one block for both: each allocation costs up to 1 KB of rounding
-         * when the heap grows, and the RT-950 was 1 KB short (2026-12-05) */
-        reB = (fft_t *) malloc(2 * N * sizeof(fft_t));
-        if(reB == NULL) return;             /* heap busy: bars stay as they are */
-        imB = reB + N;
-    }
+    if(reB == NULL) return;
     fft_t *re = reB, *im = imB;
     #ifdef CONFIG_AFSPEC_FIXED
     int32_t mean = 0;
@@ -222,10 +226,13 @@ void afspec_reset(void)
 
 void afspec_release(void)
 {
+    /* rtx thread, as dec_alloc */
     pthread_mutex_lock(&afMtx);
-    free(snap); snap = NULL;
-    free(reB);  reB  = NULL;
+    snap = NULL;
+    reB  = NULL;
     imB  = NULL;
+    dec_free(afMem);
+    afMem = NULL;
     memset(bars, 0, sizeof(bars));
     memset(peaks, 0, sizeof(peaks));
     lastFeed = 0;

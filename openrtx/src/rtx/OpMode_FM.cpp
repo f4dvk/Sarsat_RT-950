@@ -678,11 +678,15 @@ void OpMode_FM::stopCapture()
 
     dec_free(aprsBuf);
     aprsBuf = NULL;
-    afspec_reset();
+    afspec_release();   /* its buffers are in the arena too: all of it back */
 }
 
 void OpMode_FM::startAprs()
 {
+    /* the spectrum gives its arena block back first and takes it again at
+     * the next block of audio, above the decoder: the arena is a stack, the
+     * decoder restarted above a running spectrum did not fit on the RD-55 */
+    afspec_release();
     const decoder_t *dec = decoder_get(DEC_APRS);
 
     aprs_digi_init(&aprsDigiSt);

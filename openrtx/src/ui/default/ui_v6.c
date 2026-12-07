@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#include <stdlib.h>
 #include "ui/ui_default.h"
 #include "ui/ui_theme.h"
 #include "core/state.h"
@@ -2250,12 +2251,30 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
 static bool     sstvShown = false;      /* the picture is on the screen */
 static uint16_t sstvDone  = 0;          /* its rows already shown as sent */
 
+/* the buffers of the picture on the screen: on the heap only while the
+ * picture is shown, 3.6 kB the RD-55 needs for the rest of the time
+ * (2026-12-07); given back by v6_menuDraw when it is left */
+typedef struct
+{
+    uint8_t  row[3][SSTV_W / 2];        /* one row of the screen, R G B */
+    uint16_t out[SSTV_W / 2];           /* RGB565: sent to the panel as it is */
+    uint32_t mem[(SSTVIMG_MEM_VIEW + 3) / 4];   /* to decode a JPEG picture */
+}
+sstvDrawMem_t;
+static sstvDrawMem_t *sstvDm = NULL;
+
 static void sstvTxDraw(uint8_t mode, bool view)
 {
-    static uint8_t   row[3][SSTV_W / 2];    /* one row of the screen, R G B */
-    static uint16_t  out[SSTV_W / 2];       /* RGB565: sent to the panel as it is */
-    static uint32_t  mem[(SSTVIMG_MEM_VIEW + 3) / 4];       /* to decode a JPEG picture */
     static sstvimg_t img;
+    if(sstvDm == NULL) sstvDm = (sstvDrawMem_t *) malloc(sizeof(sstvDrawMem_t));
+    if(sstvDm == NULL)
+    {
+        if(!sstvShown) gfx_clearScreen();
+        return;                         /* tried again at the next frame */
+    }
+    uint8_t  (*row)[SSTV_W / 2] = sstvDm->row;
+    uint16_t  *out              = sstvDm->out;
+    uint32_t  *mem              = sstvDm->mem;
 
     /* rows of the screen the picture of the mode takes: 128 for 320 x 256,
      * 124 for PD120, 120 for Robot 36, centred */
@@ -2295,7 +2314,7 @@ static void sstvTxDraw(uint8_t mode, bool view)
         jpegTx = !view && sstvimg_stored(&fmt, NULL) && (fmt == SSTVIMG_FMT_JPEG);
         if(!jpegTx)
             sstvimg_open(&img, state.settings.callsign, state.settings.sstv_noband == 0,
-                         mem, sizeof(mem), SSTV_W / 2);
+                         mem, sizeof(sstvDm->mem), SSTV_W / 2);
         from = 0; to = shown; dark = !view && (img.jpg == NULL);
         if(!view && (img.jpg != NULL)) to = sent;
         if(jpegTx) { to = 0; dark = false; }
@@ -2385,6 +2404,8 @@ void v6_menuDraw(ui_state_t *ui)
         return;
     }
     sstvShown = false;
+    free(sstvDm);                       /* the picture is not shown */
+    sstvDm = NULL;
 #endif
     gfx_clearScreen();
 
