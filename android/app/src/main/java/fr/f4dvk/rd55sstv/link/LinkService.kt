@@ -10,11 +10,14 @@ import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
+import fr.f4dvk.rd55sstv.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /**
@@ -49,20 +52,23 @@ class LinkService : Service() {
         nm.createNotificationChannel(
             NotificationChannel("liaison", "Liaison avec le poste",
                 NotificationManager.IMPORTANCE_LOW).apply {
-                description = "Liaison Bluetooth permanente avec le RD-55"
+                description = "Liaison Bluetooth permanente avec le poste (RD-55 ou RT-950)"
             })
         startForeground(1, note("liaison avec le poste…"))
 
-        // la notification suit l'état de la liaison
+        // la notification suit l'état de la liaison (pas chaque POLL : seul
+        // un texte différent la refait)
         watch?.cancel()
         watch = scope.launch {
-            Link.session.state.collectLatest { s ->
-                val text = when (s.link) {
-                    LinkState.Connected -> "connecté au poste"
+            Link.session.state.map { s ->
+                when (s.link) {
+                    LinkState.Connected -> if (s.status.at != 0L) "connecté au ${s.status.modelName}"
+                                           else "connecté au poste"
                     LinkState.Searching -> "recherche du poste…"
                     is LinkState.Lost -> "liaison perdue, nouvel essai…"
                     LinkState.Off -> "liaison coupée"
                 }
+            }.distinctUntilChanged().collectLatest { text ->
                 runCatching { nm.notify(1, note(text)) }
             }
         }
@@ -80,7 +86,7 @@ class LinkService : Service() {
             PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, "liaison")
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-            .setContentTitle("RD-55")
+            .setContentTitle(getString(R.string.app_name))
             .setContentText(text)
             .setContentIntent(open)
             .setOngoing(true)

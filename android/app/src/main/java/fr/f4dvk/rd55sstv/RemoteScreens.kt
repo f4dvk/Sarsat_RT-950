@@ -267,7 +267,7 @@ fun DecodeScreen(model: MainViewModel) {
         }
 
         Spacer(Modifier.height(8.dp))
-        Text("Le poste décode, l'appli affiche. Choisir un mode bascule le RD-55 " +
+        Text("Le poste décode, l'appli affiche. Choisir un mode bascule le poste " +
             "(écran compris).", color = Dim, fontSize = 12.sp)
         Spacer(Modifier.height(4.dp))
         Row(Modifier.fillMaxWidth().horizontalScrollRow(),

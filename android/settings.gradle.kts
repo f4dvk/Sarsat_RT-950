@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "RD55Sstv"
+rootProject.name = "MultiRxLink"
 include(":app")

@@ -37,7 +37,8 @@
 > - Envoi depuis un PC : `python3 tools/rd55_btsend.py photo.jpg` (paquet
 >   Python `bleak`). Le protocole est décrit dans
 >   `platform/drivers/BT/btlink_RD55.h` ; environ 1,4 Ko/s.
-> - Envoi depuis un téléphone : application Android « RD-55 SSTV » du dossier
+> - Envoi depuis un téléphone : application Android « MultiRX Link » (ex
+>   « RD-55 SSTV », pour le RD-55 et le RT-950) du dossier
 >   `android/` (photo de la galerie ou de l'appareil, cadrage, 640×496 ou
 >   320×256, réglage de la qualité, débit et temps restant affichés).
 >   Construction : `cd android && ./gradlew assembleRelease`.

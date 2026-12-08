@@ -84,6 +84,10 @@ data class RadioStatus(
     /** Nom du poste connecté, pour le titre de l'appli. */
     val modelName: String get() = if (model == 2) "RT-950" else "RD-55"
 
+    /** Un RT-950 a répondu sur cette liaison : ses onglets propres (Canaux,
+     *  Satellites, HF) s'affichent. Remis à zéro quand on coupe la liaison. */
+    val isRt950: Boolean get() = at != 0L && model == 2
+
     val modulation: Int get() = rxMode and 0x03      // 0 FM, 1 DISC, 2 AM
     val narrow: Boolean get() = (rxMode and 0x10) != 0
 
@@ -317,7 +321,9 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         job = null
         runCatching { link?.close() }
         link = null
-        _state.update { it.copy(link = LinkState.Off) }
+        // le poste n'est plus connu : la prochaine liaison peut être l'autre
+        // (RD-55 ou RT-950), son premier POLL le dira
+        _state.update { it.copy(link = LinkState.Off, status = RadioStatus()) }
     }
 
     /** Coupe la liaison le temps d'un transfert de photo, puis reprend. */

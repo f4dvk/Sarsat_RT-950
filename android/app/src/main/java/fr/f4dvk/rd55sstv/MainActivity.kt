@@ -96,7 +96,17 @@ class MainActivity : ComponentActivity() {
 private fun TabLabel(t: String) = Text(t, fontSize = 13.sp, maxLines = 1,
     softWrap = false, overflow = androidx.compose.ui.text.style.TextOverflow.Visible)
 
-/** Les trois volets : la photo SSTV, les messages APRS, les reports ADRASEC. */
+/** Les onglets dans l'ordre de la rangée : numéro (celui de `tab`), titre. */
+private val AllTabs = listOf(
+    9 to "Écran", 10 to "Canaux", 11 to "Satellites", 0 to "Photo", 1 to "Messages",
+    2 to "ADRASEC", 3 to "Carte", 4 to "Stations", 5 to "Trafic", 6 to "Journal",
+    7 to "Décodage", 8 to "RX SSTV", 12 to "HF")
+
+/** Les onglets des fonctions que seul le RT-950 a (le RD-55 ne connaît ni
+ *  les canaux par Bluetooth, ni les satellites, ni le récepteur HF). */
+private val Rt950Tabs = setOf(10, 11, 12)
+
+/** Les volets de l'appli, sous le bandeau (poste, fréquence, connexion). */
 @Composable
 private fun Tabs(model: MainViewModel) {
     var tab by androidx.compose.runtime.saveable.rememberSaveable {
@@ -125,8 +135,9 @@ private fun Tabs(model: MainViewModel) {
         // bandeau : titre + bouton de connexion, hors des onglets
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            // le nom du poste connecté (son état l'annonce) ; RD-55 par défaut
-            Text(if (linkUi.status.at != 0L) linkUi.status.modelName else "RD-55",
+            // le nom du poste connecté (son état l'annonce), celui de l'appli sinon
+            Text(if (linkUi.status.at != 0L) linkUi.status.modelName
+                 else androidx.compose.ui.res.stringResource(R.string.app_name),
                 fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
             Spacer(Modifier.weight(1f))
             val connected = linkUi.link == fr.f4dvk.rd55sstv.link.LinkState.Connected
@@ -166,36 +177,21 @@ private fun Tabs(model: MainViewModel) {
                 }, fontWeight = FontWeight.Bold)
             }
         }
-        // les onglets Écran (9), Canaux (10) et Satellites (11) sont les premiers de la rangée,
-        // HF (12) le dernier
-        androidx.compose.material3.ScrollableTabRow(selectedTabIndex = when (tab) { 9 -> 0; 10 -> 1; 11 -> 2; 12 -> 12; else -> tab + 3 },
+        // Canaux (10), Satellites (11) et HF (12) n'existent que sur le RT-950 :
+        // onglets montrés seulement quand un RT-950 a répondu sur la liaison
+        // (gardés pendant une coupure passagère, retirés quand on la coupe)
+        val rt950 = linkUi.status.isRt950
+        val shown = AllTabs.filter { rt950 || it.first !in Rt950Tabs }
+        androidx.compose.runtime.LaunchedEffect(rt950) {
+            if (!rt950 && tab in Rt950Tabs) tab = 9
+        }
+        androidx.compose.material3.ScrollableTabRow(
+            selectedTabIndex = shown.indexOfFirst { it.first == tab }.coerceAtLeast(0),
             containerColor = Navy, edgePadding = 0.dp) {
-            androidx.compose.material3.Tab(selected = tab == 9, onClick = { tab = 9 },
-                text = { TabLabel("Écran") })
-            androidx.compose.material3.Tab(selected = tab == 10, onClick = { tab = 10 },
-                text = { TabLabel("Canaux") })
-            androidx.compose.material3.Tab(selected = tab == 11, onClick = { tab = 11 },
-                text = { TabLabel("Satellites") })
-            androidx.compose.material3.Tab(selected = tab == 0, onClick = { tab = 0 },
-                text = { TabLabel("Photo") })
-            androidx.compose.material3.Tab(selected = tab == 1, onClick = { tab = 1 },
-                text = { TabLabel("Messages") })
-            androidx.compose.material3.Tab(selected = tab == 2, onClick = { tab = 2 },
-                text = { TabLabel("ADRASEC") })
-            androidx.compose.material3.Tab(selected = tab == 3, onClick = { tab = 3 },
-                text = { TabLabel("Carte") })
-            androidx.compose.material3.Tab(selected = tab == 4, onClick = { tab = 4 },
-                text = { TabLabel("Stations") })
-            androidx.compose.material3.Tab(selected = tab == 5, onClick = { tab = 5 },
-                text = { TabLabel("Trafic") })
-            androidx.compose.material3.Tab(selected = tab == 6, onClick = { tab = 6 },
-                text = { TabLabel("Journal") })
-            androidx.compose.material3.Tab(selected = tab == 7, onClick = { tab = 7 },
-                text = { TabLabel("Décodage") })
-            androidx.compose.material3.Tab(selected = tab == 8, onClick = { tab = 8 },
-                text = { TabLabel("RX SSTV") })
-            androidx.compose.material3.Tab(selected = tab == 12, onClick = { tab = 12 },
-                text = { TabLabel("HF") })
+            shown.forEach { (id, label) ->
+                androidx.compose.material3.Tab(selected = tab == id, onClick = { tab = id },
+                    text = { TabLabel(label) })
+            }
         }
         // clipToBounds : la carte (vue Android) ne doit jamais peindre
         // par-dessus les onglets
@@ -204,7 +200,7 @@ private fun Tabs(model: MainViewModel) {
                 model.prefillTo.value = call
                 tab = 1
             }
-            when (tab) {
+            when (if (!rt950 && tab in Rt950Tabs) 9 else tab) {
                 0 -> Screen(model)
                 1 -> MessagesScreen(model)
                 2 -> AdrasecScreen(model)
@@ -259,7 +255,7 @@ private fun Screen(model: MainViewModel) {
         Modifier.fillMaxSize().systemBarsPadding().verticalScroll(rememberScrollState()).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        Text("RD-55 SSTV", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
+        Text("Photo SSTV", fontSize = 24.sp, fontWeight = FontWeight.Bold, color = Color.White)
         Text("Envoie une photo au poste par Bluetooth, pour son émission SSTV.",
             color = Color(0xFFB8C4D6), fontSize = 14.sp)
 
