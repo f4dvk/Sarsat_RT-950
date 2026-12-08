@@ -50,6 +50,11 @@ récepteur HF SI4732 (AM, BLU, FM ; signaux FT8 entendus sur 14,074 MHz),
 émission (porteuse, puissance d'étalonnage), Bluetooth avec l'appli (connexion,
 état, envoi de photo), mise à jour par le câble.
 
+Puissance mesurée en H : 6,7 W au plus en UHF, même avec la commande du PA
+au maximum (255) ; activer en plus la sortie PA-CTL de la BK4829 (registre
+0x36, toutes polarisations essayées le 8 décembre) ne change rien : la limite
+est l'étage final, pas le firmware.
+
 Fait mais **pas encore validé sur l'air** : décodeurs FT8, SSTV, CW et RTTY de
 l'écran HF (validés au banc) ; décodage SARSAT, sondes, POCSAG,
 ISM, Marine, ACARS (réglages radio alignés sur le firmware f4hwn v6 de
@@ -293,6 +298,10 @@ service, chacun par la puce de sa bande (A en VHF, B en UHF) :
   haut-parleur le joue, sa ligne passe en vert et porte le S-mètre) ; une
   porteuse sur la fréquence APRS la garde jusqu'à 300 ms après (la fin de la
   trame), pour le décodeur seulement ;
+- dès qu'un VFO est entendu, sur l'une ou l'autre puce, plus aucune puce ne
+  change de fréquence jusqu'à 1 s après la fin du signal : il n'y a qu'un
+  chemin audio, et une puce qui changeait de fréquence à côté de celle
+  entendue faisait claquer le haut-parleur (sorties additionnées) ;
 - pas de veille pendant 4,2 s après une émission ; on émet toujours sur le
   VFO en service.
 
@@ -306,11 +315,13 @@ sinon la puce sur l'APRS.
 
 Le module est un pont série transparent (service FFE0, données FFE1) : l'appli
 Android du RD-55 s'y connecte telle quelle. Il démarre à 9600 bauds ; l'appli
-de ce dépôt (`android/`) le fait passer à 115200 (trame SPEED, puis 20 octets
-sur la caractéristique FF31 du module), affiche le nom du poste connecté et
-offre un onglet « Écran » : la copie de l'écran à trois VFO, avec choix du VFO,
-de la fréquence et du mode, et un onglet « Canaux » pour lire, créer,
-modifier et supprimer les canaux mémoire. Protocole :
+de ce dépôt (`android/`, « MultiRX Link », pour le RD-55 et le RT-950) le
+fait passer à 115200 (trame SPEED, puis 20 octets sur la caractéristique FF31
+du module), affiche le nom du poste connecté et offre un onglet « Écran » : la
+copie de l'écran à trois VFO, avec choix du VFO, de la fréquence et du mode.
+Les onglets des fonctions propres au RT-950 n'apparaissent que lorsqu'un
+RT-950 a répondu sur la liaison : « Canaux » (lire, créer, modifier et
+supprimer les canaux mémoire), « Satellites » et « HF ». Protocole :
 `platform/drivers/BT/btlink_RD55.h`.
 
 ### Clavier et molette

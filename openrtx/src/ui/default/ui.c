@@ -1493,7 +1493,15 @@ static void rt950Panel(void)
     memset(&p, 0, sizeof(p));
     uint8_t sel = (last_state.settings.vfo_sel <= 2) ? last_state.settings.vfo_sel : 0;
     bool    mem = (last_state.ui_screen == MAIN_MEM);
-    bool    tx  = (last_state.rtxStatus == RTX_TX);
+    /* transmitting: the power amplifier is driven (APRS, SSTV and the
+     * beacons included), or the PTT / 1750 key asks for it. Not
+     * state.rtxStatus: nothing updates it, it stays RTX_OFF (the meter
+     * never showed the power, user 2026-12-08) */
+    extern uint8_t radio_rt950TxApc(void);
+    uint8_t apc = radio_rt950TxApc();
+    bool    tx  = (apc != 0) ||
+                  ((platform_getPttStatus() || last_state.tone_key) &&
+                   !last_state.txDisable && !last_state.channel.rx_only);
     long long now = getTick();
     bool    input = (last_state.ui_screen == MAIN_VFO_INPUT);
     bool    main = (last_state.ui_screen == MAIN_VFO) || mem || input;
@@ -1516,10 +1524,7 @@ static void rt950Panel(void)
     p.spectrum = (last_state.settings.afspec_off == 0) &&
                  (last_state.channel.mode == OPMODE_FM);
     p.rssi     = (int16_t) last_state.rssi;
-    {
-        extern uint8_t radio_rt950TxApc(void);
-        p.txApc = radio_rt950TxApc();
-    }
+    p.txApc    = apc;
     p.vbat     = last_state.v_bat;
     p.charge   = last_state.charge;
 

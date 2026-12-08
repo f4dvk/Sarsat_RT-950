@@ -596,9 +596,10 @@ static uint8_t meterLit(void)
     /* squelch closed: no level shown, neither the bar nor the dBm (user,
      * 2026-12-05) */
     if(panel.status == 0) return 0;
-    /* transmitting: the drive of the power amplifier, the whole meter at
-     * the largest value of the DAC (user, 2026-12-07: the power, not the
-     * level of a receiver) */
+    /* transmitting: the drive of the power amplifier, not the level of a
+     * receiver (user, 2026-12-07); the whole meter at the largest value of
+     * the DAC, 255: how far the high power is from it shows (user,
+     * 2026-12-08, who never had the 10 W of the high power) */
     if(panel.status == 2) return (uint8_t) (((uint32_t) panel.txApc * METER_N + 127u) / 255u);
     int32_t r = panel.rssi;
     uint8_t n = 0;
@@ -815,7 +816,7 @@ static void drawMeter(uint8_t lit, uint8_t from, uint8_t to)
 static int16_t   shownDbm = 0x7FFF;
 static long long dbmAt    = 0;
 static bool      dbmOn    = false;
-static bool      dbmApc   = false;          /* drawn with the drive known */
+static uint8_t   dbmApc   = 0;              /* the drive when last drawn */
 
 static void drawDbm(void)
 {
@@ -823,7 +824,7 @@ static void drawDbm(void)
     uint16_t bg = meterBg();
     char t[12];
     dbmOn    = (panel.status != 0);
-    dbmApc   = (panel.txApc != 0);
+    dbmApc   = panel.txApc;
     shownDbm = panel.rssi;
     dbmAt    = getTick();
     if(!dbmOn)
@@ -833,7 +834,7 @@ static void drawDbm(void)
     }
     if(panel.status == 2)
     {
-        /* transmitting: the power level */
+        /* transmitting: the power level (the meter shows the drive) */
         if(panel.txApc == 0) snprintf(t, sizeof(t), "PWR --");
         else                 snprintf(t, sizeof(t), "PWR %c", panel.vfo[panel.active].pwr);
     }
@@ -2850,7 +2851,7 @@ static void drawNative(bool full)
              * moves at every frame, drawing it each time slowed the screen */
             int16_t dd = (int16_t) (panel.rssi - shownDbm);
             if((panel.status != 0) != dbmOn) drawDbm();
-            else if(panel.status == 2) { if((panel.txApc != 0) != dbmApc) drawDbm(); }
+            else if(panel.status == 2) { if(panel.txApc != dbmApc) drawDbm(); }
             else if(dbmOn && ((dd >= 2) || (dd <= -2)) && ((getTick() - dbmAt) >= 500)) drawDbm();
             if(panel.spectrum && (panel.status != 2)) drawSpectrum();
         }

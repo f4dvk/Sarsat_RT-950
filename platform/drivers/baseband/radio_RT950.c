@@ -540,6 +540,23 @@ static void wReset(freq_t mainHz)
     applyAf();
 }
 
+/* A VFO is heard: the speaker on X, or a VFO a chip holds by its signal.
+ * Then the watch stands still -- no chip looks at another frequency nor
+ * takes turns -- until W_HOLD after the end: there is one audio path
+ * anyway, and a chip retuned beside the one heard clicked in the speaker
+ * (outputs summed; user, 2026-12-08: two VFOs in VHF and one in UHF, the
+ * UHF one received) */
+static long long vQ = -100000;          /* a VFO heard, last time */
+
+static bool wVoice(long long now)
+{
+    if((afOpen && (src == 0)) ||
+       ((mAt >= 0) && mHold && (wMain[mAt].role == W_VFO)) ||
+       ((oAt >= 0) && oHold && (wOth[oAt].role == W_VFO)))
+        vQ = now;
+    return (now - vQ) < W_HOLD;
+}
+
 /* The main chip: on X, a look at a member every other slot */
 static void mainStep(long long now)
 {
@@ -551,6 +568,7 @@ static void mainStep(long long now)
         if(((now - mT) >= W_SETTLE) && (noiseOf(cur) <= thr - 1)) busy = true;
         if(busy) { mQ = now; return; }
         if((now - mQ) < W_HOLD) return;             /* X heard a moment ago */
+        if(wVoice(now)) return;                     /* a VFO heard on the other chip */
         if((now - mT) < W_SLOT) return;
         mAt   = (int8_t) mNext;
         mNext = (uint8_t) ((mNext + 1u) % wMainN);
@@ -584,7 +602,9 @@ static void othStep(long long now)
     if(!oHold)
     {
         if(nz <= thr - 1) { oHold = true; oQ = now; applyAf(); return; }
-        if((wOthN > 1) && ((now - oT) >= W_SLOT))
+        /* turns only while no VFO is heard (on X, or held by the main chip),
+         * nor was a moment ago */
+        if((wOthN > 1) && ((now - oT) >= W_SLOT) && !wVoice(now) && ((now - mQ) >= W_HOLD))
         {
             oAt   = (int8_t) oNext;
             oNext = (uint8_t) ((oNext + 1u) % wOthN);
@@ -1223,6 +1243,22 @@ static uint8_t txApc(freq_t freq, uint8_t level)
     return v;
 }
 
+/* the same with the trim of Service -> PwrL / PwrM / PwrH (2 counts a step) */
+static uint8_t txApcTrim(freq_t freq, uint8_t level)
+{
+    int32_t apc = txApc(freq, level);
+    if(apc == 0) return 0;
+    apc += 2 * config->pwrTrim[((freq < 300000000) ? 0 : 3) + level];
+    if(apc < 0)    apc = 0;
+    if(apc > 0xFF) apc = 0xFF;
+    return (uint8_t) apc;
+}
+
+/* 0x36 = 0x007F: PA-CTL output off, PA gains 1 and 2 at their maximum. Tried
+ * 2026-12-08 with the PA-CTL output on at every bias 1..255 (Service item,
+ * since removed): no change at all, 6.7 W at most in UHF with the APC at 255
+ * -- the PA-CTL pin does nothing on this board, the limit is the final
+ * stage. */
 static const uint16_t txSetup[][2] =
 {
     {0x70, 0x0000}, {0x58, 0x0000}, {0x3F, 0x0000}, {0x59, 0x0028},
@@ -1355,13 +1391,7 @@ void radio_enableTx()
 
     /* power, last */
     uint8_t level = (config->txPower >= 4000) ? 2 : ((config->txPower >= 2000) ? 1 : 0);
-    int32_t apc = txApc(freq, level);
-    if(apc != 0)
-    {
-        apc += 2 * config->pwrTrim[((freq < 300000000) ? 0 : 3) + level];
-        if(apc < 0)    apc = 0;
-        if(apc > 0xFF) apc = 0xFF;
-    }
+    int32_t apc = txApcTrim(freq, level);
     DAC->DHR8R2 = (uint32_t) apc;
     txApcNow    = (uint8_t) apc;
     #ifdef RT950_BOOTLOG

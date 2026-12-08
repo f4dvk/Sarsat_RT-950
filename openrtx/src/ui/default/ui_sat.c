@@ -428,7 +428,8 @@ static void levelNow(void)
     uint8_t   lit = segsOf(dbm);
     scr.rx  = !on ? 0 : (tx ? 3 : (sql ? 2 : 1));
     /* transmitting: the drive of the power amplifier (no power detector in
-     * the radio), the full column at the largest value of the DAC */
+     * the radio), the full column at the largest value of the DAC (255):
+     * how far the high power is from it shows (user, 2026-12-08) */
     if(scr.rx == 3) scr.lit = (uint8_t) (((uint32_t) apc * RT950_SAT_SEGS + 127u) / 255u);
     else            scr.lit = (scr.rx != 0) ? lit : 0;
     if(scr.rx != 2) pk = 0;
@@ -444,6 +445,7 @@ static void levelNow(void)
         {
             uint32_t p = state.channel.power;
             snprintf(shownRead, sizeof(shownRead), "TX");
+            /* the power level (the column shows the drive) */
             if(apc == 0) snprintf(shownDbm, sizeof(shownDbm), "PWR --");
             else         snprintf(shownDbm, sizeof(shownDbm), "PWR %c",
                                   (p >= 4000) ? 'H' : ((p >= 2000) ? 'M' : 'L'));

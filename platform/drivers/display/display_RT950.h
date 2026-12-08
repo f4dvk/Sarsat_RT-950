@@ -44,7 +44,7 @@ typedef struct
     int16_t    rssi;        /* dBm                                        */
     uint8_t    txApc;       /* transmitting: the drive of the power
                              * amplifier, 0..255 (no power detector): the
-                             * S-meter shows it, and the level L / M / H  */
+                             * S-meter shows it, the text the level      */
     uint16_t   vbat;        /* mV                                         */
     uint8_t    charge;      /* %                                          */
     bool       dual;        /* the second receiver is running             */
