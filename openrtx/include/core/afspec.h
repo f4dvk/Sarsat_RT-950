@@ -28,9 +28,16 @@ void afspec_reset(void);
  * starts; the buffers come back on the next FM block with the spectrum on. */
 void afspec_release(void);
 
-/* UI: bar levels and peak marks, 0..255 (-60..-6 dBFS); false when no audio
+/* UI: bar levels and peak marks, 0..255 (-57..-3 dBFS: on the RT-950 the
+ * top is a tone at the clipping edge of the capture); false when no audio
  * arrived for 0.5 s. hzPerBar: width of one bar. */
 bool afspec_get(uint8_t *bars, uint8_t *peaks, uint16_t *hzPerBar);
+
+/* rtx thread: the capture clipped in the block just fed (squelch open) */
+void afspec_clip(void);
+
+/* UI: the capture clipped less than 0.4 s ago: the bars turn red */
+bool afspec_clipping(void);
 
 #ifdef __cplusplus
 }

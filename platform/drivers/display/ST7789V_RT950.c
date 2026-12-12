@@ -855,6 +855,7 @@ static void drawSpectrum(void)
     uint8_t  bars[AFSPEC_BARS], peaks[AFSPEC_BARS];
     uint16_t hz;
     bool     live = afspec_get(bars, peaks, &hz);
+    bool     clip = live && afspec_clipping();     /* the capture saturates */
     uint16_t y0   = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + SPEC_Y);
     uint16_t bg   = meterBg();
 
@@ -868,7 +869,12 @@ static void drawSpectrum(void)
             uint16_t h  = live ? (uint16_t) ((bars[b]  * SPEC_H + 127) / 255) : 0;
             uint16_t pk = live ? (uint16_t) ((peaks[b] * SPEC_H + 127) / 255) : 0;
             uint16_t c  = bg;
-            if(lvl <= h)                 c = (lvl > 7) ? C_MAGENTA : ((lvl > 4) ? C_CYAN : 0x041F);
+            /* saturating: red on the bars at 3/4 of the height or more, the
+             * weaker ones keep their colours (user, 2026-12-12) */
+            bool     hot = clip && ((h * 4) >= (SPEC_H * 3));
+            /* top rows yellow, not magenta: on this screen magenta passed
+             * for the red of saturation (user, 2026-12-12) */
+            if(lvl <= h)                 c = hot ? C_TX : ((lvl > 7) ? 0xFFE0 : ((lvl > 4) ? C_CYAN : 0x041F));
             else if((lvl == pk) && pk)   c = C_TEXT;
             else if(lvl == 1)            c = C_LINE;
             pixel(c); pixel(c); pixel(c);

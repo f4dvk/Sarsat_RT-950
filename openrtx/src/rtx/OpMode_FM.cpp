@@ -70,9 +70,18 @@ extern "C" void fmcap_getStats(fmcap_stats_t *s)
     *s = capStats;
 }
 
-static void capLevel(const stream_sample_t *d, size_t n)
+/* clipping: the RT-950 input stops at ~3100 counts (ADC_TAP_TOP), not at
+ * the ADC full scale; it clips at 0 first (rest 1208) */
+#ifdef PLATFORM_RT950
+#define CAP_CLIP_HI ((int32_t) ADC_TAP_TOP - 40)
+#else
+#define CAP_CLIP_HI 4087
+#endif
+
+/* returns the number of clipped samples */
+static uint32_t capLevel(const stream_sample_t *d, size_t n)
 {
-    if(n == 0) return;
+    if(n == 0) return 0;
     int32_t sum = 0;
     for(size_t i = 0; i < n; i++) sum += d[i];
     int32_t mean = sum / (int32_t) n;
@@ -85,7 +94,7 @@ static void capLevel(const stream_sample_t *d, size_t n)
         sq += (int64_t) v * v;
         if(v < 0) v = -v;
         if(v > pk) pk = v;
-        if((d[i] <= 8) || (d[i] >= 4087)) clip++;
+        if((d[i] <= 8) || (d[i] >= CAP_CLIP_HI)) clip++;
     }
     uint32_t ms = (uint32_t) (sq / (int64_t) n), r = 0;
     while((r + 1) * (r + 1) <= ms) r++;         /* small: sqrt by steps is fine */
@@ -93,6 +102,7 @@ static void capLevel(const stream_sample_t *d, size_t n)
     capStats.peak = (uint16_t) pk;
     capStats.dc   = (uint16_t) mean;
     capStats.clip = (uint8_t) ((clip * 100) / n);
+    return clip;
 }
 
 /*
@@ -1545,10 +1555,14 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
             if((capLastGet != 0) && ((t0 - capLastGet) > 45)) capStats.late++;
             capLastGet = t0;
             capStats.blocks++;
-            capLevel(block.data, block.len);
+            uint32_t clipN = capLevel(block.data, block.len);
 
             if(wantSpec)
+            {
                 afspec_feed(block.data, block.len, decoder_get(DEC_APRS)->rate);
+                /* squelch closed, the hiss clips: only real audio counts */
+                if(sqlOpen && (clipN != 0)) afspec_clip();
+            }
             if(aprsRun)
             {
                 dec_aprs_setFlat(status->fmDiscri != 0);

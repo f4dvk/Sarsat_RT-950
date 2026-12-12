@@ -682,6 +682,7 @@ static void drawSpectrum(void)
     uint8_t  bars[AFSPEC_BARS], peaks[AFSPEC_BARS];
     uint16_t hz;
     afspec_get(bars, peaks, &hz);
+    const bool clip = afspec_clipping();    /* the capture saturates: red */
 
     /* a side margin leaves room for fewer bars: the lowest ones go (below
      * ~300 Hz at most, CTCSS range, filtered out of the audio anyway) */
@@ -715,9 +716,12 @@ static void drawSpectrum(void)
     {
         int16_t x = (int16_t) (x0 + b * SPEC_P);
         int16_t h = (int16_t) ((bars[b] * SPEC_H + 127) / 255);
+        /* the palette stops at orange: red means clipping, on the bars at
+         * 3/4 of the height or more */
+        const bool hot = clip && ((h * 4) >= (SPEC_H * 3));
         for(int16_t r = 0; r < h; r++)
         {
-            color_t c = th_heat((uint8_t) ((r * 255) / (SPEC_H - 1)));
+            color_t c = hot ? c_red : th_heat((uint8_t) ((r * 204) / (SPEC_H - 1)));
             hline(x, (int16_t) (base - r), 2, c);
         }
         int16_t ph = (int16_t) ((peaks[b] * SPEC_H + 127) / 255);

@@ -4,8 +4,8 @@
  * afspec.c -- see afspec.h. 512-point FFT (Hann window, radix 2, float) on
  * the last 512 samples received, computed when the VFO screen asks for it
  * (~10 per second, UI thread), power summed over 3 bins of 25.8 Hz per bar:
- * 51 bars from 0 to ~3.95 kHz at 13.2 kHz. Fixed scale: -6 dBFS full
- * height, -60 dBFS empty.
+ * 51 bars from 0 to ~3.95 kHz at 13.2 kHz. Fixed scale: -3 dBFS full
+ * height, -57 dBFS empty.
  */
 #include <math.h>
 #include <string.h>
@@ -22,8 +22,12 @@
 
 #define N       512
 #define BPB     3         /* FFT bins per bar */
-#define TOP_DB  (-9.0f)   /* 3 dB of display headroom: the loudest FM
-                            * frequencies no longer touch the top bar */
+/* -3 dBFS full height: the fixed-point offset 269 below. On the RT-950 the
+ * capture rests at 1208 counts and clips at 0, so the largest clean tone is
+ * 1208 counts (-4.6 dBFS); with the 3 bins of a bar (+1.8 dB for a tone in
+ * the middle one) it reads -2.8 dBFS: the top of the bars is the clipping
+ * edge. Louder, afspec_clipping() turns the bars red. */
+#define TOP_DB  (-3.0f)
 #define SPAN_DB 54.0f
 
 /*
@@ -47,6 +51,7 @@ static bool      tables = false;
 static uint8_t   bars[AFSPEC_BARS], peaks[AFSPEC_BARS];
 static uint16_t  hzBar = 0;
 static volatile long long lastFeed = 0;
+static volatile long long clipT = -100000;
 
 static void initTables(void)
 {
@@ -192,7 +197,8 @@ static void compute(void)
     for(int b = 0; b < AFSPEC_BARS; b++)
     {
         #ifdef CONFIG_AFSPEC_FIXED
-        /* reference power 2^36: 3.0103 dB per octave, -60 dB empty, 54 dB span */
+        /* reference power 2^36: 3.0103 dB per octave, 54 dB span; 269 puts
+         * the top at -3 dBFS (TOP_DB) */
         uint64_t pw = 0;
         for(int k = 1 + BPB * b; k <= BPB * (b + 1); k++)
             pw += (uint64_t) ((int64_t) re[k] * re[k]) + (uint64_t) ((int64_t) im[k] * im[k]);
@@ -222,6 +228,17 @@ void afspec_reset(void)
     memset(peaks, 0, sizeof(peaks));
     if(snap != NULL) memset(snap, 0, 2 * sizeof(*snap));
     lastFeed = 0;
+    clipT    = -100000;
+}
+
+void afspec_clip(void)
+{
+    clipT = getTick();
+}
+
+bool afspec_clipping(void)
+{
+    return (getTick() - clipT) < 400;
 }
 
 void afspec_release(void)

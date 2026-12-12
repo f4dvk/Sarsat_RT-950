@@ -330,6 +330,16 @@ seulement). Menu Audio du RT-950 : Mic, Voice, Gain dec (« Gain RX »,
 « DAC test » et « Pot/reg » retirés : sans effet sur ce poste, le volume est
 le bouton).
 
+Spectre audio du VFO en service : le haut des barres est le bord
+d'écrêtage de cette entrée (−3 dBFS : la plus forte tonalité propre fait
+1208 points, −4,6 dBFS, et lit −2,8 dBFS sur les 3 cases d'une barre). Les
+barres sont bleues, cyan puis jaunes vers le haut. Quand l'entrée écrête
+(un échantillon à 0 ou au-dessus de 3060, squelch ouvert ; le souffle du
+squelch fermé ne compte pas), les barres qui dépassent les 3/4 de la hauteur
+passent au rouge pendant 0,4 s. Vérifié le 12 décembre 2026 au LibreSDR
+(1 kHz, 434,2 MHz) : ±3 kHz reste propre (138 – 2280, haut jaune), ±3,5 kHz
+touche le bas, ±4 kHz est rouge.
+
 ### Calcul flottant
 
 Le processeur est un Cortex-M4F. Les décodeurs qui calculent en simple
