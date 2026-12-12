@@ -212,9 +212,11 @@ void *ui_threadFunc(void *arg)
                 freq_t sec = (fm && !sat) ? rt950_aprsVfoFreq(&state, &act) : 0;
                 freq_t y[2] = { 0, 0 };
                 uint8_t a = state.settings.aprs_vfo;
-                if(fm && !sat && (a >= 1) && (a <= 3))
+                if(fm && !sat && (state.settings.dw_off == 0))
                 {
-                    /* the VFOs that are neither in use nor the APRS one */
+                    /* the VFOs that are neither in use nor the APRS one
+                     * (all the others when no VFO is on APRS); none with
+                     * Channels -> DualW off, the APRS VFO still watched */
                     uint8_t sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
                     uint8_t n = 0;
                     for(uint8_t i = 0; i < 3; i++)

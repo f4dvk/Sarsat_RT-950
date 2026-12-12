@@ -28,6 +28,14 @@ static pthread_mutex_t mx = PTHREAD_MUTEX_INITIALIZER;
 
 static long long clkOff = 0;
 static uint8_t   clkSrc = FT8_CLK_NONE;
+static uint16_t  slotMs = 15000;        /* FT8; 7500 while FT4 runs */
+
+void ft8_setSlot(uint16_t ms)
+{
+    pthread_mutex_lock(&mx);
+    slotMs = ms;
+    pthread_mutex_unlock(&mx);
+}
 
 void ft8_clockGps(uint32_t sod)
 {
@@ -53,8 +61,8 @@ void ft8_clockManual(void)
     {
         /* with the GPS: only the phase is set, to the nearest slot */
         long long u = t + clkOff;
-        long long r = u % 15000;
-        clkOff -= (r < 7500) ? r : (r - 15000);
+        long long r = u % slotMs;
+        clkOff -= (r < slotMs / 2) ? r : (r - slotMs);
     }
     else
     {
@@ -175,8 +183,9 @@ void ft8_info(ft8_info_t *i)
     i->lastCount = lastN;
     i->lastCand  = lastC;
     i->msgSeq    = msgSeq;
+    long long sl = slotMs;
     pthread_mutex_unlock(&mx);
-    i->slotMs = ok ? (uint16_t) (((u % 15000) + 15000) % 15000) : 0;
+    i->slotMs = ok ? (uint16_t) (((u % sl) + sl) % sl) : 0;
     i->sod    = (ok && (s == FT8_CLK_GPS)) ? (uint32_t) (u / 1000) : 0xFFFFFFFFu;
 }
 

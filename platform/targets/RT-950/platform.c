@@ -596,8 +596,10 @@ uint8_t rt950_ovOfDecoder(uint8_t kind)
         case DEC_MARINE: return RT950_OV_MARINE;
         case DEC_ACARS:  return RT950_OV_ACARS;
         case DEC_FT8:
+        case DEC_FT4:
         case DEC_CW:
-        case DEC_RTTY:   return RT950_OV_HF;
+        case DEC_RTTY:
+        case DEC_HFAPRS: return RT950_OV_HF;
         default:         return RT950_OV_NONE;  /* SARSAT, APRS: in the flash */
     }
 }

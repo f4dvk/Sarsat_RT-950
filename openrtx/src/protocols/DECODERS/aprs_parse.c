@@ -358,7 +358,121 @@ int ax25_via_str(const uint8_t *ax25, int len, char *out, int cap)
 }
 
 /* -------------------------------------------------------------- parse ------ */
+/* ----------------------------------------------------------- telemetry ---- */
+
+/* one analog field, "-12.5" -> -1250 (x100, two decimals kept); *ok false
+ * when empty or not a number */
+static int32_t tlm_num(const char *p, int n, bool *ok)
+{
+    int     i = 0, nd = 0, fd = -1;
+    bool    neg = false;
+    int32_t v = 0;
+    *ok = false;
+    while (i < n && p[i] == ' ') i++;
+    if (i < n && (p[i] == '-' || p[i] == '+')) { neg = (p[i] == '-'); i++; }
+    for (; i < n && p[i] != ' '; i++) {
+        char c = p[i];
+        if (isdig(c)) {
+            if (fd < 0)     { if (v <= 2000000) v = v * 10 + (c - '0'); }
+            else if (fd < 2) { v = v * 10 + (c - '0'); fd++; }
+            nd++;
+        } else if (c == '.' && fd < 0) {
+            fd = 0;
+        } else {
+            return 0;
+        }
+    }
+    if (nd == 0) return 0;
+    if (fd < 0) fd = 0;
+    for (; fd < 2; fd++) v *= 10;
+    *ok = true;
+    return neg ? -v : v;
+}
+
+/* after "T#": sequence, up to five analog values, the eight bits, then a
+ * comment (kept as the text) */
+static void parse_tlm(const char *s, int n, aprs_info_t *o)
+{
+    int     i = 0, nd = 0;
+    int32_t seq = 0;
+    while (i < n && s[i] != ',' && s[i] != '\r' && s[i] != '\n') {
+        if (isdig(s[i]) && nd < 4) { seq = seq * 10 + (s[i] - '0'); nd++; }
+        i++;
+    }
+    if (i >= n || s[i] != ',') {               /* no field: not telemetry */
+        copy_str(o->text, sizeof o->text, s - 2, n + 2);
+        return;
+    }
+    o->has_tlm = true;
+    o->tlm_seq = (nd > 0) ? (int16_t) seq : -1;
+    i++;
+    for (int k = 0; k < 5; k++) {
+        int j = i;
+        while (j < n && s[j] != ',' && s[j] != '\r' && s[j] != '\n') j++;
+        bool ok;
+        int32_t v = tlm_num(s + i, j - i, &ok);
+        o->tlm_a[k] = ok ? v : TLM_NONE;
+        o->tlm_n    = (uint8_t) (k + 1);
+        if (j >= n || s[j] != ',') { i = j; break; }
+        i = j + 1;
+    }
+    int b = 0;
+    while (b < 8 && i < n && (s[i] == '0' || s[i] == '1')) o->tlm_bits[b++] = s[i++];
+    o->tlm_bits[b] = '\0';
+    while (i < n && (s[i] == ' ' || s[i] == ',')) i++;
+    copy_str(o->text, sizeof o->text, s + i, n - i);
+}
+
+/* base-91 telemetry of a comment, "|ss11[22[33[44[55[bb]]]]]|": two
+ * characters ('!'..'{') per value (0-8280), the bits only after five
+ * values, B1 the least significant (as aprslib); taken out of the text */
+static void comment_tlm(aprs_info_t *o)
+{
+    char *a = strchr(o->text, '|');
+    while (a != NULL) {
+        char *z = strchr(a + 1, '|');
+        if (z == NULL) return;
+        int  len = (int) (z - a - 1);
+        bool ok  = (len >= 4) && (len <= 14) && ((len & 1) == 0);
+        for (int i = 1; ok && i <= len; i++) ok = (a[i] >= '!') && (a[i] <= '{');
+        if (ok) {
+            int pairs = len / 2, na = pairs - 1;
+            if (na > 5) na = 5;
+            o->has_tlm = true;
+            o->tlm_seq = (int16_t) (b91(a[1]) * 91 + b91(a[2]));
+            for (int k = 0; k < na; k++)
+                o->tlm_a[k] = (int32_t) (b91(a[3 + 2 * k]) * 91 + b91(a[4 + 2 * k])) * 100;
+            o->tlm_n = (uint8_t) na;
+            if (pairs == 7) {
+                int v = b91(a[13]) * 91 + b91(a[14]);
+                for (int i = 0; i < 8; i++) o->tlm_bits[i] = ((v >> i) & 1) ? '1' : '0';
+                o->tlm_bits[8] = '\0';
+            }
+            memmove(a, z + 1, strlen(z + 1) + 1);
+            if ((a > o->text) && (a[-1] == ' ') && (a[0] == ' '))
+                memmove(a, a + 1, strlen(a + 1) + 1);       /* one space left */
+            if (o->text[0] == ' ')
+                memmove(o->text, o->text + 1, strlen(o->text));
+            trim_trailing(o->text);
+            return;
+        }
+        a = z;
+    }
+}
+
+static bool parse_frame(const uint8_t *ax25, int len, aprs_info_t *out);
+
 bool aprs_parse(const uint8_t *ax25, int len, aprs_info_t *out)
+{
+    bool r = parse_frame(ax25, len, out);
+    if (r && !out->has_tlm &&
+        ((out->kind == APRS_KIND_POSITION) || (out->kind == APRS_KIND_OBJECT) ||
+         (out->kind == APRS_KIND_STATUS)))
+        comment_tlm(out);
+    return r;
+}
+
+static bool parse_frame(const uint8_t *ax25, int len, aprs_info_t *out)
 {
     memset(out, 0, sizeof *out);
     if (len < 16) return false;
@@ -470,7 +584,10 @@ bool aprs_parse(const uint8_t *ax25, int len, aprs_info_t *out)
 
     if (t == 'T') {
         out->kind = APRS_KIND_TELEMETRY;
-        copy_str(out->text, sizeof out->text, (const char *)info, n);
+        if (n >= 2 && info[1] == '#')
+            parse_tlm((const char *)info + 2, n - 2, out);
+        else
+            copy_str(out->text, sizeof out->text, (const char *)info, n);
         return true;
     }
 

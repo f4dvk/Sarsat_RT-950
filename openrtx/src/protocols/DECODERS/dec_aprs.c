@@ -21,6 +21,7 @@
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/aprs_rx.h"
 #include "protocols/DECODERS/aprs_parse.h"
+#include "protocols/DECODERS/aprs_tlm.h"
 #include "rtx/aprsmsg.h"
 #include "interfaces/delays.h"
 
@@ -173,6 +174,18 @@ void dec_aprs_setTap(void (*tap)(const uint8_t *ax25, int len))
     frameTap = tap;
 }
 
+/* the frame being shown was heard on HF (dec_aprs_frameHf) */
+static bool hfFrame = false;
+
+static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user);
+
+void dec_aprs_frameHf(const uint8_t *ax25, int len, bool fixed)
+{
+    hfFrame = true;
+    onPacket(ax25, len, fixed, NULL);
+    hfFrame = false;
+}
+
 static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
 {
     (void) user;
@@ -188,8 +201,8 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
     nPkt++;
 
     /* a frame that only passed after a bit repair may be wrong: shown, but
-     * neither repeated nor given to a KISS client */
-    if(!fixed && (frameTap != NULL)) frameTap(ax25, len);
+     * neither repeated nor given to a KISS client; nor one heard on HF */
+    if(!fixed && !hfFrame && (frameTap != NULL)) frameTap(ax25, len);
 
     aprs_info_t in;
     memset(&in, 0, sizeof(in));
@@ -207,8 +220,9 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         return;
     }
 
-    /* message machine: ack of our report, auto-ack, ADRASEC request */
-    if(in.kind == APRS_KIND_MESSAGE) aprsmsg_rxMessage(&in);
+    /* message machine: ack of our report, auto-ack, ADRASEC request (not
+     * from HF: the answer would go out on VHF) */
+    if((in.kind == APRS_KIND_MESSAGE) && !hfFrame) aprsmsg_rxMessage(&in);
 
     /* an object/item is known by its OWN name, not the station that sent it:
      * the title, the station card and the traffic line all key on `who` so the
@@ -223,6 +237,16 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
 
     char via[96];                   /* up to 8 digis of 9 chars + commas */
     ax25_via_str(ax25, len, via, sizeof(via));
+    if(hfFrame)
+    {
+        /* "via HF,..." on the card, the station and the map */
+        size_t l = strlen(via), k = l ? 3 : 2;
+        if(l + k < sizeof(via))
+        {
+            memmove(via + k, via, l + 1);
+            memcpy(via, "HF,", k);
+        }
+    }
     addVia(&e, via, fixed);
 
     if(in.is_adrasec)
@@ -259,6 +283,11 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         }
 
     }
+
+    /* telemetry, with the definitions of the station when heard before
+     * (aprs_tlm.c); a definition message is kept for its station */
+    const aprstlm_lines_t *tlm = in.has_tlm ? aprstlm_format(in.src, &in) : NULL;
+    char tlmDef = (in.kind == APRS_KIND_MESSAGE) ? aprstlm_noteDef(in.name, in.text) : 0;
 
     /* every APRS frame heard goes to the phone as a station: the map shows
      * only those carrying a position, the station list shows them all (user
@@ -301,6 +330,8 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
     {
         char tl[72], c[56], body[64];
         if(in.has_wx)        wxSummary(&in, c, (int) sizeof(c));
+        else if(tlm != NULL) snprintf(c, sizeof(c), "%s %s%s%s", tlm->head, tlm->vals,
+                                      (in.text[0] != '\0') ? " " : "", in.text);
         else { strncpy(c, in.text, sizeof(c) - 1); c[sizeof(c) - 1] = '\0'; }
         if(in.mice_msg[0] != '\0' && c[0] != '\0')
             snprintf(body, sizeof(body), "%s %s", in.mice_msg, c);
@@ -347,6 +378,14 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
         if(in.has_alt)    snprintf(a, sizeof(a), "alt %ldm", (long) in.alt_m);
         declog_add(&e, DL_MOVE, "%s%s", c, a);
     }
+    if(tlm != NULL)
+    {
+        declog_add(&e, DL_INFO, "%s", tlm->head);
+        if(tlm->vals[0] != '\0')  declog_addWrapped(&e, DL_METEO, tlm->vals);
+        if(tlm->bits[0] != '\0')  declog_addWrapped(&e, DL_INFO, tlm->bits);
+    }
+    if(tlmDef != 0)
+        declog_add(&e, DL_INFO, "TLM %s kept", aprstlm_defName(tlmDef));
     if(in.text[0] != '\0')
         declog_addWrapped(&e, DL_TEXT, in.text);
 

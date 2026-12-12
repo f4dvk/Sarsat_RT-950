@@ -31,6 +31,7 @@
 #include "rtx/decoders.h"
 
 #define DEC_AF_BASE 0xB230      /* register 0x48 of the decoders: Gain2 = 35 */
+#define FM_AF_DAC   0x05        /* FM listening: DAC gain of 0x48 (Gain2 59), see setBandwidth */
 
 #define CHIP_A  0               /* VHF            */
 #define CHIP_B  1               /* UHF and HF     */
@@ -433,7 +434,7 @@ static void othProfile(uint8_t role)
     if(role == W_VFO)
     {
         bkWrite(other, 0x2B, 0x0000);
-        bkWrite(other, 0x48, 0xB3B2);
+        bkWrite(other, 0x48, 0xB3B0 | FM_AF_DAC);
     }
     else
     {
@@ -841,9 +842,20 @@ static void amFixReset(void)
     amFixHoldEnd  = 0;
 }
 
+/*
+ * Gain change of the AM fix in dB, against the idle setting really used:
+ * gainIdle, read from the chip (0x03DF on the RT-950: -2 dB in the table),
+ * not the first entry of the table (0x03BE, -7 dB: the setting of the UV-K5
+ * the table comes from). Taken from the first entry, the AM level read 5 dB
+ * low on the RT-950 (user, 2026-12-11: 434.2 MHz in ACARS 5 dB under 401).
+ */
 static int16_t amFixGainDiff(void)
 {
-    return (int16_t)(amFixGain[0].dB - amFixGain[amFixIdx].dB);
+    if(amFixIdx == 0) return 0;
+    int8_t idle = amFixGain[0].dB;
+    for(unsigned int i = 1; i < (sizeof(amFixGain) / sizeof(amFixGain[0])); i++)
+        if(amFixGain[i].reg == gainIdle) { idle = amFixGain[i].dB; break; }
+    return (int16_t)(idle - amFixGain[amFixIdx].dB);
 }
 
 static void amFixStep(void)
@@ -1052,7 +1064,16 @@ static void setBandwidth()
      * or open, 0..3100 counts on noise (2026-12-05); a noise of +-220 counts
      * at Gain2 35 / gain 2 gives +-2200 here at 6 for a rest level of 1208.
      * At 2 (8 dB less again): about +-880. */
-    uint16_t g = (opMode == OPMODE_DECODER) ? (config->sarsatGain & 0x0F) : 0x02;
+    /* Measured 2026-12-12 (LibreSDR, 1 kHz tone, console A0): at Gain2 59
+     * the level on PA2 grows linearly with the DAC gain (2 -> 4 = x2, not
+     * 2 dB per step), about +-145 counts per kHz of deviation at 2, around
+     * a rest level of 1208; the output stops at 0 and at ~3100 counts. At 5
+     * a +-3 kHz deviation gives 138..2280 (no clipping), +-5 kHz clips on
+     * the low side from 4 (at 3: 137..2277). FM listening at 5: 8 dB more
+     * on the speaker than the 2 used up to now (user: as much gain as the
+     * input takes). AM and the decoders keep their own levels. */
+    uint16_t g = (opMode == OPMODE_DECODER) ? (config->sarsatGain & 0x0F)
+                                            : (am ? 0x02 : FM_AF_DAC);
     if(am)
     {
         g = (uint16_t) (g + config->amBoost);
@@ -1457,6 +1478,36 @@ void radio_updateConfiguration()
     else if(ready) setBandwidth();
 }
 
+/*
+ * Level over the UHF band: the front end has not the same gain everywhere.
+ * Measured by the user with a generator at -110 dBm (2026-12-11): read
+ * -110 dBm at 434.2 MHz, -106 dBm at 401 MHz. dB (tenths) added to the
+ * reading, linear between the points, the end values beyond; the DbmCal of
+ * the band (Service) still applies on top. VHF and HF: not measured.
+ */
+static const struct { uint16_t mhz10; int16_t db10; } rssiUhf[] =
+{
+    {4010, -40}, {4342,   0},
+};
+
+static int16_t rssiCorr(freq_t f)
+{
+    if(f < VHF_TOP) return 0;
+    const int n = (int) (sizeof(rssiUhf) / sizeof(rssiUhf[0]));
+    int32_t   m = (int32_t) (f / 100000u);              /* MHz x 10 */
+    int32_t   c = rssiUhf[n - 1].db10;
+    if(m <= rssiUhf[0].mhz10) c = rssiUhf[0].db10;
+    else
+        for(int i = 0; i < n - 1; i++)
+            if(m <= rssiUhf[i + 1].mhz10)
+            {
+                c = rssiUhf[i].db10 + (rssiUhf[i + 1].db10 - rssiUhf[i].db10) *
+                    (m - rssiUhf[i].mhz10) / (rssiUhf[i + 1].mhz10 - rssiUhf[i].mhz10);
+                break;
+            }
+    return (int16_t) ((c >= 0) ? ((c + 5) / 10) : -((5 - c) / 10));
+}
+
 rssi_t radio_getRssi()
 {
     int8_t cal = (config->rxFrequency < 300000000) ? config->rssiCalVhf
@@ -1517,7 +1568,7 @@ rssi_t radio_getRssi()
             freq_t  ph = (onP == (int8_t) cur) ? wMain[mAt].hz : secHz;
             int8_t  c2 = (ph < 300000000) ? config->rssiCalVhf : config->rssiCalUhf;
             int32_t r2 = bkRead((uint8_t) onP, 0x67) & 0x01FF;
-            int16_t v  = (int16_t) ((r2 / 2) - 160 + c2);
+            int16_t v  = (int16_t) ((r2 / 2) - 160 + c2 + rssiCorr(ph));
             if((secPeak == 0) || (v >= secPeak) || (++secPeakAge >= 48))
             {
                 secPeak    = v;
@@ -1530,16 +1581,19 @@ rssi_t radio_getRssi()
     {
         int8_t  c2 = (secHz < 300000000) ? config->rssiCalVhf : config->rssiCalUhf;
         int32_t r2 = bkRead(otherChip(), 0x67) & 0x01FF;
-        return (rssi_t) ((r2 / 2) - 160 + c2);
+        return (rssi_t) ((r2 / 2) - 160 + c2 + rssiCorr(secHz));
     }
     if(RT950_AM_FIX && (radioStatus == RX) && amRx())
     {
         amFixStep();
         int32_t raw = readReg(0x67) & 0x01FF;
-        return (rssi_t) ((raw / 2) - 160 + cal + amFixGainDiff());
+        return (rssi_t) ((raw / 2) - 160 + cal + amFixGainDiff() +
+                         rssiCorr(config->rxFrequency));
     }
+    /* the main chip: on the VFO in use, or on a VFO of the watch */
+    freq_t  fm  = (mAt >= 0) ? wMain[mAt].hz : config->rxFrequency;
     int32_t raw = readReg(0x67) & 0x01FF;
-    return (rssi_t) ((raw / 2) - 160 + cal);
+    return (rssi_t) ((raw / 2) - 160 + cal + rssiCorr(fm));
 }
 
 void radio_tuneRx(freq_t freq)

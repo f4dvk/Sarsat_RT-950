@@ -63,9 +63,21 @@ typedef struct {
     int16_t  wx_hum;         /* relative humidity, % (-1 none)                 */
     int16_t  wx_press;       /* barometric pressure, hPa (-1 none)             */
     int16_t  wx_rain;        /* rain last hour, tenths of mm (-1 none)         */
+
+    /* Telemetry, raw values: a "T#sss,a1,a2,a3,a4,a5,bbbbbbbb" frame (APRS101
+     * ch.13), or the base-91 "|ss1122334455bb|" of a comment (taken out of
+     * `text`). Names, units and scaling come in the PARM. / UNIT. / EQNS. /
+     * BITS. messages of the station: not used here. */
+    bool     has_tlm;
+    uint8_t  tlm_n;          /* analog values A1.. present (0-5)               */
+    int16_t  tlm_seq;        /* sequence number, -1 none ("MIC")               */
+    int32_t  tlm_a[5];       /* analog values x100 (APRS 1.2 allows decimals), */
+                             /* TLM_NONE for an empty field                    */
+    char     tlm_bits[9];    /* B1..B8 as '0' / '1', "" when not sent          */
 } aprs_info_t;
 
 #define WX_NONE  (-1000)     /* "no temperature" sentinel (0 °C is valid)      */
+#define TLM_NONE INT32_MIN   /* empty telemetry field                          */
 
 /* Parse `ax25` (the frame WITHOUT the 2 FCS bytes, as delivered by aprs_rx).
  * Returns true if anything useful was extracted. */

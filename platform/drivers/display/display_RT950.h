@@ -200,7 +200,8 @@ typedef struct
     uint8_t  dec;           /* decoder: 0 none (audio spectrum), 1 FT8,
                              * 2 SSTV (the picture of protocols/DECODERS/
                              * sstv_view.h drawn by the driver), 3 CW,
-                             * 4 RTTY (text, as FT8)                       */
+                             * 4 RTTY (text, as FT8), 5 FT4 (as FT8),
+                             * 6 APRS on HF (text)                         */
     /* each drawn on its own when it changes: the FT8 clock of the status
      * line moves every second, the SSTV progress at each percent -- drawing
      * the whole screen for them froze the waterfall (2026-12-07) */

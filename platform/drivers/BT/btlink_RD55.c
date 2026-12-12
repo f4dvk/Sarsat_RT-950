@@ -298,7 +298,7 @@ static uint8_t hfPayload(const uint8_t *p, uint8_t len)
     wr32(b + 2, hz);
     /* the line of state of the text decoders (speed, tones) */
     char st[25] = "";
-    if(open && ((dec == 3) || (dec == 4))) hft_status(st, sizeof(st));
+    if(open && ((dec == 3) || (dec == 4) || (dec == 6))) hft_status(st, sizeof(st));
     uint8_t sl = (uint8_t) strlen(st);
     b[24] = sl;
     memcpy(b + 25, st, sl);

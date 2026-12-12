@@ -18,6 +18,8 @@ extern const decoder_t dec_acars;
 extern const decoder_t dec_ft8;
 extern const decoder_t dec_cw;
 extern const decoder_t dec_rtty;
+extern const decoder_t dec_ft4;
+extern const decoder_t dec_hfaprs;
 #endif
 
 const decoder_t *decoder_get(uint8_t kind)
@@ -36,6 +38,8 @@ const decoder_t *decoder_get(uint8_t kind)
         case DEC_FT8:    return &dec_ft8;
         case DEC_CW:     return &dec_cw;
         case DEC_RTTY:   return &dec_rtty;
+        case DEC_FT4:    return &dec_ft4;
+        case DEC_HFAPRS: return &dec_hfaprs;
 #endif
         default:         return &dec_sarsat;
     }

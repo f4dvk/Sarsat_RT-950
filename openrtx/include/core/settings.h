@@ -48,7 +48,7 @@ typedef struct
             macroMenuLatch  : 1,  // Automatic latch of macro menu
             bt_enabled      : 1,  // RD-55: Bluetooth link on (picture transfer)
             sstv_noband     : 1,  // RD-55: SSTV picture sent without the callsign band
-            _reserved       : 1;
+            dw_off          : 1;  // RT-950: 1 = the other VFOs not watched (Channels -> DualW), was reserved
     bool    m17_can_rx;           // Check M17 CAN on RX
     char    m17_dest[4];          // M17 destination (no M17 here: always empty), shortened from 10
     int8_t  pwr_trim[6];          // TX power trim, APC DAC steps: VHF L / M / H, UHF L / M / H (v6 Service PwrL/M/H), was m17_dest
@@ -128,7 +128,7 @@ static const settings_t default_settings =
     1,                            // Automatic latch of macro menu enabled
     0,                            // Bluetooth link off
     0,                            // SSTV picture with the callsign band
-    0,                            // not used
+    0,                            // RT-950: other VFOs watched (DualW on)
     false,                        // Check M17 CAN on RX
     "",                           // Empty M17 destination
     {0},                          // TX power trim: none

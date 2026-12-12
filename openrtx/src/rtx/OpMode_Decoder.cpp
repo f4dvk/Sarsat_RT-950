@@ -189,8 +189,9 @@ void OpMode_Decoder::startCapture(uint8_t k)
 
     kind = k;
     dec  = decoder_get(k);
-    if(k == DEC_APRS) declog_attach(k);   // keep the frames heard in FM
-    else              declog_begin(k);
+    if(k == DEC_APRS)        declog_attach(k);  // keep the frames heard in FM
+    else if(k == DEC_HFAPRS) declog_attach(DEC_APRS);  // HF frames are APRS ones
+    else                     declog_begin(k);
 
     #ifdef PLATFORM_RT950
     eqStart(k, dec->rate);

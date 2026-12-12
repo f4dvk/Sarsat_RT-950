@@ -45,6 +45,12 @@ void dec_aprs_setFlat(bool flat);
  * from the thread that feeds the decoder; NULL = none */
 void dec_aprs_setTap(void (*tap)(const uint8_t *ax25, int len));
 
+/* APRS heard on HF (dec_hfaprs.c, RT-950): a frame (no FCS) shown and kept
+ * as the VHF ones are -- decoder log, stations and traffic of the
+ * application -- but never repeated, given to a KISS client nor answered
+ * (an ack would go out on VHF) */
+void dec_aprs_frameHf(const uint8_t *ax25, int len, bool fixed);
+
 /* Slow DC tracker + gain, the slicer-domain sample used by the RP2040 and
  * UVLink decoders: (raw - dc) << 3. */
 typedef struct { int32_t q8; bool init; } dec_dc_t;

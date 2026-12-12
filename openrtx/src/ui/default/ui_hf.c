@@ -20,10 +20,13 @@
  * 8: seek up (held: down), AM and FM; #: frequency in kHz, MENU or # to
  * apply; 3: the decoder, in turn none, FT8 (dec_ft8.c; 0 then sets its
  * clock on a slot boundary, :00 :15 :30 :45, when there is no GPS time),
- * SSTV (the picture in place of the waterfall), CW and RTTY (text under
- * the waterfall, the tones followed shown on its scale; 0 acquires the CW
- * tone again, swaps mark and space in RTTY); EXIT: leave. Transmission is off while the screen is open: the
- * antenna is on the input of the SI4732.
+ * FT4 (the same with slots of 7.5 s; from the FT8 frequency of a band it
+ * goes to the FT4 one), SSTV (the picture in place of the waterfall), CW
+ * and RTTY (text under the waterfall, the tones followed shown on its
+ * scale; 0 acquires the CW tone again, swaps mark and space in RTTY), APRS
+ * on HF (300 Bd, dec_hfaprs.c: the frames as text, and to the APRS log and
+ * the application; 0 clears the text); EXIT: leave. Transmission is off
+ * while the screen is open: the antenna is on the input of the SI4732.
  *
  * Layout and ideas after the CEC firmware of KD8CEC (mode and band chips,
  * the frequency with its 10 Hz digits, the waterfall), not its code.
@@ -122,9 +125,24 @@ static bool         typing    = false;
 static uint8_t      ndig      = 0;
 static uint8_t      dig[6];
 static uint8_t      hfDec     = 0;               /* decoder: 0 none, 1 FT8, 2 SSTV,
-                                                  * 3 CW, 4 RTTY */
-#define NDEC 5
-static const uint8_t decKind[NDEC] = { 0, DEC_FT8, DEC_SSTV, DEC_CW, DEC_RTTY };
+                                                  * 3 CW, 4 RTTY, 5 FT4, 6 APRS
+                                                  * (numbers of the application) */
+#define NDEC 7
+static const uint8_t decKind[NDEC] = { 0, DEC_FT8, DEC_SSTV, DEC_CW, DEC_RTTY, DEC_FT4, DEC_HFAPRS };
+/* the order of key 3, and the names of its hint */
+static const uint8_t decNext[NDEC] = { 1, 5, 3, 4, 6, 2, 0 };
+static const char *const decName[NDEC] = { "aucun", "FT8", "SSTV", "CW", "RTTY", "FT4", "APRS" };
+
+static bool isFtx(uint8_t d)  { return (d == 1) || (d == 5); }
+static bool isText(uint8_t d) { return (d == 3) || (d == 4) || (d == 6); }
+
+/* dial frequencies, Hz: FT8 and FT4 of each amateur band (WSJT-X) */
+static const uint32_t ftxDial[][2] =
+{
+    {  3573000,  3575000 }, {  7074000,  7047500 }, { 10136000, 10140000 },
+    { 14074000, 14080000 }, { 18100000, 18104000 }, { 21074000, 21140000 },
+    { 24915000, 24919000 }, { 28074000, 28180000 },
+};
 static uint8_t      prevChMode = OPMODE_FM;      /* the VFO, while it runs  */
 static uint8_t      prevDecoder = 0;
 
@@ -383,15 +401,25 @@ static void decSet(uint8_t d, bool *sync_rtx)
         }
         state.channel.mode = OPMODE_DECODER;
         state.decoder      = decKind[d];
-        if(d == 1) ft8_clearMessages();
+        if(isFtx(d)) ft8_clearMessages();
         hft_setLsb(mode == SI4732_LSB);
-        /* FT8: USB; SSTV: USB or LSB as it is (LSB on 40 and 80 m) */
-        if(((d == 1) && (mode != SI4732_USB)) || ((mode == SI4732_AM) || (mode == SI4732_FM)))
+        /* FT8, FT4: USB; APRS: LSB from AM or FM (10.1476 MHz LSB); SSTV:
+         * USB or LSB as it is (LSB on 40 and 80 m) */
+        bool tune = false;
+        if((isFtx(d) && (mode != SI4732_USB)) || (mode == SI4732_AM) || (mode == SI4732_FM))
         {
             if(mode == SI4732_FM) fHz = hfHz;
-            mode = SI4732_USB;
-            push();
+            mode = (d == 6) ? SI4732_LSB : SI4732_USB;
+            tune = true;
         }
+        /* FT8 <-> FT4: from the dial of the one, to the dial of the other */
+        if(isFtx(d))
+            for(uint8_t i = 0; i < NITEMS(ftxDial); i++)
+            {
+                uint32_t from = ftxDial[i][(d == 5) ? 0 : 1];
+                if(fHz == from) { fHz = ftxDial[i][(d == 5) ? 1 : 0]; tune = true; break; }
+            }
+        if(tune) push();
     }
     else
     {
@@ -408,8 +436,8 @@ bool hf_isOpen(void)
 }
 
 /* for the application (btlink HFREAD): the decoder (0 none, 1 FT8, 2 SSTV,
- * 3 CW, 4 RTTY), the mode (enum si4732_mode) and the frequency; false when
- * the screen is not open */
+ * 3 CW, 4 RTTY, 5 FT4, 6 APRS), the mode (enum si4732_mode) and the
+ * frequency; false when the screen is not open */
 bool hf_linkState(uint8_t *dec, uint8_t *md, uint32_t *hz)
 {
     *dec = hfDec;
@@ -534,14 +562,15 @@ void hf_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
     else if(msg.keys & KEY_HASH) { typing = true; ndig = 0; }
     else if(msg.keys & KEY_3)
     {
-        /* none -> FT8 -> SSTV -> none: through none, the decoder mode is left
-         * and entered again with the new decoder */
-        uint8_t next = (uint8_t) ((hfDec + 1u) % NDEC);
+        /* none -> FT8 -> FT4 -> SSTV -> CW -> RTTY -> APRS -> none: through
+         * none, the decoder mode is left and entered again with the new
+         * decoder */
+        uint8_t next = decNext[hfDec];
         decSet(0, sync_rtx);
         decSet(next, sync_rtx);
     }
-    else if((msg.keys & KEY_0) && (hfDec == 1)) ft8_clockManual();
-    else if((msg.keys & KEY_0) && (hfDec == 3)) hft_requestReset();
+    else if((msg.keys & KEY_0) && isFtx(hfDec)) ft8_clockManual();
+    else if((msg.keys & KEY_0) && ((hfDec == 3) || (hfDec == 6))) hft_requestReset();
     else if((msg.keys & KEY_0) && (hfDec == 4)) { hft_toggleReverse(); hft_requestReset(); }
 }
 
@@ -639,8 +668,9 @@ void hf_draw(ui_state_t *ui)
     }
 
     h.dec = hfDec;
-    if(hfDec == 1)
+    if(isFtx(hfDec))
     {
+        const char *nm = decName[hfDec];
         ft8_info_t fi;
         ft8_info(&fi);
         if((st.state == SI4732_ST_ON) && !typing)
@@ -650,20 +680,20 @@ void hf_draw(ui_state_t *ui)
             else            snprintf(act, sizeof(act), "%u msg / %u", (unsigned) fi.lastCount, (unsigned) fi.lastCand);
             if(fi.clock == FT8_CLK_NONE)
             {
-                snprintf(h.status, sizeof(h.status), "FT8: heure? GPS, ou 0 a :00/15/30/45");
+                snprintf(h.status, sizeof(h.status), "%s: heure? GPS, ou 0 a :00/15/30/45", nm);
                 h.statusColor = 0xFDA0;
             }
             else if(fi.clock == FT8_CLK_GPS)
             {
-                snprintf(h.status, sizeof(h.status), "FT8  %02lu:%02lu:%02lu GPS   %s",
+                snprintf(h.status, sizeof(h.status), "%s  %02lu:%02lu:%02lu GPS   %s", nm,
                          (unsigned long) ((fi.sod / 3600u) % 24u), (unsigned long) ((fi.sod / 60u) % 60u),
                          (unsigned long) (fi.sod % 60u), act);
                 h.statusColor = 0x2FE6;
             }
             else
             {
-                snprintf(h.status, sizeof(h.status), "FT8  %2u s (manuel)   %s",
-                         (unsigned) (fi.slotMs / 1000u), act);
+                snprintf(h.status, sizeof(h.status), "%s  %u.%u s (manuel)   %s", nm,
+                         (unsigned) (fi.slotMs / 1000u), (unsigned) ((fi.slotMs / 100u) % 10u), act);
                 h.statusColor = 0x07FF;
             }
         }
@@ -692,9 +722,9 @@ void hf_draw(ui_state_t *ui)
             snprintf(h.top, sizeof(h.top), "SSTV %lu", (unsigned long) v->images);
     }
 
-    if(hfDec >= 3)
+    if(isText(hfDec))
     {
-        /* CW / RTTY: the text, oldest line first; status; tones */
+        /* CW / RTTY / APRS: the text, oldest line first; status; tones */
         char ln[HFT_LINES][HFT_COLS + 1];
         uint8_t n = hft_lines(ln, 5);
         h.nlines = n;
@@ -706,24 +736,27 @@ void hf_draw(ui_state_t *ui)
         if((st.state == SI4732_ST_ON) && !typing)
         {
             hft_status(h.status, sizeof(h.status));
-            h.statusColor = (hfDec == 3) ? 0xFDA0 : 0x07FF;
+            h.statusColor = (hfDec == 3) ? 0xFDA0 : ((hfDec == 6) ? 0xC47F : 0x07FF);
         }
         hft_marks(&h.markA, &h.markB);
         hft_setLsb(mode == SI4732_LSB);
     }
 
     snprintf(h.hint1, sizeof(h.hint1), "1 Mode  2 Filtre  4/6 Bande  7/9 Vol");
+    const char *nx = decName[decNext[hfDec]];
     if(hfDec == 2)
-        snprintf(h.hint2, sizeof(h.hint2), "3 CW  </> Pas  # Freq  EXIT");
+        snprintf(h.hint2, sizeof(h.hint2), "3 %s  </> Pas  # Freq  EXIT", nx);
     else if(hfDec == 3)
-        snprintf(h.hint2, sizeof(h.hint2), "</> Pas  3 RTTY  0 Accroche  # Freq");
+        snprintf(h.hint2, sizeof(h.hint2), "</> Pas  3 %s  0 Accroche  # Freq", nx);
     else if(hfDec == 4)
-        snprintf(h.hint2, sizeof(h.hint2), "</> Pas  3 aucun  0 Inverse  # Freq");
-    else if(hfDec == 1)
-        snprintf(h.hint2, sizeof(h.hint2), "</> Pas  3 SSTV  0 Synchro  # Freq");
+        snprintf(h.hint2, sizeof(h.hint2), "</> Pas  3 %s  0 Inverse  # Freq", nx);
+    else if(hfDec == 6)
+        snprintf(h.hint2, sizeof(h.hint2), "</> Pas  3 %s  0 Efface  # Freq", nx);
+    else if(isFtx(hfDec))
+        snprintf(h.hint2, sizeof(h.hint2), "</> Pas  3 %s  0 Synchro  # Freq", nx);
     else
-        snprintf(h.hint2, sizeof(h.hint2), "%s", isSsb() ? "</> Pas  3 FT8  # Freq  EXIT"
-                                                         : "</> Pas  3 FT8  8 Rech.  # Freq  EXIT");
+        snprintf(h.hint2, sizeof(h.hint2), isSsb() ? "</> Pas  3 %s  # Freq  EXIT"
+                                                   : "</> Pas  3 %s  8 Rech.  # Freq  EXIT", nx);
 
     h.on    = (st.state == SI4732_ST_ON) && (st.mode == mode);
     h.rssi  = st.rssi;

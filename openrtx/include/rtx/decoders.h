@@ -45,7 +45,9 @@ enum decoderKind
      * launcher nor in the tables sized DEC_COUNT */
     DEC_FT8 = DEC_COUNT,
     DEC_CW,
-    DEC_RTTY
+    DEC_RTTY,
+    DEC_FT4,            /* FT4, 7.5 s slots (dec_ft8.c built again)  */
+    DEC_HFAPRS          /* APRS on HF, AFSK 300 Bd (dec_hfaprs.c)    */
 };
 
 /* Decoders fed by the raw discriminator output of the chip (no speech

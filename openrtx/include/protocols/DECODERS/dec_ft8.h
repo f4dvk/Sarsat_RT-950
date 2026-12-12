@@ -12,6 +12,9 @@
  * few tenths of a second. It comes from the GPS (each RMC), or from a key
  * pressed on a slot boundary (:00 :15 :30 :45), then follows the time offset
  * of what it decodes.
+ *
+ * FT4 (dec_ft4.c, the same code with slots of 7.5 s) shares all of this:
+ * the decoder that runs sets the length of the slots (ft8_setSlot).
  */
 #ifndef DEC_FT8_H
 #define DEC_FT8_H
@@ -74,6 +77,8 @@ void     ft8_clearMessages(void);
 uint32_t ft8_uiRow(uint8_t *row);
 
 /* ---- between dec_ft8.c and dec_ft8_ui.c ---- */
+/* length of the slots of the decoder that runs, ms: 15000 FT8, 7500 FT4 */
+void     ft8_setSlot(uint16_t ms);
 bool     ft8_clockNow(long long tick, long long *utcMs, uint8_t *src);
 void     ft8_clockAdjust(int32_t ms);
 void     ft8_pushMessage(const ft8_msg_t *m);

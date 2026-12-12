@@ -308,6 +308,7 @@ enum v6Item
     V_AMGAIN,                                     /* AM audio level, channels and ACARS (Service) */
     V_M_HF,                                       /* RT-950: HF receiver, the SI4732 (ui_hf.c) */
     V_M_SAT,                                      /* RT-950: the satellites (ui_sat.c) */
+    V_DUALW,                                      /* RT-950: the other VFOs watched or not */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -383,6 +384,9 @@ static const v6item_t catChannels[] =
     {"TxCTCS", V_TXCTCS}, {"TxDCS",  V_TXDCS},
     {"TxODir", V_TXODIR}, {"TxOffs", V_TXOFFS},
     {"W/N",    V_WN},
+#ifdef PLATFORM_RT950
+    {"DualW",  V_DUALW},          /* the two other VFOs watched beside it */
+#endif
 #ifdef PLATFORM_RD55
     {"Mode",   V_CHMODE},         /* FM / DISC / AM (air band)            */
 #endif
@@ -417,9 +421,15 @@ static const v6item_t catRadio[]   =
 };
 static const v6item_t catAudio[]   =
 {
-    {"Gain RX", V_GAINRX}, {"Mic", V_MICG}, {"Voice", V_VOICE},
-    {"Gain dec", V_DECGAIN}, {"DAC test", V_DACTEST},
-    {"Pot/reg", V_POTREG},
+#ifndef PLATFORM_RT950
+    {"Gain RX", V_GAINRX},       /* RT-950: no RX gain setting (the knob; 0x48 fixed) */
+#endif
+    {"Mic", V_MICG}, {"Voice", V_VOICE},
+    {"Gain dec", V_DECGAIN},
+#ifndef PLATFORM_RT950
+    {"DAC test", V_DACTEST},      /* RT-950: nothing reads it (audio_MDx.cpp only) */
+    {"Pot/reg", V_POTREG},        /* RT-950: the knob is not read, a fixed value */
+#endif
 };
 static const v6item_t catDisplay[] =
 {
@@ -872,6 +882,7 @@ static int32_t itemGet(uint8_t id)
         case V_BT:     return state.settings.bt_enabled ? 1 : 0;
 #ifdef PLATFORM_RT950
         case V_APRSVFO: return (state.settings.aprs_vfo <= 3) ? state.settings.aprs_vfo : 0;
+        case V_DUALW:   return state.settings.dw_off ? 0 : 1;
 #endif
         case V_SSTVBAND: return state.settings.sstv_noband ? 0 : 1;
         case V_BTPROBE:
@@ -1193,6 +1204,10 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.aprs_vfo = ((v >= 0) && (v <= 3)) ? (uint8_t) v : 0;
             *sync_rtx = true;
             break;
+        case V_DUALW:
+            state.settings.dw_off = v ? 0 : 1;
+            *sync_rtx = true;
+            break;
 #endif
         case V_SSTVBAND:
             state.settings.sstv_noband = (v != 0) ? 0 : 1;
@@ -1310,6 +1325,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_BT:      *hi = 1; break;
 #ifdef PLATFORM_RT950
         case V_APRSVFO: *hi = 3; break;
+        case V_DUALW:   *hi = 1; break;
 #endif
         case V_SSTVBAND: *hi = 1; break;
 #endif
@@ -1610,6 +1626,9 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             snprintf(buf, len, "%s", an[(v >= 0 && v <= 3) ? v : 0]);
             break;
         }
+        case V_DUALW:
+            snprintf(buf, len, "%s", v ? "ON" : "OFF");
+            break;
 #endif
         case V_BTPROBE:
             if((v <= 0) || (v > 5)) snprintf(buf, len, "OFF");
@@ -2582,6 +2601,8 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), "heure trames");
     else if(sid == V_AFSPEC)
         snprintf(pos, sizeof(pos), cur ? "audio spectrum on VFO" : "S-meter bar on VFO");
+    else if(sid == V_DUALW)
+        snprintf(pos, sizeof(pos), cur ? "other VFOs watched" : "VFO in use only");
     else if(sid == V_APRSBL)
         snprintf(pos, sizeof(pos), cur ? "light on squelch" : "light on frame only");
     else if(sid == V_APSEND)
@@ -2740,7 +2761,7 @@ void v6_menuDraw(ui_state_t *ui)
     /* the calibration items need the whole line for their explanation */
     bool longHint = (sid == V_FRCALI) || (sid == V_DMRCAL) || (sid == V_DBMV) || (sid == V_DBMU) ||
                     (sid == V_BATCAL) || (sid == V_SQLMES) || (sid == V_FLOCK) ||
-                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) ||
+                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) ||
                     (sid == V_BATTXT) || ((sid >= V_KF1S) && (sid <= V_KP2L)) ||
                     (sid == V_MICG) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||

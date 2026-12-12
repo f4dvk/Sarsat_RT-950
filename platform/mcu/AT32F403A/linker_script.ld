@@ -123,8 +123,8 @@ SECTIONS
         _hot_end = .;
 
         /* the decoders that run from the RAM are left out here, see .data */
-        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_hfspec*) .text)
-        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_hfspec*) .text.*)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_ft4.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_dec_hfaprs* *DECODERS_hfspec*) .text)
+        *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_ft4.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_dec_hfaprs* *DECODERS_hfspec*) .text.*)
         /* what the rest of the firmware calls in an overlay file while that
          * group is not loaded (sstv_getView) */
         *(.restext .restext.*)
@@ -241,8 +241,10 @@ SECTIONS
         .ov_hf
         {
             *DECODERS_dec_ft8.c.o(.text .text.*)
+            *DECODERS_dec_ft4.c.o(.text .text.*)
             *DECODERS_dec_cw*(.text .text.*)
             *DECODERS_dec_rtty*(.text .text.*)
+            *DECODERS_dec_hfaprs*(.text .text.*)
             *DECODERS_hfspec*(.text .text.*)
             *ft8_lib_ft8_constants*(.rodata .rodata.*)
             . = ALIGN(4);

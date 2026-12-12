@@ -36,6 +36,16 @@
  * no second pass: about half of what WSJT-X decodes, nearly all of it above
  * -15 dB.
  *
+ * FT4 (2026-12-09): the same file compiled a second time with FTX_FT4
+ * defined (dec_ft4.c). Slots of 7.5 s, 4 tones 20.83 Hz apart, 105 symbols
+ * of 48 ms (ramp, 4 sync blocks of 4 symbols 33 apart, 87 data symbols of 2
+ * bits, ramp), the transmission due 0.3 s into the slot (WSJT-X starts its
+ * audio there). The audio is taken at 32000/3 Hz (TIM2: 120 MHz / 11250),
+ * not decimated: a symbol is then 512 samples; half bins (FOSR 2) and half
+ * symbols give rows of 264 columns every 24 ms, 138 symbols of the slot
+ * kept: 36.4 kB. The 77-bit payload is XORed with a fixed sequence before
+ * its CRC (WSJT-X, to avoid long runs of zeros): undone after the check.
+ *
  * Compiled for the FPU (meson.build, rt950_fpu_files): rtx thread only.
  * The FT8 tables, CRC and message unpacking are those of ft8_lib by Karlis
  * Goba (MIT licence, lib/ft8_lib); the signal processing here is not theirs.
@@ -54,23 +64,73 @@
 #include <stdio.h>
 #endif
 
-#define FS_IN     12800u
-#define SYM       1024u                 /* one symbol at 6400 Hz          */
-#ifndef TOSR
-#define TOSR      2                     /* rows per symbol                */
+#ifdef FTX_FT4
+/* ---- FT4 ---- */
+#define FS_IN     10667u                /* asked; the timer gives 32000/3 */
+#define DECIM     1                     /* taken as it comes              */
+#define SYM       512u                  /* one symbol (48 ms)             */
+#define SYM_MS    48
+#define SLOT_MS   7500
+#define START_MS  300                   /* transmission due (dt 0)        */
+#define IMS_NUM   3                     /* ms = input samples * 3 / 32    */
+#define IMS_DEN   32
+#define DMS_NUM   3                     /* the same after the decimation  */
+#define DMS_DEN   32
+#define NTONE     4
+#define HZ_NUM    125                   /* a bin: 125 / 6 Hz              */
+#define HZ_DEN    6
+#define SNR_OFF   21                    /* 20.8 Hz -> 2500 Hz             */
+#define NSYNC     16                    /* sync symbols                   */
+#define NDATA     FT4_ND
+#ifndef FOSR
+#define FOSR      2                     /* columns per 20.8 Hz            */
 #endif
+#define K0B       10u                   /* first bin: 208 Hz              */
+#ifndef NBIN
+#define NBIN      132u                  /* to 2958 Hz                     */
+#endif
+#define NSYM      138u                  /* symbols kept of each slot      */
+#define UIROW     4                     /* rows a screen row (96 ms)      */
+#define DEC_NAME  "FT4"
+#define DEC_SYMBOL dec_ft4
+#else
+/* ---- FT8 ---- */
+#define FS_IN     12800u
+#define DECIM     2                     /* half-band to 6400 Hz           */
+#define SYM       1024u                 /* one symbol at 6400 Hz          */
+#define SYM_MS    160
+#define SLOT_MS   15000
+#define START_MS  500
+#define IMS_NUM   5                     /* ms = input samples * 5 / 64    */
+#define IMS_DEN   64
+#define DMS_NUM   5                     /* decimated: * 5 / 32            */
+#define DMS_DEN   32
+#define NTONE     8
+#define HZ_NUM    25                    /* a bin: 25 / 4 Hz               */
+#define HZ_DEN    4
+#define SNR_OFF   26                    /* 6.25 Hz -> 2500 Hz             */
+#define NSYNC     21
+#define NDATA     FT8_ND
 #ifndef FOSR
 #define FOSR      1                     /* columns per 6.25 Hz            */
+#endif
+#define K0B       32u                   /* first bin: 200 Hz              */
+#ifndef NBIN
+#define NBIN      440u                  /* 6.25 Hz bins, to 2950 Hz       */
+#endif
+#define NSYM      88u                   /* symbols kept of each slot      */
+#define UIROW     2                     /* a screen row a symbol          */
+#define DEC_NAME  "FT8"
+#define DEC_SYMBOL dec_ft8
+#endif
+#ifndef TOSR
+#define TOSR      2                     /* rows per symbol                */
 #endif
 #define HOP       (SYM / TOSR)          /* samples between rows           */
 #define NFFT      (SYM * FOSR)          /* zero-padded when FOSR = 2      */
 #define NCPX      (NFFT / 2u)           /* complex FFT of the real one    */
-#define K0        (32u * FOSR)          /* first column: 200 Hz           */
-#ifndef NBIN
-#define NBIN      440u                  /* 6.25 Hz bins, to 2950 Hz       */
-#endif
+#define K0        (K0B * FOSR)          /* first column                   */
 #define NCOL      (NBIN * FOSR)
-#define NSYM      88u                   /* symbols kept of each slot      */
 #define NROW      (NSYM * TOSR)
 #ifdef FT8_BYTE                         /* host bench: 8-bit levels       */
 #define ROWB      NCOL
@@ -79,10 +139,20 @@
 #else
 #define ROWB      (NCOL / 2u)           /* bytes of a row, 4 bits a column */
 #endif
+#ifdef FTX_FT4
+/* the rows start 0.2 s before the slot (its predecessor is being decoded
+ * by then): with the clock following the median time offset, the stations
+ * a little early were lost at the start of the slot (bench, 2026-12-09) */
+#define GRID_MS   (-200)                /* first row before the slot start */
+#define TMIN      (-2 * TOSR)           /* rows: symbol 0 from -2 symbols */
+#define TMAX      (36 * TOSR)           /* ...to 36 (dt -0.55..+1.23 s)   */
+#define TPER      16                    /* time offsets searched per call */
+#else
 #define GRID_MS   20                    /* first row after the slot start */
 #define TMIN      (-2 * TOSR)           /* rows: symbol 0 from -2 symbols */
 #define TMAX      (18 * TOSR)           /* ...to 18 (dt -0.8..+2.4 s)     */
 #define TPER      6                     /* time offsets searched per call */
+#endif
 #ifndef MAXCAND
 #define MAXCAND   64
 #endif
@@ -105,10 +175,50 @@
 #endif
 #define MINSCORE  ((MINDB10 * 16) / (QSTEP * 5))  /* x16 levels         */
 
+#if DECIM == 2
 /* half-band low-pass 12.8 -> 6.4 kHz, Q15, 19 taps (Blackman): the centre
  * 16384 and the odd taps; -0.9 dB at 2.5 kHz, -20 dB at 3.9 kHz */
 static const int32_t hbTap[5] = { 10087, -2559, 864, -238, 38 };
 #define HB_LEN 19
+#endif
+
+/* the sync symbols: i-th one (0..NSYNC-1), its symbol and its tone */
+static inline int syncSym(int i)
+{
+    #ifdef FTX_FT4
+    return 1 + 33 * (i >> 2) + (i & 3);         /* 4 blocks of 4, 33 apart */
+    #else
+    return 36 * (i / 7) + (i % 7);              /* 3 blocks of 7, 36 apart */
+    #endif
+}
+
+static inline int syncTone(int i)
+{
+    #ifdef FTX_FT4
+    return kFT4_Costas_pattern[i >> 2][i & 3];
+    #else
+    return kFT8_Costas_pattern[i % 7];
+    #endif
+}
+
+/* position of symbol i in its sync block, and the length of a block */
+#ifdef FTX_FT4
+#define SYNC_POS(i)  ((i) & 3)
+#define SYNC_LEN     4
+#else
+#define SYNC_POS(i)  ((i) % 7)
+#define SYNC_LEN     7
+#endif
+
+/* the d-th data symbol */
+static inline int dataSym(int d)
+{
+    #ifdef FTX_FT4
+    return d + ((d < 29) ? 5 : ((d < 58) ? 9 : 13));
+    #else
+    return (d < 29) ? (7 + d) : (43 + d - 29);
+    #endif
+}
 
 typedef struct { int16_t score; int16_t t; uint16_t f; } cand_t;
 
@@ -116,8 +226,11 @@ typedef struct { int16_t score; int16_t t; uint16_t f; } cand_t;
 typedef struct
 {
     uint8_t   wf[NROW][ROWB];           /* the slot                       */
+    #if DECIM == 2
     int16_t   hb[HB_LEN];
     uint8_t   hbPos, odd;
+    #endif
+    uint8_t   uiN;                      /* rows since the last screen row */
     uint16_t  nbuf, skip;
     int32_t   dc;                       /* rest level, Q8                 */
     uint32_t  dcnt;                     /* decimated samples so far       */
@@ -320,25 +433,23 @@ static void addCand(int16_t score, int16_t t, uint16_t f)
 static void searchT(int t)
 {
     int16_t *sc = s->sc;
-    const uint32_t span = 7u * FOSR + 1u;
+    const uint32_t span = (NTONE - 1u) * FOSR + 1u;
     for(uint32_t f = 0; f + span <= NCOL; f++)
     {
         int32_t score = 0, num = 0;
-        for(int m = 0; m < 3; m++)
+        for(int i = 0; i < NSYNC; i++)
         {
-            for(int k = 0; k < 7; k++)
-            {
-                int b = t + TOSR * (36 * m + k);
-                if((b < 0) || (b >= (int) NROW)) continue;
-                const uint8_t *p = s->wf[b];
-                uint32_t sm = kFT8_Costas_pattern[k];
-                uint32_t j  = f + FOSR * sm;
-                int v = px(p, j);
-                if(sm > 0) { score += v - px(p, j - FOSR); num++; }
-                if(sm < 7) { score += v - px(p, j + FOSR); num++; }
-                if((k > 0) && (b - TOSR >= 0))           { score += v - px(s->wf[b - TOSR], j); num++; }
-                if((k < 6) && (b + TOSR < (int) NROW))   { score += v - px(s->wf[b + TOSR], j); num++; }
-            }
+            int b = t + TOSR * syncSym(i);
+            if((b < 0) || (b >= (int) NROW)) continue;
+            const uint8_t *p = s->wf[b];
+            uint32_t sm = (uint32_t) syncTone(i);
+            uint32_t j  = f + FOSR * sm;
+            int k = SYNC_POS(i);
+            int v = px(p, j);
+            if(sm > 0)          { score += v - px(p, j - FOSR); num++; }
+            if(sm < NTONE - 1u) { score += v - px(p, j + FOSR); num++; }
+            if((k > 0) && (b - TOSR >= 0))                    { score += v - px(s->wf[b - TOSR], j); num++; }
+            if((k < SYNC_LEN - 1) && (b + TOSR < (int) NROW)) { score += v - px(s->wf[b + TOSR], j); num++; }
         }
         sc[f] = (int16_t) (num ? (score * 16) / num : -32768);
     }
@@ -354,11 +465,18 @@ static void searchT(int t)
 }
 
 /* -------------------------------------------------------------- decode -- */
+#ifdef FTX_FT4
+static inline int max2i(int a, int b)
+{
+    return (a > b) ? a : b;
+}
+#else
 static inline int max4i(int a, int b, int c, int d)
 {
     int x = (a > b) ? a : b, y = (c > d) ? c : d;
     return (x > y) ? x : y;
 }
+#endif
 
 /* normalised min-sum (3/4), flooding; true when every parity is met.
  * Inside, the usual sign: positive for a 0 (the likelihoods above are
@@ -415,11 +533,24 @@ static bool ldpc(uint8_t *bits)
 
 static void decodeCand(const cand_t *c)
 {
-    /* likelihoods of the 174 bits: 58 data symbols, 3 bits each */
-    for(int d = 0; d < FT8_ND; d++)
+    #ifdef FTX_FT4
+    /* likelihoods of the 174 bits: 87 data symbols, 2 bits each */
+    for(int d = 0; d < NDATA; d++)
     {
-        int sym = (d < 29) ? (7 + d) : (43 + d - 29);
-        int b   = c->t + TOSR * sym;
+        int b = c->t + TOSR * dataSym(d);
+        int16_t *l = &s->llr[2 * d];
+        if((b < 0) || (b >= (int) NROW)) { l[0] = l[1] = 0; continue; }
+        const uint8_t *p = s->wf[b];
+        int s2[4];
+        for(int j = 0; j < 4; j++) s2[j] = px(p, c->f + FOSR * kFT4_Gray_map[j]);
+        l[0] = (int16_t) (max2i(s2[2], s2[3]) - max2i(s2[0], s2[1]));
+        l[1] = (int16_t) (max2i(s2[1], s2[3]) - max2i(s2[0], s2[2]));
+    }
+    #else
+    /* likelihoods of the 174 bits: 58 data symbols, 3 bits each */
+    for(int d = 0; d < NDATA; d++)
+    {
+        int b   = c->t + TOSR * dataSym(d);
         int16_t *l = &s->llr[3 * d];
         if((b < 0) || (b >= (int) NROW)) { l[0] = l[1] = l[2] = 0; continue; }
         const uint8_t *p = s->wf[b];
@@ -429,8 +560,9 @@ static void decodeCand(const cand_t *c)
         l[1] = (int16_t) (max4i(s2[2], s2[3], s2[6], s2[7]) - max4i(s2[0], s2[1], s2[4], s2[5]));
         l[2] = (int16_t) (max4i(s2[1], s2[3], s2[5], s2[7]) - max4i(s2[0], s2[2], s2[4], s2[6]));
     }
+    #endif
 
-    #ifdef FT8_HOST_DEBUG
+    #if defined(FT8_HOST_DEBUG) && !defined(FTX_FT4)
     {
         extern uint8_t ft8_dbgTones[79];
         extern int ft8_dbgOn;
@@ -478,7 +610,7 @@ static void decodeCand(const cand_t *c)
     bool ok = ldpc(bits);
     #ifdef FT8_HOST_DEBUG
     printf("cand t %3d f %3u (%4u Hz) score %4d: ldpc %s\n", c->t, c->f,
-           (unsigned) (((K0 + c->f) * 25u) / (4u * FOSR)), c->score, ok ? "ok" : "--");
+           (unsigned) (((K0 + c->f) * HZ_NUM) / (HZ_DEN * FOSR)), c->score, ok ? "ok" : "--");
     #endif
     if(!ok) return;
 
@@ -497,6 +629,10 @@ static void decodeCand(const cand_t *c)
 
     ftx_message_t msg;
     memcpy(msg.payload, a91, FTX_PAYLOAD_LENGTH_BYTES);
+    #ifdef FTX_FT4
+    /* the payload was XORed before its CRC and the parity were made */
+    for(int i = 0; i < 10; i++) msg.payload[i] = (uint8_t) (a91[i] ^ kFT4_XOR_sequence[i]);
+    #endif
     msg.hash = crcRx;
     char text[FTX_MAX_MESSAGE_LENGTH];
     ftx_message_offsets_t off;
@@ -504,28 +640,28 @@ static void decodeCand(const cand_t *c)
         return;
 
     s->hash[s->nmsg] = crcRx;
-    int dtMs = (160 * c->t) / TOSR - 480;               /* 20 ms grid, signal due at 0.5 s */
+    /* the grid starts GRID_MS into the slot, the signal is due START_MS */
+    int dtMs = (SYM_MS * c->t) / TOSR + GRID_MS - START_MS;
     s->dts[s->nmsg] = (int16_t) dtMs;
     s->nmsg++;
 
     ft8_msg_t m;
     memset(&m, 0, sizeof(m));
     strncpy(m.text, text, sizeof(m.text) - 1);
-    /* SNR: the mean level of the 21 sync tones above the median of their
-     * rows (the noise), 6.25 Hz -> 2500 Hz: -26 dB */
+    /* SNR: the mean level of the sync tones above the median of their
+     * rows (the noise), one bin -> 2500 Hz: -SNR_OFF dB */
     int32_t lsum = 0, ln = 0;
-    for(int mm = 0; mm < 3; mm++)
-        for(int k = 0; k < 7; k++)
-        {
-            int b = c->t + TOSR * (36 * mm + k);
-            if((b < 0) || (b >= (int) NROW)) continue;
-            lsum += px(s->wf[b], c->f + FOSR * kFT8_Costas_pattern[k]);
-            ln++;
-        }
-    int snr = ln ? (int) ((lsum * QSTEP) / (2 * ln)) - QLOW / 2 - 26 : -30;
+    for(int i = 0; i < NSYNC; i++)
+    {
+        int b = c->t + TOSR * syncSym(i);
+        if((b < 0) || (b >= (int) NROW)) continue;
+        lsum += px(s->wf[b], c->f + FOSR * (uint32_t) syncTone(i));
+        ln++;
+    }
+    int snr = ln ? (int) ((lsum * QSTEP) / (2 * ln)) - QLOW / 2 - SNR_OFF : -30;
     m.snr = (int8_t) ((snr < -30) ? -30 : ((snr > 40) ? 40 : snr));
     m.dt  = (int8_t) (dtMs / 100);
-    m.hz  = (uint16_t) (((K0 + c->f) * 25u) / (4u * FOSR));
+    m.hz  = (uint16_t) (((K0 + c->f) * HZ_NUM) / (HZ_DEN * FOSR));
     m.sod = s->dSod;
     ft8_pushMessage(&m);
 }
@@ -538,7 +674,7 @@ static void startDecode(uint8_t clkSrc)
     s->ncand = 0;
     s->ci    = 0;
     s->nmsg  = 0;
-    long long sod = (s->slot * 15) % 86400;
+    long long sod = ((s->slot * SLOT_MS) / 1000) % 86400;
     s->dSod  = (clkSrc == FT8_CLK_GPS) ? (uint32_t) sod : 0xFFFFFFFFu;
     ft8_setRun(true, true, 0, 0);
 }
@@ -592,12 +728,12 @@ static void decodeStep(void)
 }
 
 /* ------------------------------------------------------------- blocks -- */
-#define HOP_MS   (160 / TOSR)
+#define HOP_MS   (SYM_MS / TOSR)
 
 static void block(void)
 {
     /* when the symbol in buf[] began */
-    long long tStart = s->t0 + ((long long) (s->dcnt - SYM) * 5) / 32;
+    long long tStart = s->t0 + ((long long) (s->dcnt - SYM) * DMS_NUM) / DMS_DEN;
     long long u = 0;
     uint8_t   src = FT8_CLK_NONE;
     bool      clk = ft8_clockNow(tStart, &u, &src);
@@ -607,12 +743,12 @@ static void block(void)
     if(clk)
     {
         long long rel = u - GRID_MS;
-        sl = rel / 15000;
+        sl = rel / SLOT_MS;
         if(rel < 0) sl -= 1;
-        long long r = rel - sl * 15000;
+        long long r = rel - sl * SLOT_MS;
         k = (int32_t) ((r + HOP_MS / 2) / HOP_MS);
         g = (int32_t) (r - HOP_MS * k);                 /* off the grid, ms */
-        if(k >= (int32_t) ((15000 + HOP_MS - 1) / HOP_MS)) { sl++; k = 0; g = (int32_t) (r - 15000); }
+        if(k >= (int32_t) ((SLOT_MS + HOP_MS - 1) / HOP_MS)) { sl++; k = 0; g = (int32_t) (r - SLOT_MS); }
 
         if(!s->haveSlot || (sl != s->slot))
         {
@@ -630,10 +766,11 @@ static void block(void)
     levels(lv);
     if(clk && (k >= 0) && (k < (int32_t) NROW)) quantize(lv, s->wf[k]);
 
-    /* the row for the screen, once per symbol: the strongest column of
-     * each group */
-    if((k < 0) || ((k % TOSR) == 0))
+    /* the row for the screen, every UIROW rows (FT8: once per symbol, FT4:
+     * every second symbol): the strongest column of each group */
+    if(++s->uiN >= UIROW)
     {
+        s->uiN = 0;
         for(uint32_t i = 0; i < FT8_UI_BINS; i++)
         {
             uint32_t a = (i * NCOL) / FT8_UI_BINS, b = ((i + 1u) * NCOL) / FT8_UI_BINS;
@@ -646,7 +783,7 @@ static void block(void)
 
     /* the next row starts HOP samples later, moved back onto the grid of
      * the slot: g ms late, it starts g ms earlier; early, later */
-    int32_t corr = clk ? (g * 32 + ((g >= 0) ? 2 : -2)) / 5 : 0;   /* 6.4 samples per ms */
+    int32_t corr = clk ? (g * DMS_DEN + ((g >= 0) ? DMS_NUM / 2 : -(DMS_NUM / 2))) / DMS_NUM : 0;  /* samples */
     int32_t keep = (int32_t) (SYM - HOP) + corr;
     s->nbuf = 0;
     if(keep > (int32_t) SYM) keep = SYM;
@@ -682,6 +819,7 @@ static bool ft8Start(uint32_t rate)
     memset(s, 0, sizeof(*s));
     for(uint32_t i = 0; i <= NFFT / 4u; i++) F->q[i] = sinf(6.28318530718f * (float) i / (float) NFFT);
     s->dc = 1208 << 8;
+    ft8_setSlot(SLOT_MS);
     ft8_setRun(true, false, 0, 0);
     return true;
 }
@@ -694,7 +832,7 @@ static void ft8Feed(const int16_t *adc, size_t n)
      * The samples are counted from it; the count is set back on the tick
      * when they drift apart by more than the jitter of these calls (a
      * block of audio lost) */
-    long long est = getTick() - (long long) ((n * 1000u) / FS_IN);
+    long long est = getTick() - ((long long) n * IMS_NUM) / IMS_DEN;
     if(!s->t0set)
     {
         s->t0    = est;
@@ -702,7 +840,7 @@ static void ft8Feed(const int16_t *adc, size_t n)
     }
     else
     {
-        long long pred = s->t0 + ((long long) s->icnt * 1000) / FS_IN;
+        long long pred = s->t0 + ((long long) s->icnt * IMS_NUM) / IMS_DEN;
         long long d    = est - pred;
         if((d > 40) || (d < -40)) s->t0 += d;
     }
@@ -710,9 +848,13 @@ static void ft8Feed(const int16_t *adc, size_t n)
 
     for(size_t i = 0; i < n; i++)
     {
-        /* rest level followed slowly, then the half-band filter */
+        /* rest level followed slowly */
         int32_t x = adc[i];
         s->dc += ((x << 8) - s->dc) >> 12;
+        #if DECIM == 1
+        int32_t y = x - (s->dc >> 8);
+        #else
+        /* then the half-band filter */
         s->hb[s->hbPos] = (int16_t) (x - (s->dc >> 8));
         uint8_t newest = s->hbPos;
         s->hbPos = (uint8_t) ((s->hbPos + 1u) % HB_LEN);
@@ -728,6 +870,7 @@ static void ft8Feed(const int16_t *adc, size_t n)
                                (int32_t) s->hb[(newest + HB_LEN - e) % HB_LEN]);
         }
         int32_t y = acc >> 15;
+        #endif
         if(y > 32767) y = 32767;
         if(y < -32768) y = -32768;
 
@@ -750,4 +893,4 @@ static void ft8Stop(void)
     s = NULL;
 }
 
-const decoder_t dec_ft8 = { "FT8", FS_IN, ft8Start, ft8Feed, ft8Stop };
+const decoder_t DEC_SYMBOL = { DEC_NAME, FS_IN, ft8Start, ft8Feed, ft8Stop };

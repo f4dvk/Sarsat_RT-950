@@ -55,8 +55,8 @@ au maximum (255) ; activer en plus la sortie PA-CTL de la BK4829 (registre
 0x36, toutes polarisations essayées le 8 décembre) ne change rien : la limite
 est l'étage final, pas le firmware.
 
-Fait mais **pas encore validé sur l'air** : décodeurs FT8, SSTV, CW et RTTY de
-l'écran HF (validés au banc) ; décodage SARSAT, sondes, POCSAG,
+Fait mais **pas encore validé sur l'air** : décodeurs FT8, FT4, SSTV, CW,
+RTTY et APRS 300 Bd de l'écran HF (validés au banc) ; décodage SARSAT, sondes, POCSAG,
 ISM, Marine, ACARS (réglages radio alignés sur le firmware f4hwn v6 de
 l'UV-K1) ; niveau des trames APRS émises ; émission SSTV ; correction du niveau
 en dBm par bande (Service → DbmCal).
@@ -99,6 +99,20 @@ Décodeurs, 6 décembre 2026 (essais au LibreSDR sur 434,2 MHz, outils
   dont 5 corrigées ;
 - chaque fiche de trame décodée porte le niveau reçu (« recu −87 dBm »).
 
+**Télémétrie APRS** (11-12 décembre 2026) : trames `T#` et télémétrie base91
+des positions, et les définitions envoyées par message par la station
+(`PARM.` noms, `UNIT.` unités, `EQNS.` coefficients a·x²+b·x+c, `BITS.` sens
+des bits et titre du projet, APRS101 ch. 13). Les définitions sont gardées
+pour les 4 dernières stations ; une trame s'affiche alors en clair
+(« #42 Station meteo », « Vbat=12.55V Temp=21.5C », « on: Porte=ouv ») au
+lieu de valeurs brutes. Ligne « TLM … kept » quand une définition arrive.
+
+**Niveau en dBm en UHF** (11 décembre 2026) : l'entrée UHF n'a pas le même
+gain partout. Mesure de l'utilisateur au générateur à −110 dBm : −110 lu à
+434,2 MHz, −106 à 401 MHz. Correction interpolée entre ces points (table
+`rssiUhf[]` de `radio_RT950.c`), sur le VFO en service, l'autre puce et le
+niveau APRS ; Service → DbmCal s'ajoute par-dessus. VHF et HF : pas mesurés.
+
 ### Récepteur HF (SI4732)
 
 Menu Modes → **HF**. AM, LSB, USB de 150 kHz à 30 MHz, FM radiodiffusion
@@ -121,8 +135,8 @@ sans la veille (elle reprend en sortant) ; **l'émission est coupée** tant que 
 | 7 / 9 | volume du SI4732 |
 | 8 | recherche de station en AM / FM (maintenu : vers le bas) |
 | # | fréquence en kHz, MENU ou # pour valider |
-| 3 | décodeur : aucun → FT8 → SSTV → CW → RTTY |
-| 0 | FT8 : horloge calée sur :00 / :15 / :30 / :45 ; CW : nouvel accrochage ; RTTY : marque et espace inversés |
+| 3 | décodeur : aucun → FT8 → FT4 → SSTV → CW → RTTY → APRS → aucun. Depuis la fréquence FT8 d'une bande, FT4 passe sur la fréquence FT4 (14,080 MHz, 7,0475 MHz...) et inversement |
+| 0 | FT8, FT4 : horloge calée sur :00 / :15 / :30 / :45 ; CW : nouvel accrochage ; RTTY : marque et espace inversés ; APRS : texte effacé |
 | EXIT | sortie |
 
 La fréquence et le mode de chaque bande, la fréquence, le mode, les pas,
@@ -165,6 +179,13 @@ Décodeurs de l'écran HF (même audio, entrée PA2) :
   messages. Au banc : 178 messages sur les 362 de WSJT-X (22
   enregistrements de ft8_lib), à peu près tout au-dessus de -15 dB ; pas de
   soustraction des signaux ni de seconde passe.
+- **FT4** (`dec_ft4.c` : `dec_ft8.c` compilé une seconde fois) : créneaux de
+  7,5 s, 4 tonalités espacées de 20,8 Hz, émission attendue 0,3 s après le
+  début du créneau (comme WSJT-X). Audio pris à 10,67 kHz (32000/3), une
+  ligne de cascade toutes les 24 ms en demi-cases de 10,4 Hz (36,4 Ko), la
+  grille commence 0,2 s avant le créneau. Même horloge, mêmes messages,
+  même carte que le FT8. Au banc (signaux de synthèse, 6 par créneau) :
+  99 % à -5 dB, 97 % à -10 dB, 73 % à -12 dB, 25 % à -14 dB.
 - **SSTV** : le décodeur du mode SSTV, l'image agrandie à la place de la
   cascade.
 - **CW** (`dec_cw.c`) : accroche la porteuse la plus forte de 300 à
@@ -173,13 +194,24 @@ Décodeurs de l'écran HF (même audio, entrée PA2) :
 - **RTTY** (`dec_rtty.c`) : 45,45 Bd, 170 Hz, paire de tonalités trouvée
   dans le spectre, marque haute en USB, basse en LSB ; Baudot avec retour
   aux lettres après un espace ; au banc, propre à 3 dB.
+- **APRS 300 Bd** (`dec_hfaprs.c`) : AFSK 1600 / 1800 Hz (10,1476 MHz LSB
+  en Europe), sept démodulateurs espacés de 45 Hz (±135 Hz autour de
+  1700 Hz : une station BLU est rarement calée au hertz), filtre adapté sur
+  un bit, PLL de bit de Dire Wolf, NRZI, HDLC, FCS. Une trame doit avoir
+  l'allure d'une trame APRS (en-tête d'indicatifs, champ en ASCII 7 bits) et
+  finir sur un vrai drapeau. Les trames vont au journal APRS, aux stations,
+  au trafic et à la carte de l'appli comme celles du VHF (« via HF ») — jamais
+  au digipeater, au TNC KISS ni aux accusés de réception (ils partiraient en
+  VHF) — et en texte sous la cascade. Au banc (SNR dans 2500 Hz, désaccord
+  jusqu'à ±160 Hz) : 21 % des trames à +2 dB, 93 % à +4 dB, 99 % à +5 dB ; aucune fausse trame sur
+  6000 trames bruitées ni sur 13 minutes de bruit seul.
 
 Bancs hôte : `tests/decoders/hf`.
 
 Dans l'appli, onglet **HF** : la fréquence et le mode du récepteur, le
-décodeur choisi sur le poste, les messages FT8 (heure UTC du créneau, SNR,
-dt, fréquence audio, texte ; CQ en vert, locator en bleu) et le texte CW /
-RTTY. Les locators FT8 (« CQ F4DVK JN18 », « F4ABC F4DVK JN18 ») vont sur la
+décodeur choisi sur le poste, les messages FT8 / FT4 (heure UTC du créneau,
+SNR, dt, fréquence audio, texte ; CQ en vert, locator en bleu) et le texte
+CW / RTTY / APRS. Les locators FT8 (« CQ F4DVK JN18 », « F4ABC F4DVK JN18 ») vont sur la
 **carte** : un losange au centre du carré (1° sur 2°), vert / ambre / rouge
 selon le SNR, avec sa fiche ; « FT8 » en haut à droite les masque. Le
 décodage reste dans le poste ; l'appli tire messages et texte par HFREAD
@@ -275,6 +307,29 @@ est passif, sur la carte : le firmware d'usine n'a pas d'autre entrée audio
   ACARS) et sortie discriminateur brute (POCSAG, sondes, ISM, Marine). Vue
   niveau du décodeur (touche 5), haut / bas.
 
+Le haut-parleur reçoit la même sortie des puces que PA2 : son niveau en
+écoute FM est donc limité par cette entrée. Mesure du 12 décembre 2026
+(tonalité 1 kHz du LibreSDR, 434,2 MHz) : le niveau croît linéairement avec
+le gain DAC du registre 0x48 (bits 3:0 ; 4 donne le double de 2), environ
+±145 points par kHz d'excursion au gain 2 ; la sortie bute à 0 et vers 3100
+(≈ 2,5 V : la sortie elle-même, pas l'ADC), et le bas est atteint en premier
+(repos à 1208).
+
+| gain DAC (Gain2 59) | ±3 kHz | ±5 kHz |
+|---|---|---|
+| 2 (avant le 12 décembre) | 781 – 1634 | 501 – 1906 |
+| 3 | 560 – 1849 | 137 – 2277 |
+| 5 (écoute FM maintenant, +8 dB) | 138 – 2280 | écrêté en bas |
+
+L'écoute FM (VFO en service et VFO surveillés) est donc au gain 5 : rien
+n'écrête jusqu'à ±3 kHz (APRS, l'essentiel de la phonie), seules les crêtes
+au-delà de ±3,5 kHz touchent le bas. L'AM et les décodeurs gardent leurs
+niveaux. Aucun atténuateur réglable n'existe sur PA2 (l'ADC n'a pas de gain,
+les résistances internes de la broche déplacent le repos de ±30 points
+seulement). Menu Audio du RT-950 : Mic, Voice, Gain dec (« Gain RX »,
+« DAC test » et « Pot/reg » retirés : sans effet sur ce poste, le volume est
+le bouton).
+
 ### Calcul flottant
 
 Le processeur est un Cortex-M4F. Les décodeurs qui calculent en simple
@@ -286,9 +341,11 @@ s'exécuter que dans le fil `rtx`.
 
 ### Veille : VFO APRS, double et triple veille
 
-Un des trois VFO peut être désigné « APRS » (Modes → APRS → AprsVFO). La
-fréquence APRS et le troisième VFO sont alors surveillés à côté du VFO en
-service, chacun par la puce de sa bande (A en VHF, B en UHF) :
+Un des trois VFO peut être désigné « APRS » (Modes → APRS → AprsVFO) : sa
+fréquence est surveillée pour le décodeur APRS. **Channels → DualW** (ON par
+défaut, 12 décembre 2026) fait surveiller en plus les autres VFO en FM, avec
+ou sans VFO APRS ; sur OFF, seule la fréquence APRS reste surveillée. Chaque
+fréquence surveillée l'est par la puce de sa bande (A en VHF, B en UHF) :
 
 - une puce qui n'a qu'une fréquence y reste ;
 - une puce qui en a plusieurs (trois fréquences VHF par exemple) passe de
@@ -353,7 +410,7 @@ depuis la flash au moment où il démarre :
 | Groupe | Contenu |
 |---|---|
 | satellites | SGP4 (`satorbit.c`) et dessin du ciel, pendant l'écran Satellites |
-| HF | FT8, CW, RTTY et leur spectre (écran HF) |
+| HF | FT8, FT4, CW, RTTY, APRS 300 Bd et leur spectre (écran HF) |
 | SSTV, POCSAG, sondes, ISM, marine, ACARS | le décodeur en cours |
 
 Un décodeur charge son groupe à son démarrage et le garde jusqu'à son arrêt ;

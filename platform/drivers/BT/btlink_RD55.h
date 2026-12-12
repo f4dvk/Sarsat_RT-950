@@ -90,7 +90,9 @@
  *
  * RT-950, the HF receiver (Modes -> HF) and its decoders; the POLL status
  * then ends with hf(1): b7 the HF screen is open, b0-2 its decoder (0 none,
- * 1 FT8, 2 SSTV, 3 CW, 4 RTTY). SSTV goes through IMGINFO / IMGREAD.
+ * 1 FT8, 2 SSTV, 3 CW, 4 RTTY, 5 FT4, 6 APRS 300 Bd). SSTV goes through
+ * IMGINFO / IMGREAD; the FT4 messages come as the FT8 ones, the APRS
+ * frames as text (and as APRS stations, the VHF way).
  *
  *   25 HFREAD   ft8(4) txt(4)  -> flags(1: b0 HF screen open, b1-3 decoder,
  *               b4-5 FT8 clock 0 none 1 manual 2 GPS) mode(1: enum
@@ -98,7 +100,7 @@
  *               txtTotal(4) txtStart(4) ntxt(1) slen(1) status[slen], then
  *               nft8 x [sod(4) snr(1 s8) dt(1 s8, 0.1 s) hz(2) len(1)
  *               text[len]] (FT8 messages numbered ft8First, ft8First+1...),
- *               then ntxt characters of the CW / RTTY text from txtStart
+ *               then ntxt characters of the CW / RTTY / APRS text from txtStart
  *               ('\n' ends a line). ft8: the number of the last FT8 message
  *               the application has (0 none); txt: the position of the next
  *               character it wants. As much as fits in a frame: the
