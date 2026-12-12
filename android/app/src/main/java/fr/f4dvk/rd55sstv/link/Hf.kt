@@ -33,20 +33,20 @@ data class Ft8Spot(
 /** Le récepteur HF du poste et ce que ses décodeurs ont sorti. */
 data class HfUi(
     val open: Boolean = false,    // l'écran HF du poste est ouvert
-    val dec: Int = 0,             // 0 aucun, 1 FT8, 2 SSTV, 3 CW, 4 RTTY
+    val dec: Int = 0,             // 0 aucun, 1 FT8, 2 SSTV, 3 CW, 4 RTTY, 5 FT4, 6 APRS 300 Bd
     val mode: Int = 0,            // enum si4732_mode : 1 FM, 2 AM, 3 LSB, 4 USB
     val hz: Long = 0,
-    val clock: Int = 0,           // horloge FT8 : 0 aucune, 1 manuelle, 2 GPS
-    val status: String = "",      // ligne d'état CW / RTTY
+    val clock: Int = 0,           // horloge FT8 / FT4 : 0 aucune, 1 manuelle, 2 GPS
+    val status: String = "",      // ligne d'état CW / RTTY / APRS
     val ft8: List<Ft8Msg> = emptyList(),   // récent en tête
-    val text: String = "",        // texte CW / RTTY reçu
+    val text: String = "",        // texte CW / RTTY / APRS reçu
     val at: Long = 0,             // dernière réponse
 ) {
     val decName: String get() = DECS.getOrElse(dec) { "?" }
     val modeName: String get() = MODES.getOrElse(mode) { "?" }
 
     companion object {
-        val DECS = arrayOf("aucun", "FT8", "SSTV", "CW", "RTTY")
+        val DECS = arrayOf("aucun", "FT8", "SSTV", "CW", "RTTY", "FT4", "APRS 300 Bd")
         val MODES = arrayOf("--", "FM", "AM", "LSB", "USB")
         const val FT8_KEEP = 400
         const val TEXT_KEEP = 6000

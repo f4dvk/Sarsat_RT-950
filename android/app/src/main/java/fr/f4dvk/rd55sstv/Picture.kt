@@ -73,6 +73,26 @@ object Picture {
         return out
     }
 
+    /** Pour l'UV-5R Mini : le carré central, en 128 x 128 RGB565, octet bas d'abord. */
+    fun rgb565(image: Bitmap): ByteArray {
+        val side = minOf(image.width, image.height)
+        val out = Bitmap.createBitmap(128, 128, Bitmap.Config.ARGB_8888)
+        val x0 = (image.width - side) / 2
+        val y0 = (image.height - side) / 2
+        Canvas(out).drawBitmap(image, android.graphics.Rect(x0, y0, x0 + side, y0 + side), RectF(0f, 0f, 128f, 128f),
+            Paint(Paint.FILTER_BITMAP_FLAG or Paint.ANTI_ALIAS_FLAG))
+        val px = IntArray(128 * 128)
+        out.getPixels(px, 0, 128, 0, 0, 128, 128)
+        val b = ByteArray(2 * px.size)
+        for (i in px.indices) {
+            val c = px[i]
+            val v = ((c shr 19 and 0x1F) shl 11) or ((c shr 10 and 0x3F) shl 5) or (c shr 3 and 0x1F)
+            b[2 * i] = v.toByte()
+            b[2 * i + 1] = (v shr 8).toByte()
+        }
+        return b
+    }
+
     /** JPEG de base (non progressif), le seul que le poste decode. */
     fun jpeg(image: Bitmap, quality: Int): ByteArray {
         val out = ByteArrayOutputStream()

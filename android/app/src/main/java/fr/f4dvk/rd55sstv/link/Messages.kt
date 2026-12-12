@@ -93,9 +93,9 @@ data class RadioStatus(
 
     companion object {
         val KINDS = arrayOf("SARSAT", "APRS", "POCSAG", "SONDE", "SSTV", "ISM", "MARINE", "ACARS",
-            "FT8", "CW", "RTTY")
-        /** Les modes que la télécommande sait choisir (MODESET) : FT8, CW et RTTY
-         *  sont ceux de l'écran HF du poste, choisis sur le poste. */
+            "FT8", "CW", "RTTY", "FT4", "APRS HF")
+        /** Les modes que la télécommande sait choisir (MODESET) : FT8, CW, RTTY,
+         *  FT4 et APRS HF sont ceux de l'écran HF du poste, choisis sur le poste. */
         val SWITCHABLE: List<String> = KINDS.take(8)
         fun kindName(k: Int): String = KINDS.getOrNull(k) ?: if (k == 0xFF) "FM" else "?"
     }

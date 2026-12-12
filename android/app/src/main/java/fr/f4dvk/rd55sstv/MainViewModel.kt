@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import fr.f4dvk.rd55sstv.link.RadioInfo
 import fr.f4dvk.rd55sstv.link.BleTransport
 import fr.f4dvk.rd55sstv.link.Link
 import fr.f4dvk.rd55sstv.link.Proto
@@ -190,6 +191,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (_state.value.step.busy || _ssb.value.busy || _satStep.value.busy) return
         sendJob = viewModelScope.launch {
             transfer(data, Proto.FORMAT_JPEG, Proto::statusText,
+                adapt = { info ->
+                    val img = _state.value.preview
+                    if (info.format == Proto.FORMAT_RGB565 && img != null) Picture.rgb565(img) to Proto.FORMAT_RGB565 else null
+                },
                 show = { s -> _state.update { it.copy(step = s) } },
                 done = { secs, rate ->
                     prefs.edit().putInt("rate", rate).apply()
@@ -328,6 +333,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun transfer(
         data: ByteArray, format: Int, statusText: (Int) -> String,
         show: (Step) -> Unit, done: (Double, Int) -> String, cancelled: String,
+        adapt: (RadioInfo) -> Pair<ByteArray, Int>? = { null },
     ) = kotlinx.coroutines.coroutineScope {
         // liaison messages déjà établie : le transfert l'emprunte telle quelle
         // (même connexion, MTU négocié) ; sinon, connexion dédiée
@@ -357,6 +363,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             val transfer = Transfer(link)
             activeTransfer = transfer
             val info = transfer.hello()
+            // l'UV-5R Mini ne décode pas le JPEG : il annonce son format, on refait l'image pour lui
+            val (data, format) = adapt(info) ?: (data to format)
             show(Step.Sending(0, data.size))
             val t0 = System.nanoTime()
             // le téléphone relâche l'intervalle de connexion court : on le

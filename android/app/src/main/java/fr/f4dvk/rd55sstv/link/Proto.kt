@@ -52,6 +52,8 @@ object Proto {
 
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1
+    /** UV-5R Mini : 128 x 128 RGB565, octet bas d'abord, 32768 octets (le poste n'a pas la mémoire d'un JPEG). */
+    const val FORMAT_RGB565 = 3
     /** RT-950 : le patch SSB du SI4732 au lieu d'une image (même BEGIN / DATA / END). */
     const val FORMAT_SSB = 0x53
     /** RT-950 : la table des satellites (éléments et fréquences). */

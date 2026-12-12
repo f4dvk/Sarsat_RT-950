@@ -56,8 +56,10 @@ private val HfText = Color(0xFFDDE4EE)
 /**
  * Onglet HF (RT-950) : le récepteur HF du poste et ses décodeurs. Le poste
  * décode (Modes → HF, touche 3 pour le décodeur) ; l'appli montre les
- * messages FT8 — leurs locators vont sur la carte — et le texte CW / RTTY.
- * L'image SSTV passe par l'onglet RX SSTV.
+ * messages FT8 / FT4 — leurs locators vont sur la carte — et le texte CW /
+ * RTTY / APRS. L'image SSTV passe par l'onglet RX SSTV ; les stations APRS
+ * entendues en HF arrivent aussi dans Stations, Trafic et sur la carte,
+ * comme celles du VHF (« via HF »).
  */
 @Composable
 fun HfScreen(model: MainViewModel) {
@@ -70,7 +72,7 @@ fun HfScreen(model: MainViewModel) {
     }
     // la vue suit le décodeur du poste, sauf choix de l'utilisateur
     var pick by remember { mutableIntStateOf(-1) }
-    val view = if (pick >= 0) pick else if (hf.dec == 3 || hf.dec == 4) 1 else 0
+    val view = if (pick >= 0) pick else if (hf.dec == 3 || hf.dec == 4 || hf.dec == 6) 1 else 0
 
     Column(Modifier.fillMaxSize().padding(horizontal = 12.dp)) {
         Spacer(Modifier.height(8.dp))
@@ -79,9 +81,9 @@ fun HfScreen(model: MainViewModel) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             FilterChip(selected = view == 0, onClick = { pick = 0 },
-                label = { Text("FT8 (${hf.ft8.size})") }, colors = chipColors())
+                label = { Text("FT8/FT4 (${hf.ft8.size})") }, colors = chipColors())
             FilterChip(selected = view == 1, onClick = { pick = 1 },
-                label = { Text("CW / RTTY") }, colors = chipColors())
+                label = { Text("Texte") }, colors = chipColors())
             Spacer(Modifier.weight(1f))
             OutlinedButton(onClick = { model.messages.clearHf() },
                 enabled = hf.ft8.isNotEmpty() || hf.text.isNotEmpty()) { Text("Effacer") }
@@ -110,7 +112,7 @@ private fun Header(hf: HfUi, connected: Boolean, oldFirmware: Boolean, notRt950:
                 Text("Écran HF fermé sur le poste", color = HfAmber, fontSize = 15.sp,
                     fontWeight = FontWeight.Bold)
                 Text("Sur le poste : Modes → HF, puis la touche 3 pour choisir le décodeur " +
-                    "(FT8, SSTV, CW, RTTY).", color = HfDim, fontSize = 12.sp)
+                    "(FT8, FT4, SSTV, CW, RTTY, APRS).", color = HfDim, fontSize = 12.sp)
             }
             else -> {
                 Row(verticalAlignment = Alignment.Bottom) {
@@ -121,7 +123,7 @@ private fun Header(hf: HfUi, connected: Boolean, oldFirmware: Boolean, notRt950:
                 }
                 val dec = when (hf.dec) {
                     0 -> "aucun décodeur (touche 3 du poste)"
-                    1 -> "FT8 · horloge " + when (hf.clock) {
+                    1, 5 -> hf.decName + " · horloge " + when (hf.clock) {
                         2 -> "GPS"; 1 -> "manuelle"; else -> "à régler (0 sur un créneau :00 :15 :30 :45)" }
                     2 -> "SSTV : l'image arrive dans l'onglet RX SSTV"
                     else -> hf.decName + if (hf.status.isNotBlank()) " · " + hf.status else ""
@@ -139,7 +141,7 @@ private fun Ft8List(hf: HfUi, spots: Int, onClearMap: () -> Unit) {
     val local = remember { SimpleDateFormat("HH:mm:ss", Locale.FRANCE) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(if (spots == 0) "Les locators entendus vont sur la carte."
-             else "$spots station(s) FT8 sur la carte",
+             else "$spots station(s) FT8/FT4 sur la carte",
             color = HfDim, fontSize = 12.sp, modifier = Modifier.weight(1f))
         if (spots > 0)
             OutlinedButton(onClick = onClearMap) { Text("Vider la carte", fontSize = 12.sp) }
@@ -147,7 +149,7 @@ private fun Ft8List(hf: HfUi, spots: Int, onClearMap: () -> Unit) {
     Spacer(Modifier.height(4.dp))
     if (hf.ft8.isEmpty()) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("Aucun message FT8 pour l'instant.", color = HfDim, fontSize = 14.sp)
+            Text("Aucun message FT8 / FT4 pour l'instant.", color = HfDim, fontSize = 14.sp)
         }
         return
     }
@@ -184,7 +186,7 @@ private fun TextConsole(hf: HfUi) {
     Box(Modifier.fillMaxSize().padding(bottom = 8.dp).clip(RoundedCornerShape(8.dp))
         .background(Color(0xFF070D16)).padding(10.dp)) {
         if (hf.text.isBlank())
-            Text("Le texte décodé en CW ou en RTTY par le poste s'affiche ici.",
+            Text("Le texte décodé par le poste (CW, RTTY, trames APRS) s'affiche ici.",
                 color = HfDim, fontSize = 13.sp)
         else
             Text(hf.text, color = HfGreen, fontFamily = FontFamily.Monospace, fontSize = 15.sp,

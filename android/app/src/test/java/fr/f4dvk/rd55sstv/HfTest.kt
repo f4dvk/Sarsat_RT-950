@@ -47,6 +47,22 @@ class HfTest {
         assertNull(HfParse.reply(p.copyOf(p.size - 3)))
     }
 
+    /** FT4 (5) et APRS 300 Bd (6) : les décodeurs ajoutés le 2026-12-09. */
+    @Test fun newDecoders() {
+        val p = reply(emptyList(), first = 0, newest = 0, text = "F4DVK-9> !4807.12N/00211.34E>\n",
+            txtStart = 0, txtTotal = 30, status = "APRS 300 Bd  1600/1800 Hz  1 trame")
+        p[0] = (1 or (6 shl 1)).toByte()
+        val a = HfParse.reply(p, now = 1)!!
+        assertEquals(6, a.dec)
+        assertEquals("APRS 300 Bd  1600/1800 Hz  1 trame", a.status)
+        assertEquals("F4DVK-9> !4807.12N/00211.34E>\n", a.text)
+        p[0] = (1 or (5 shl 1) or (2 shl 4)).toByte()
+        val b = HfParse.reply(p, now = 1)!!
+        assertEquals(5, b.dec); assertEquals(2, b.clock)
+        assertEquals("FT4", fr.f4dvk.rd55sstv.link.HfUi(dec = 5).decName)
+        assertEquals("APRS 300 Bd", fr.f4dvk.rd55sstv.link.HfUi(dec = 6).decName)
+    }
+
     private fun hex(s: String) = ByteArray(s.length / 2) { s.substring(2 * it, 2 * it + 2).toInt(16).toByte() }
 
     /** Octets sortis du vrai hfPayload() du firmware (banc PC, 2026-12-07) :
