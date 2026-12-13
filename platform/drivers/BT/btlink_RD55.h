@@ -144,6 +144,11 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
  *   mode(1: enum opmode, 1 = FM)
  *   rxTone(1: b7 on, b6-0 index in the CTCSS table) txTone(1, the same)
  *   rxDcs(1) txDcs(1: 0 off, 1..104 code N, 105..208 code I)   name[16]
+ * then, since the locator of the repeaters (8 more bytes, BTL_CH_WIRE_POS in
+ * all): the place of the station, lat(4) lon(4), signed, in millionths of a
+ * degree, both 0x7FFFFFFF when unknown. It is kept in the channel's
+ * ch_location; the locator is worked out from it. An application that sends
+ * only the 34 bytes leaves the place of the channel as it was.
  * BTL_CHLIST  (0x20) -                 -> count(2) max(2) result(1) serial(1)
  *             result and serial: outcome (enum btlinkStatus) and count of the
  *             changes asked so far, to know when one was applied
@@ -156,6 +161,8 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
  * still waiting.
  */
 #define BTL_CH_WIRE 34
+#define BTL_CH_WIRE_POS (BTL_CH_WIRE + 8)
+#define BTL_CH_NOPOS    0x7FFFFFFF
 /* The POLL status ends with model(1): 1 = RD-55 Pro, 2 = RT-950 Pro (absent
  * on older firmware: RD-55).
  * BTL_PANEL (0x1E), RT-950: what its main screen shows, for the copy of the
@@ -218,11 +225,14 @@ bool btlink_takeVfoRequest(uint8_t *vfo);
 /* Channel change asked by the app (BTL_CHWRITE / BTL_CHDEL), consumed by the
  * UI thread: op 1 = write (pos 0xFFFF = add), 2 = delete; wire = the channel
  * as on the link. btlink_chanDone() reports how it went. */
-bool btlink_takeChanRequest(uint8_t *op, uint16_t *pos, uint8_t wire[BTL_CH_WIRE]);
+bool btlink_takeChanRequest(uint8_t *op, uint16_t *pos, uint8_t wire[BTL_CH_WIRE_POS]);
 void btlink_chanDone(bool ok);
 /* a channel from its form on the link, over the one given (what the link
  * does not carry is kept) */
 void btlink_chanFromWire(const uint8_t *w, void *channel);
+/* The place of a channel's station (channel_t ch_location) in millionths of
+ * a degree; false when the channel has none. */
+bool btlink_chanPlace(const void *channel, int32_t *lat, int32_t *lon);
 
 #ifdef __cplusplus
 }

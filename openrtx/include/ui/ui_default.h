@@ -69,7 +69,8 @@ enum uiScreen
     MENU_MSGDIR,                  /* callsign directory + free messages   */
     MAIN_HF,                      /* RT-950: HF receiver, the SI4732 (ui_hf.c) */
     MAIN_SAT,                     /* RT-950: the satellites (ui_sat.c) */
-    LOW_BAT
+    LOW_BAT,
+    MENU_CHEDIT,                  /* a memory channel edited as a table (from ChList) */
 };
 
 enum SetRxTx

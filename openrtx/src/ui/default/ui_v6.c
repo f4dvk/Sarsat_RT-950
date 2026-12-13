@@ -396,7 +396,11 @@ static const v6item_t catChannels[] =
     {"DMR CC", V_DMRCC},  {"DMR TS", V_DMRTS},
     {"Call",   V_DMRCALL}, {"Access", V_DMRMODE},
 #endif
+#ifdef PLATFORM_RD55
+    {"ChList", V_CHLIST},         /* no banks on these radios: the tile went (2026-12-13) */
+#else
     {"ChList", V_CHLIST}, {"Banks",  V_BANKS},
+#endif
 #ifdef PLATFORM_RD55
     {"Save",   V_CHSAVE}, {"Delete", V_CHDEL},    /* VFO to a memory channel, channel removed */
     {"ToAPRS", V_CHAPRS},                         /* what is shown to the APRS channel (200) */
@@ -3683,6 +3687,8 @@ bool v6_bootNameKey(ui_state_t *ui, kbd_msg_t msg)
 #ifdef PLATFORM_RD55
     if((msg.keys & KEY_ENTER) && ui->bn_chan)
     {
+        extern bool ui_chEditNameTake(const char *name);
+        if(ui_chEditNameTake(ui->bn_buf)) return false;     /* asked by the channel table */
         chanSave(ui);
         return false;
     }

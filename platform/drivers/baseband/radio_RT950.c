@@ -186,8 +186,44 @@ static void setRelay(bool hf)
     delayMs(20);
 }
 
-static uint8_t chipFor(freq_t f) { return (f < VHF_TOP) ? CHIP_A : CHIP_B; }
-static int8_t  pathFor(freq_t f) { return (f < HF_TOP) ? 2 : ((f < VHF_TOP) ? 0 : 1); }
+/* Below hfTop the relay sends the antenna to the HF path, received by chip B
+ * (as the stock firmware, nicAI950 select_path: chip A is only for 70-280
+ * MHz). hfTop can be moved from the console (bench, pseudo-register 0xF2) to
+ * compare the two paths between 70 and 108 MHz. */
+static uint32_t hfTop = HF_TOP;
+
+/* Bench (console, pseudo-register 0xF3): chip and path forced for every
+ * frequency, 0x01cp (c chip 0 A / 1 B, p path 0 VHF / 1 UHF / 2 HF), 0 =
+ * as the frequency says. Not kept; dropped by a transmission. */
+static uint16_t forceSel = 0;
+
+/* Bench (console, pseudo-register 0xF4): receive pins of the UHF and HF
+ * paths as the stock firmware V0.27 (0x0801CE68: >= 300 MHz PE13, 18-64 MHz
+ * PE12, nicAI950 has them the other way round). 0 = as nicAI950. */
+static bool rxSwap = false;
+
+static void uhfRxPin(bool on)
+{
+    if(rxSwap) { if(on) gpio_setPin(RF_HF_RX);  else gpio_clearPin(RF_HF_RX);  }
+    else       { if(on) gpio_setPin(RF_UHF_RX); else gpio_clearPin(RF_UHF_RX); }
+}
+
+static void hfRxPin(bool on)
+{
+    if(rxSwap) { if(on) gpio_setPin(RF_UHF_RX); else gpio_clearPin(RF_UHF_RX); }
+    else       { if(on) gpio_setPin(RF_HF_RX);  else gpio_clearPin(RF_HF_RX);  }
+}
+
+static uint8_t chipFor(freq_t f)
+{
+    if(forceSel) return (uint8_t) ((forceSel >> 4) & 1);
+    return ((f < hfTop) || (f >= VHF_TOP)) ? CHIP_B : CHIP_A;
+}
+static int8_t  pathFor(freq_t f)
+{
+    if(forceSel) return (int8_t) (((forceSel & 3) == 3) ? 2 : (forceSel & 3));
+    return (f < hfTop) ? 2 : ((f < VHF_TOP) ? 0 : 1);
+}
 
 /*
  * Second receiver and watch (2026-12-06). Each band has its own chip (A:
@@ -358,8 +394,8 @@ static void selectRx(freq_t f)
         pathsOff();
         setRelay(path == 2);
         if(path == 0)      gpio_setPin(RF_VHF_RX);
-        else if(path == 1) gpio_setPin(RF_UHF_RX);
-        else               gpio_setPin(RF_HF_RX);
+        else if(path == 1) uhfRxPin(true);
+        else               hfRxPin(true);
         pathOn = path;
     }
 }
@@ -466,7 +502,7 @@ static void othSetup(freq_t hz, uint8_t role)
     bkWrite(other, 0x30, 0x0000);
     bkWrite(other, 0x30, 0xBFF1);
     if(pathFor(hz) == 0) gpio_setPin(RF_VHF_RX);
-    else                 gpio_setPin(RF_UHF_RX);
+    else                 uhfRxPin(true);
     secOn = true;
     secHz = hz;
 }
@@ -492,7 +528,7 @@ static void othOff(void)
         bkWrite(other, 0x47, 0x6042);
         bkWrite(other, 0x30, 0x0000);
         if(pathOn != 0) gpio_clearPin(RF_VHF_RX);
-        if(pathOn != 1) gpio_clearPin(RF_UHF_RX);
+        if(pathOn != 1) uhfRxPin(false);
     }
     secOn = false;
     secHz = 0;
@@ -1352,6 +1388,7 @@ void radio_enableTx()
     freq_t freq = config->txFrequency;
     if(!(((freq >= 136000000) && (freq <= 174000000)) ||
          ((freq >= 400000000) && (freq <= 520000000)))) return;
+    forceSel = 0;                           /* bench forcing never in TX */
     uint8_t chip = chipFor(freq);
     if(!chipOk[chip]) return;
 
@@ -1523,7 +1560,35 @@ rssi_t radio_getRssi()
         {
             rt950_pokeReq = 0;
             uint8_t reg = (uint8_t) (rq >> 16);
-            if((reg == 0xF0) || (reg == 0xF1))
+            if(reg == 0xF4)
+            {
+                rxSwap = ((rq & 0xFFFF) != 0);
+                pathsOff();
+                rt950_log("RT950 rxSwap %u (UHF RX %s, HF RX %s)", (unsigned) rxSwap,
+                          rxSwap ? "PE13" : "PE12", rxSwap ? "PE12" : "PE13");
+                if((radioStatus == RX) && chipOk[chipFor(config->rxFrequency)])
+                    startRx(config->rxFrequency);
+            }
+            else if(reg == 0xF3)
+            {
+                uint16_t v = (uint16_t) rq;
+                forceSel = (v & 0x100) ? (uint16_t) (v & 0x1FF) : 0;
+                rt950_log("RT950 force %s chip %c path %u", forceSel ? "on" : "off",
+                          (chipFor(config->rxFrequency) == CHIP_A) ? 'A' : 'B',
+                          (unsigned) pathFor(config->rxFrequency));
+                if((radioStatus == RX) && chipOk[chipFor(config->rxFrequency)])
+                    startRx(config->rxFrequency);
+            }
+            else if(reg == 0xF2)
+            {
+                /* not a register: the top of the HF path, MHz (70 stock) */
+                uint32_t mhz = rq & 0xFFFF;
+                if((mhz >= 18) && (mhz <= 280)) hfTop = mhz * 1000000u;
+                rt950_log("RT950 hfTop = %u MHz", (unsigned) (hfTop / 1000000u));
+                if((radioStatus == RX) && chipOk[chipFor(config->rxFrequency)])
+                    startRx(config->rxFrequency);
+            }
+            else if((reg == 0xF0) || (reg == 0xF1))
             {
                 /* not a register: the corners of the input equaliser, Hz */
                 void rt950_eqSet(uint8_t which, uint16_t hz);

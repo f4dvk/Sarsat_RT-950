@@ -132,7 +132,10 @@ rt950Pop_t *rt950_popBuf(void);
 typedef struct
 {
     uint8_t  view;          /* 0 message, 1 card and older entries, 2 card
-                             * alone, 3 audio level, 4 list of the history */
+                             * alone, 3 audio level, 4 list of the history,
+                             * 5 list of the channels: line 0 name, 1
+                             * frequency, 2 shift and tone, 3 locator, 4
+                             * distance; rows "name<TAB>frequency"       */
     uint8_t  flash;         /* a frame just came in                        */
     uint8_t  header;        /* frequency, level and status under the title */
     uint8_t  sweep;         /* view 0: listening, marker and input level   */

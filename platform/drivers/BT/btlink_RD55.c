@@ -173,12 +173,52 @@ static volatile uint8_t  vfoReq      = 0xFF;     /* VFO asked (BTL_VFOSEL), 0xFF
 /* Channel change asked (BTL_CHWRITE / BTL_CHDEL), applied by the UI thread */
 static volatile uint8_t  chOp        = 0;        /* 0 none, 1 write, 2 delete */
 static uint16_t          chPos       = 0;
-static uint8_t           chWire[BTL_CH_WIRE];
+static uint8_t           chWire[BTL_CH_WIRE_POS];
+static bool              chHasPos    = false;    /* the request carried the place */
 static volatile uint8_t  chResult    = BTL_OK;
 static volatile uint8_t  chSerial    = 0;
 
+/*
+ * The place of the station in ch_location (cps.h geo_t): whole degrees and
+ * ten-thousandths of a degree (11 m). The sign is the whole part's, and bit 15
+ * of the fraction between -1 and 0 degree, where the whole part cannot say
+ * it. All zeros (a channel never given a place) = none.
+ */
+static void placeSet(geo_t *g, int32_t lat, int32_t lon)
+{
+    memset(g, 0, sizeof(*g));
+    if((lat == BTL_CH_NOPOS) || (lon == BTL_CH_NOPOS)) return;
+    if((lat < -90000000) || (lat > 90000000) || (lon < -180000000) || (lon > 180000000)) return;
+    int32_t a = lat / 100, o = lon / 100;        /* ten-thousandths, towards zero */
+    if((a == 0) && (o == 0)) o = 1;              /* exactly 0/0: kept apart from "none" */
+    uint32_t ua = (uint32_t) ((a < 0) ? -a : a), uo = (uint32_t) ((o < 0) ? -o : o);
+    g->ch_lat_int = (int8_t)  (a / 10000);
+    g->ch_lat_dec = (uint16_t) ((ua % 10000) | (((a < 0) && (ua < 10000)) ? 0x8000 : 0));
+    g->ch_lon_int = (int16_t) (o / 10000);
+    g->ch_lon_dec = (uint16_t) ((uo % 10000) | (((o < 0) && (uo < 10000)) ? 0x8000 : 0));
+}
+
+bool btlink_chanPlace(const void *channel, int32_t *lat, int32_t *lon)
+{
+    const geo_t *g = &((const channel_t *) channel)->ch_location;
+    if((g->ch_lat_int == 0) && (g->ch_lat_dec == 0) && (g->ch_lon_int == 0) && (g->ch_lon_dec == 0))
+        return false;
+    int32_t fa = (int32_t) (g->ch_lat_dec & 0x7FFF), fo = (int32_t) (g->ch_lon_dec & 0x7FFF);
+    bool    na = (g->ch_lat_int < 0) || (g->ch_lat_dec & 0x8000);
+    bool    no = (g->ch_lon_int < 0) || (g->ch_lon_dec & 0x8000);
+    int32_t a  = (int32_t) ((g->ch_lat_int < 0) ? -g->ch_lat_int : g->ch_lat_int) * 10000 + fa;
+    int32_t o  = (int32_t) ((g->ch_lon_int < 0) ? -g->ch_lon_int : g->ch_lon_int) * 10000 + fo;
+    *lat = (na ? -a : a) * 100;
+    *lon = (no ? -o : o) * 100;
+    return true;
+}
+
 static void chanToWire(const channel_t *c, uint8_t *w)
 {
+    int32_t lat = BTL_CH_NOPOS, lon = BTL_CH_NOPOS;
+    (void) btlink_chanPlace(c, &lat, &lon);
+    wr32(w + BTL_CH_WIRE, (uint32_t) lat);
+    wr32(w + BTL_CH_WIRE + 4, (uint32_t) lon);
     wr32(w, c->rx_frequency);
     wr32(w + 4, c->tx_frequency);
     wr32(w + 8, c->power);
@@ -212,14 +252,17 @@ void btlink_chanFromWire(const uint8_t *w, void *channel)
     c->fm.txDcs     = w[17];
     memset(c->name, 0, sizeof(c->name));
     memcpy(c->name, w + 18, 16);
+    /* the place, when the application sent it (else the channel keeps its own) */
+    if(chHasPos)
+        placeSet(&c->ch_location, (int32_t) rd32(w + BTL_CH_WIRE), (int32_t) rd32(w + BTL_CH_WIRE + 4));
 }
 
-bool btlink_takeChanRequest(uint8_t *op, uint16_t *pos, uint8_t wire[BTL_CH_WIRE])
+bool btlink_takeChanRequest(uint8_t *op, uint16_t *pos, uint8_t wire[BTL_CH_WIRE_POS])
 {
     if(chOp == 0) return false;
     *op  = chOp;
     *pos = chPos;
-    memcpy(wire, chWire, BTL_CH_WIRE);
+    memcpy(wire, chWire, BTL_CH_WIRE_POS);
     return true;
 }
 
@@ -695,7 +738,7 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             }
             o[0] = BTL_OK;
             chanToWire(&ch, o + 3);
-            reply(type, seq, o, 3 + BTL_CH_WIRE);
+            reply(type, seq, o, 3 + BTL_CH_WIRE_POS);
             break;
         }
 
@@ -708,7 +751,11 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             else
             {
                 chPos = (uint16_t) (p[0] | (p[1] << 8));
-                if(type == BTL_CHWRITE) memcpy(chWire, p + 2, BTL_CH_WIRE);
+                if(type == BTL_CHWRITE)
+                {
+                    chHasPos = (len >= 2 + BTL_CH_WIRE_POS);
+                    memcpy(chWire, p + 2, chHasPos ? BTL_CH_WIRE_POS : BTL_CH_WIRE);
+                }
                 chOp  = (type == BTL_CHWRITE) ? 1 : 2;      /* last: it arms */
                 r[0]  = BTL_OK;
             }

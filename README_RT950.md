@@ -391,6 +391,63 @@ RT-950 a répondu sur la liaison : « Canaux » (lire, créer, modifier et
 supprimer les canaux mémoire), « Satellites » et « HF ». Protocole :
 `platform/drivers/BT/btlink_RD55.h`.
 
+Depuis MultiRX Link 1.2.0 : les onglets sont rangés dans un menu (bouton en
+haut à gauche), et le bouton de connexion laisse choisir le poste (RD-55,
+RT-950, UV-5R Mini) quand plusieurs sont allumés. L'onglet « Canaux » vaut
+aussi pour le RD-55. Un canal passe en 42 octets : les 34 d'avant, puis la
+latitude et la longitude de la station en millionièmes de degré (0x7FFFFFFF :
+aucune) ; le firmware accepte encore les 34 octets d'une appli plus ancienne.
+
+- **Relais** : liste des relais dans un rayon de 10 à 200 km autour du
+  téléphone ou d'un locator. Sources : la liste du REF (France, avec la
+  position des relais), hearham.com (monde), et les fréquences aviation
+  d'OurAirports (118-137 MHz, AM, réception seule, canal nommé « LFPG TWR »).
+  Seuls les relais que le poste sait recevoir sont proposés. Un appui sur un
+  relais ouvre l'éditeur avant la création du canal ; « Tout » les coche tous.
+- **Carte** : les relais dont le poste a le canal, ou les relais proposés, en
+  pylônes ; notre position ; la distance et l'azimut dans la fiche du relais.
+- **Position** : lecture du GPS du téléphone, envoyée au poste (trame POSSET
+  0x26). Aucun firmware ne s'en sert encore.
+
+### Liste des canaux (Channels → ChList), locator et distance
+
+MENU → Channels → ChList montre les canaux mémoire, en plein écran (240 × 320) : la fiche du canal en haut, six canaux dessous. Pour le canal
+sous le curseur : le nom, la fréquence, le décalage et la tonalité d'émission et, quand le canal porte une
+position, son **locator** (6 caractères). Dès que le GPS a un point, la
+boussole donne la direction de la station, avec la distance et l'azimut ;
+sans point GPS, « GPS ? » les remplace.
+
+La position d'un canal vient de l'appli MultiRX Link (onglets Relais et
+Canaux) : elle est rangée dans le champ `ch_location` du canal, resté libre
+jusque-là, donc les canaux déjà enregistrés restent valables (ils n'ont
+simplement pas de locator). Elle ne se saisit pas sur le poste.
+
+| Touche | Dans la liste |
+|---|---|
+| HAUT / BAS | canal précédent / suivant ; la liste tourne (du dernier au premier et inversement) |
+| MENU | le poste va sur ce canal |
+| # | éditer le canal dans un tableau |
+| * deux fois (en 3 s) | supprimer le canal (le canal APRS, en fin de liste, reste) |
+| EXIT | retour |
+
+**Tableau d'édition** : une copie du canal est modifiée, le poste ne change
+pas de fréquence et rien n'est écrit avant « Enregistrer ». HAUT / BAS choisit
+la ligne, MENU entre dans la ligne (MENU valide, EXIT annule).
+
+| Ligne | Valeur |
+|---|---|
+| Nom | le clavier de saisie du poste |
+| RX | chiffres (« 1456125 » = 145,6125 MHz, * efface) ou HAUT / BAS par 12,5 kHz ; l'émission garde son décalage |
+| Decal | simplex, ±0,6, ±1,6, ±7,6, ±9,4 MHz, ou chiffres en kHz (# : signe) |
+| Ton TX, Ton RX | aucun ou une tonalité CTCSS (un code DCS est gardé tant qu'on n'y touche pas) |
+| Puiss | basse, moyenne, haute |
+| Larg | large 25 kHz, étroit 12,5 kHz |
+| Mode | FM, DISC, AM (réception) |
+| Enregistrer | écrit le canal et revient à la liste |
+
+EXIT avec des changements non enregistrés prévient une fois, puis quitte.
+La tuile Banks a quitté le menu : ces postes n'ont pas de banques.
+
 ### Clavier et molette
 
 Dans MENU et ses sous-menus à tuiles (3 par ligne, 2 lignes par page) : les

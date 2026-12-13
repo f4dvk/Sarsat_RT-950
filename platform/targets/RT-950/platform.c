@@ -55,7 +55,7 @@ static pthread_mutex_t adcMutex = PTHREAD_MUTEX_INITIALIZER;
 static hwInfo_t hwInfo =
 {
     .vhf_maxFreq = 280,
-    .vhf_minFreq = 108,
+    .vhf_minFreq = 18,
     .vhf_band    = 1,
     .uhf_maxFreq = 660,
     .uhf_minFreq = 280,

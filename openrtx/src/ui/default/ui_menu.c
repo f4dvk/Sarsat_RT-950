@@ -14,6 +14,14 @@
 #include "interfaces/cps_io.h"
 #ifdef PLATFORM_RD55
 #include "drivers/NVM/nvmem_RD55.h"
+#include "drivers/BT/btlink_RD55.h"
+#include "protocols/DECODERS/declog.h"
+#include "protocols/DECODERS/aprs_parse.h"
+#include "ui/ui_theme.h"
+#endif
+#ifdef PLATFORM_RT950
+#include "drivers/display/display_RT950.h"
+extern volatile uint8_t rt950_fbMode;
 #endif
 #include "interfaces/platform.h"
 #include "interfaces/delays.h"
@@ -766,13 +774,568 @@ void _ui_drawMenuBank(ui_state_t* ui_state)
     _ui_drawMenuList(ui_state->menu_selected, _ui_getBankName);
 }
 
+#ifdef PLATFORM_RD55
+extern long long ui_chListDelAt;
+extern uint16_t  ui_chListDelPos;
+
+/* "*" was given once on this entry: once more removes the channel */
+static bool menuChannelDelAsked(uint8_t sel)
+{
+    return ((getTick() - ui_chListDelAt) < 3000) && (ui_chListDelPos == sel);
+}
+
+/*
+ * Where the station of a channel is: its locator (given by the application
+ * with the repeater lists) and, once the GPS has a fix, how far and in which
+ * direction. Returns 0 no position, 1 the locator, 2 distance and bearing too.
+ */
+static uint8_t menuChannelPlace(const channel_t *ch, char loc[7], uint32_t *dist, uint16_t *brg)
+{
+    int32_t la, lo;                         /* millionths of a degree */
+    loc[0] = '\0';
+    if(!btlink_chanPlace(ch, &la, &lo)) return 0;
+
+    uint32_t ulo = (uint32_t) (lo + 180000000), ula = (uint32_t) (la + 90000000);
+    if((ulo >= 360000000u) || (ula >= 180000000u)) return 0;
+    loc[0] = (char) ('A' + ulo / 20000000u);
+    loc[1] = (char) ('A' + ula / 10000000u);
+    loc[2] = (char) ('0' + (ulo % 20000000u) / 2000000u);
+    loc[3] = (char) ('0' + (ula % 10000000u) / 1000000u);
+    loc[4] = (char) ('A' + ((ulo % 2000000u) * 12u) / 1000000u);
+    loc[5] = (char) ('A' + ((ula % 1000000u) * 24u) / 1000000u);
+    loc[6] = '\0';
+
+    int32_t hla, hlo;
+    if(!declog_herePos(&hla, &hlo) || !aprs_geo(hla, hlo, la / 10, lo / 10, dist, brg))
+        return 1;
+    return 2;
+}
+
+static void menuDistText(char *t, size_t n, uint32_t dist)
+{
+    if(dist < 1000u)
+        sniprintf(t, n, "%u m", (unsigned) dist);
+    else if(dist < 100000u)
+        sniprintf(t, n, "%u.%u km", (unsigned) (dist / 1000u), (unsigned) ((dist % 1000u) / 100u));
+    else
+        sniprintf(t, n, "%u km", (unsigned) ((dist + 500u) / 1000u));
+}
+
+static void menuFreqText(char *t, size_t n, uint32_t hz)
+{
+    sniprintf(t, n, "%lu.%04lu", (unsigned long) (hz / 1000000u),
+              (unsigned long) ((hz % 1000000u) / 100u));
+}
+
+#ifndef PLATFORM_RT950
+/*
+ * Right column of the channel list: the frequency of the channel under the
+ * cursor, its locator and, with a GPS fix, the compass, distance and bearing.
+ */
+static void menuChannelInfo(uint8_t index)
+{
+    channel_t ch;
+    if(cps_readChannel(&ch, cps_rd55_listPos(index)) == -1) return;
+
+    const int16_t cx = (int16_t) ((MENU_SEP_X + SCREEN_W) / 2);
+    char t[16], loc[7];
+
+    if(menuChannelDelAsked(index))
+    {
+        th_textC(cx, 30, FONT_SIZE_8PT, th_warn, "Suppr ?");
+        th_textC(cx, 43, FONT_SIZE_6PT, th_warn, "encore * = oui");
+        return;
+    }
+    menuFreqText(t, sizeof(t), ch.rx_frequency);
+    th_textC(cx, 30, FONT_SIZE_8PT, th_text, t);
+
+    uint32_t dist = 0;
+    uint16_t brg  = 0;
+    uint8_t  k    = menuChannelPlace(&ch, loc, &dist, &brg);
+    if(k == 0) return;
+    th_textC(cx, 43, FONT_SIZE_6PT, th_color(), loc);
+    if(k == 1)
+    {
+        th_textC(cx, (int16_t) (SCREEN_H / 2 + 16), FONT_SIZE_6PT, th_dim, "GPS ?");
+        return;
+    }
+
+    th_compass(cx, (int16_t) (SCREEN_H - 53), 15, brg, dist, th_color());
+    menuDistText(t, sizeof(t), dist);
+    th_textC(cx, (int16_t) (SCREEN_H - 15), FONT_SIZE_8PT, th_text, t);
+    sniprintf(t, sizeof(t), "Az %u", (unsigned) brg);
+    th_textC(cx, (int16_t) (SCREEN_H - 4), FONT_SIZE_6PT, th_dim, t);
+}
+
+#else
+/*
+ * RT-950: the list drawn full screen at the panel resolution (view 5 of the
+ * decoder description): the card of the channel under the cursor, then six
+ * channels around it.
+ */
+static void menuChannelNative(uint8_t sel)
+{
+    channel_t ch;
+    /* the APRS channel closes the list. Not counted by reading every
+     * channel from the flash: with a long list each key took its time
+     * (user, 2026-12-13) */
+    uint16_t  count = (uint16_t) (cps_rd55_channelCount() + 1);
+    if(count > 255) count = 255;
+    if(sel >= count) sel = (uint8_t) (count - 1);
+
+    rt950Dec_t *d = rt950_decBuf();
+    memset(d, 0, sizeof(*d));
+    color_t ac = th_color();
+    d->view   = 5;
+    d->accent = (uint16_t) (((ac.r >> 3) << 11) | ((ac.g >> 2) << 5) | (ac.b >> 3));
+    sniprintf(d->title, sizeof(d->title), "%s", currentLanguage->channels);
+
+    if(cps_readChannel(&ch, cps_rd55_listPos(sel)) != -1)
+    {
+        char t[16], loc[7];
+        sniprintf(d->line[0], sizeof(d->line[0]), "%s", ch.name);
+        menuFreqText(t, sizeof(t), ch.rx_frequency);
+        sniprintf(d->line[1], sizeof(d->line[1]), "%s MHz", t);
+
+        /* shift and tone */
+        int32_t off = (int32_t) ch.tx_frequency - (int32_t) ch.rx_frequency;
+        char sh[12];
+        if(ch.rx_only)     sniprintf(sh, sizeof(sh), "RX seul");
+        else if(off == 0)  sniprintf(sh, sizeof(sh), "simplex");
+        else
+        {
+            uint32_t ao = (uint32_t) ((off < 0) ? -off : off);
+            sniprintf(sh, sizeof(sh), "%c%lu.%03lu", (off < 0) ? '-' : '+',
+                      (unsigned long) (ao / 1000000u), (unsigned long) ((ao % 1000000u) / 1000u));
+        }
+        if((ch.mode == OPMODE_FM) && ch.fm.txToneEn && (ch.fm.txTone < CTCSS_FREQ_NUM))
+            sniprintf(d->line[2], sizeof(d->line[2]), "%s   %u.%u Hz", sh,
+                      (unsigned) (ctcss_tone[ch.fm.txTone] / 10u),
+                      (unsigned) (ctcss_tone[ch.fm.txTone] % 10u));
+        else
+            sniprintf(d->line[2], sizeof(d->line[2]), "%s", sh);
+
+        uint32_t dist = 0;
+        uint16_t brg  = 0;
+        uint8_t  k    = menuChannelPlace(&ch, loc, &dist, &brg);
+        sniprintf(d->line[3], sizeof(d->line[3]), "%s", loc);
+        if(k == 2)
+        {
+            d->hasGeo = 1;
+            d->brg    = brg;
+            d->dist_m = dist;
+            menuDistText(d->line[4], sizeof(d->line[4]), dist);
+        }
+        else if(k == 1)
+            sniprintf(d->line[4], sizeof(d->line[4]), "GPS ?");
+    }
+
+    /* six channels, the cursor on the third when the list allows */
+    uint16_t first = (sel < 2) ? 0 : (uint16_t) (sel - 2);
+    if(first + 6 > count) first = (count > 6) ? (uint16_t) (count - 6) : 0;
+    for(uint8_t i = 0; (i < 6) && (first + i < count); i++)
+    {
+        if(cps_readChannel(&ch, cps_rd55_listPos(first + i)) == -1) break;
+        char t[16];
+        menuFreqText(t, sizeof(t), ch.rx_frequency);
+        sniprintf(d->tag[i], sizeof(d->tag[i]), "%02u", (unsigned) (first + i + 1));
+        sniprintf(d->row[i], sizeof(d->row[i]), "%.15s\t%s", ch.name, t);
+        if(first + i == sel) d->selRow = i;
+        d->nrows = (uint8_t) (i + 1);
+    }
+    if(menuChannelDelAsked(sel))
+    {
+        d->warn = 1;
+        sniprintf(d->line[2], sizeof(d->line[2]), "Supprimer ? encore *");
+        sniprintf(d->hintL, sizeof(d->hintL), "SUPPRIMER ?  encore * = oui");
+    }
+    else if(sel + 1 < count)
+        sniprintf(d->hintL, sizeof(d->hintL), "MENU aller  # editer  * suppr");
+    else
+        sniprintf(d->hintL, sizeof(d->hintL), "MENU aller");
+    sniprintf(d->hintR, sizeof(d->hintR), "%u/%u", (unsigned) (sel + 1), (unsigned) count);
+    rt950_fbMode = 4;
+}
+#endif
+#endif
+
+#ifdef PLATFORM_RD55
+/* ------------------------------------------------------------------------
+ * A memory channel edited as a table, opened with "#" from the channel list
+ * (user, 2026-12-13: a table, not the Channels menu). A copy is edited: the
+ * radio stays where it is, nothing is stored before "Enregistrer".
+ * --------------------------------------------------------------------- */
+enum { CE_NAME, CE_FREQ, CE_SHIFT, CE_TXTONE, CE_RXTONE, CE_POWER, CE_WIDTH, CE_MODE, CE_SAVE, CE_ROWS };
+
+static const char *const ceLabel[CE_ROWS] =
+    { "Nom", "RX", "Decal", "Ton TX", "Ton RX", "Puiss", "Larg", "Mode", "MENU" };
+static const int32_t ceShift[9] =
+    { 0, -600000, 600000, -1600000, 1600000, -7600000, 7600000, -9400000, 9400000 };
+static const uint32_t cePower[3] = { 1000, 2500, 5000 };
+
+static channel_t ceCh, ceOld;       /* the copy, and it before the field was touched */
+static uint16_t  cePos;             /* its position in the storage                   */
+static uint8_t   ceRow;
+static bool      ceEdit;            /* the field under the cursor is being changed   */
+static bool      ceDirty;           /* something changed since it was read           */
+static bool      ceQuit;            /* EXIT given once with changes not stored       */
+static bool      ceName;            /* the name editor works for the table           */
+static char      ceNum[8];          /* digits typed: frequency or shift              */
+static bool      ceNeg;             /* sign of the shift typed                       */
+
+extern int ui_loadChannel(int16_t channel_index, bool *sync_rtx);
+
+bool ui_chEditOpen(uint8_t listIndex)
+{
+    if(listIndex >= cps_rd55_channelCount()) return false;      /* not the APRS channel */
+    if(cps_readChannel(&ceCh, listIndex) == -1) return false;
+    cePos   = listIndex;
+    ceRow   = 0;
+    ceEdit  = ceDirty = ceQuit = ceName = false;
+    return true;
+}
+
+/* the name editor closed: true when it was opened from the table */
+bool ui_chEditBack(void)
+{
+    bool was = ceName;
+    ceName = false;
+    return was;
+}
+
+/* the name typed, for the table: false when the editor was not opened by it */
+bool ui_chEditNameTake(const char *name)
+{
+    if(!ceName) return false;
+    size_t m = strlen(name), s0 = 0;
+    while((m > 0) && (name[m - 1] == ' ')) m--;
+    while((s0 < m) && (name[s0] == ' ')) s0++;
+    if(m > s0)
+    {
+        if(m - s0 > sizeof(ceCh.name) - 1) m = s0 + sizeof(ceCh.name) - 1;
+        memset(ceCh.name, 0, sizeof(ceCh.name));
+        memcpy(ceCh.name, name + s0, m - s0);
+        ceDirty = true;
+    }
+    return true;
+}
+
+static int32_t ceOffset(void)
+{
+    return (int32_t) ceCh.tx_frequency - (int32_t) ceCh.rx_frequency;
+}
+
+static void ceTone(char *o, size_t n, bool en, uint8_t tone, uint8_t dcs)
+{
+    if(dcs != 0)
+        sniprintf(o, n, "DCS %u%c", (unsigned) ((dcs > 104) ? dcs - 104 : dcs), (dcs > 104) ? 'I' : 'N');
+    else if(en && (tone < CTCSS_FREQ_NUM))
+        sniprintf(o, n, "%u.%u Hz", (unsigned) (ctcss_tone[tone] / 10u), (unsigned) (ctcss_tone[tone] % 10u));
+    else
+        sniprintf(o, n, "aucun");
+}
+
+static void ceValue(uint8_t row, char *o, size_t n)
+{
+    bool typing = ceEdit && (row == ceRow) && (ceNum[0] != '\0');
+    switch(row)
+    {
+        case CE_NAME:  sniprintf(o, n, "%.16s", ceCh.name); break;
+        case CE_FREQ:
+            if(typing)
+            {
+                /* MHz then the four digits after the point, as they come */
+                size_t l = strlen(ceNum);
+                if(l <= 3) sniprintf(o, n, "%s_", ceNum);
+                else       sniprintf(o, n, "%.3s.%s_", ceNum, ceNum + 3);
+            }
+            else
+            {
+                char t[16];
+                menuFreqText(t, sizeof(t), ceCh.rx_frequency);
+                sniprintf(o, n, "%s MHz", t);
+            }
+            break;
+        case CE_SHIFT:
+            if(typing) sniprintf(o, n, "%c%s_ kHz", ceNeg ? '-' : '+', ceNum);
+            else
+            {
+                int32_t  off = ceOffset();
+                uint32_t ao  = (uint32_t) ((off < 0) ? -off : off);
+                if(off == 0) sniprintf(o, n, "simplex");
+                else sniprintf(o, n, "%c%lu.%03lu MHz", (off < 0) ? '-' : '+',
+                               (unsigned long) (ao / 1000000u), (unsigned long) ((ao % 1000000u) / 1000u));
+            }
+            break;
+        case CE_TXTONE: ceTone(o, n, ceCh.fm.txToneEn, ceCh.fm.txTone, ceCh.fm.txDcs); break;
+        case CE_RXTONE: ceTone(o, n, ceCh.fm.rxToneEn, ceCh.fm.rxTone, ceCh.fm.rxDcs); break;
+        case CE_POWER:
+            sniprintf(o, n, "%s", (ceCh.power >= 4000) ? "haute" : ((ceCh.power >= 2000) ? "moyenne" : "basse"));
+            break;
+        case CE_WIDTH: sniprintf(o, n, "%s", (ceCh.bandwidth == BW_12_5) ? "etroit 12.5" : "large 25"); break;
+        case CE_MODE:  sniprintf(o, n, "%s", ceCh.am ? "AM (RX)" : (ceCh.discri ? "DISC" : "FM")); break;
+        default:
+            sniprintf(o, n, "%s", ceDirty ? "Enregistrer" : "Enregistrer (inchange)");
+            break;
+    }
+}
+
+/* up or down on the field being changed */
+static void ceStep(int dir)
+{
+    switch(ceRow)
+    {
+        case CE_FREQ:
+        {
+            int32_t off = ceOffset();
+            ceCh.rx_frequency = (uint32_t) ((int32_t) ceCh.rx_frequency + dir * 12500);
+            ceCh.tx_frequency = (uint32_t) ((int32_t) ceCh.rx_frequency + off);
+            ceNum[0] = '\0';
+            break;
+        }
+        case CE_SHIFT:
+        {
+            int32_t off = ceOffset();
+            int     i   = 0;
+            for(int k = 0; k < 9; k++) if(ceShift[k] == off) i = k;
+            i = (i + dir + 9) % 9;
+            ceCh.tx_frequency = (uint32_t) ((int32_t) ceCh.rx_frequency + ceShift[i]);
+            ceNum[0] = '\0';
+            break;
+        }
+        case CE_TXTONE:
+        case CE_RXTONE:
+        {
+            bool tx = (ceRow == CE_TXTONE);
+            int  v  = tx ? ((ceCh.fm.txToneEn && !ceCh.fm.txDcs) ? ceCh.fm.txTone + 1 : 0)
+                         : ((ceCh.fm.rxToneEn && !ceCh.fm.rxDcs) ? ceCh.fm.rxTone + 1 : 0);
+            v = (v + dir + CTCSS_FREQ_NUM + 1) % (CTCSS_FREQ_NUM + 1);
+            if(tx)
+            {
+                ceCh.fm.txDcs    = 0;
+                ceCh.fm.txToneEn = (v != 0) ? 1 : 0;
+                if(v != 0) ceCh.fm.txTone = (uint8_t) (v - 1);
+            }
+            else
+            {
+                ceCh.fm.rxDcs    = 0;
+                ceCh.fm.rxToneEn = (v != 0) ? 1 : 0;
+                if(v != 0) ceCh.fm.rxTone = (uint8_t) (v - 1);
+            }
+            break;
+        }
+        case CE_POWER:
+        {
+            int v = (ceCh.power >= 4000) ? 2 : ((ceCh.power >= 2000) ? 1 : 0);
+            ceCh.power = cePower[(v + dir + 3) % 3];
+            break;
+        }
+        case CE_WIDTH:
+            ceCh.bandwidth = (ceCh.bandwidth == BW_12_5) ? BW_25 : BW_12_5;
+            break;
+        case CE_MODE:
+        {
+            int v = ceCh.am ? 2 : (ceCh.discri ? 1 : 0);
+            v = (v + dir + 3) % 3;
+            ceCh.discri = (v == 1) ? 1 : 0;
+            ceCh.am     = (v == 2) ? 1 : 0;
+            break;
+        }
+        default: break;
+    }
+}
+
+/* the digits typed become the value of the field */
+static void ceTyped(void)
+{
+    size_t l = strlen(ceNum);
+    if(l == 0) return;
+    if(ceRow == CE_FREQ)
+    {
+        /* "1456125" is 145.6125 MHz: missing digits are zeros */
+        int32_t  off = ceOffset();
+        uint32_t v   = 0;
+        for(size_t i = 0; i < 7; i++) v = v * 10u + ((i < l) ? (uint32_t) (ceNum[i] - '0') : 0u);
+        if(v >= 10000u)                                 /* 1 MHz at least */
+        {
+            ceCh.rx_frequency = v * 100u;
+            ceCh.tx_frequency = (uint32_t) ((int32_t) ceCh.rx_frequency + off);
+        }
+    }
+    else if(ceRow == CE_SHIFT)
+    {
+        int32_t k = (int32_t) strtol(ceNum, NULL, 10) * 1000;
+        ceCh.tx_frequency = (uint32_t) ((int32_t) ceCh.rx_frequency + (ceNeg ? -k : k));
+    }
+    ceNum[0] = '\0';
+}
+
+/* false: the table is left, back to the list */
+bool ui_chEditKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
+{
+    if((msg.keys == 0) || msg.long_press) return true;
+    bool up   = (msg.keys & (KEY_UP | KNOB_LEFT)) != 0;
+    bool down = (msg.keys & (KEY_DOWN | KNOB_RIGHT)) != 0;
+
+    if(ceEdit)
+    {
+        bool num = (ceRow == CE_FREQ) || (ceRow == CE_SHIFT);
+        if(msg.keys & KEY_ESC)        { ceCh = ceOld; ceEdit = false; }
+        else if(msg.keys & KEY_ENTER)
+        {
+            ceTyped();
+            ceEdit = false;
+            if(memcmp(&ceCh, &ceOld, sizeof(ceCh)) != 0) ceDirty = true;
+        }
+        else if(up)   ceStep(1);
+        else if(down) ceStep(-1);
+        else if(num && input_isNumberPressed(msg))
+        {
+            size_t l   = strlen(ceNum);
+            size_t max = (ceRow == CE_FREQ) ? 7 : 5;
+            if(l < max)
+            {
+                ceNum[l]     = (char) ('0' + input_getPressedNumber(msg));
+                ceNum[l + 1] = '\0';
+            }
+        }
+        else if((ceRow == CE_SHIFT) && (msg.keys & KEY_HASH)) ceNeg = !ceNeg;
+        else if(num && (msg.keys & KEY_STAR))
+        {
+            size_t l = strlen(ceNum);                   /* the last digit off */
+            if(l > 0) ceNum[l - 1] = '\0';
+        }
+        return true;
+    }
+
+    if(msg.keys & KEY_ESC)
+    {
+        if(ceDirty && !ceQuit) { ceQuit = true; return true; }   /* asked once */
+        return false;
+    }
+    ceQuit = false;
+    if(up)        ceRow = (ceRow == 0) ? CE_ROWS - 1 : (uint8_t) (ceRow - 1);
+    else if(down) ceRow = (ceRow + 1 >= CE_ROWS) ? 0 : (uint8_t) (ceRow + 1);
+    else if(msg.keys & KEY_ENTER)
+    {
+        if(ceRow == CE_NAME)
+        {
+            /* the name editor of the radio, which gives the name back */
+            sniprintf(ui->bn_buf, sizeof(ui->bn_buf), "%.12s", ceCh.name);
+            ui->bn_cur = (uint8_t) strlen(ui->bn_buf);
+            if(ui->bn_cur >= BOOTNAME_LEN) ui->bn_cur = BOOTNAME_LEN - 1;
+            ui->bn_key  = 0;
+            ui->bn_call = false;
+            ui->bn_chan = true;
+            ui->bn_text = false;
+            ui->bn_msgto = false;
+            ui->bn_dircall = false;
+            ui->bn_freemsg = false;
+            ceName = true;
+            state.ui_screen = MENU_BOOTNAME;
+        }
+        else if(ceRow == CE_SAVE)
+        {
+            if(ceDirty && (cps_writeChannel(ceCh, cePos) == 0) &&
+               (ui->last_main_state == MAIN_MEM) && (state.channel_index == cePos))
+            {
+                /* the radio is on this channel: it follows */
+                (void) ui_loadChannel((int16_t) cePos, sync_rtx);
+                *sync_rtx = true;
+            }
+            return false;
+        }
+        else
+        {
+            ceOld    = ceCh;
+            ceNum[0] = '\0';
+            ceNeg    = (ceOffset() < 0);
+            ceEdit   = true;
+        }
+    }
+    return true;
+}
+
+void _ui_drawChEdit(ui_state_t *ui)
+{
+    (void) ui;
+    char title[16], v[28];
+    const char *hint = ceQuit ? "Non enregistre: EXIT = quitter"
+                     : !ceEdit ? "MENU changer   EXIT retour"
+                     : (ceRow == CE_FREQ)  ? "0-9  * efface  haut/bas  MENU ok"
+                     : (ceRow == CE_SHIFT) ? "haut/bas  0-9 kHz  # signe"
+                     : "haut/bas   MENU ok   EXIT annule";
+    sniprintf(title, sizeof(title), "Canal %u", (unsigned) (cePos + 1));
+
+    gfx_clearScreen();
+#ifdef PLATFORM_RT950
+    /* full screen at the panel resolution: the list view of the decoders,
+     * the name of the field as the tag and its value as the row */
+    rt950Dec_t *d = rt950_decBuf();
+    memset(d, 0, sizeof(*d));
+    color_t ac = th_color();
+    d->view   = 4;
+    d->accent = (uint16_t) (((ac.r >> 3) << 11) | ((ac.g >> 2) << 5) | (ac.b >> 3));
+    sniprintf(d->title, sizeof(d->title), "%s", title);
+    for(uint8_t i = 0; i < CE_ROWS; i++)
+    {
+        bool ed = ceEdit && (i == ceRow);
+        ceValue(i, v, sizeof(v));
+        sniprintf(d->tag[i], sizeof(d->tag[i]), "%s", ceLabel[i]);
+        d->tagColor[i] = ed ? 0xFDA0 : 0x94B2;
+        if(ed) sniprintf(d->row[i], sizeof(d->row[i]), "< %.20s >", v);
+        else   sniprintf(d->row[i], sizeof(d->row[i]), "%.25s", v);
+    }
+    d->nrows  = CE_ROWS;
+    d->selRow = ceRow;
+    sniprintf(d->hintL, sizeof(d->hintL), "%s", hint);
+    sniprintf(d->hintR, sizeof(d->hintR), "%u/%u", (unsigned) (ceRow + 1), (unsigned) CE_ROWS);
+    rt950_fbMode = 4;
+#else
+    (void) hint;                    /* the small screen has its own, shorter */
+    _ui_drawStatusBar(title, false);
+    for(uint8_t i = 0; i < CE_ROWS; i++)
+    {
+        int16_t y   = (int16_t) (27 + i * 10);
+        bool    sel = (i == ceRow);
+        color_t fg  = th_text;
+        if(sel)
+        {
+            point_t r = {0, (int16_t) (y - 8)};
+            gfx_drawRect(r, SCREEN_W, 10, ceEdit ? yellow_fab413 : color_white, true);
+            fg = color_black;
+        }
+        ceValue(i, v, sizeof(v));
+        th_textL(3, y, FONT_SIZE_6PT, sel ? fg : th_dim, ceLabel[i]);
+        th_textR((int16_t) (SCREEN_W - 3), y, FONT_SIZE_6PT, fg, v);
+    }
+    th_hint(ceQuit ? "Non enreg: EXIT=quitter" : (ceEdit ? "haut/bas 0-9 MENU ok" : "MENU changer"), "EXIT");
+#endif
+}
+#endif
+
 void _ui_drawMenuChannel(ui_state_t* ui_state)
 {
     gfx_clearScreen();
     // Print "Channel" on top bar
     _ui_drawStatusBar(currentLanguage->channels, false);
+#if defined(PLATFORM_RT950)
+    /* drawn full screen at the panel resolution, the RD-55 list is not shown */
+    menuChannelNative(ui_state->menu_selected);
+#elif defined(PLATFORM_RD55)
+    {
+        /* the count is known: no reading of every channel to get it */
+        uint16_t count = (uint16_t) (cps_rd55_channelCount() + 1);
+        if(count > 255) count = 255;
+        uint8_t sel = ui_state->menu_selected;
+        if(sel >= count) sel = (uint8_t) (count - 1);
+        menuFrame(sel, (uint8_t) count, _ui_getChannelName, false);
+        menuChannelInfo(sel);
+    }
+#else
     // Print channel entries
     _ui_drawMenuList(ui_state->menu_selected, _ui_getChannelName);
+#endif
 }
 
 void _ui_drawMenuContacts(ui_state_t* ui_state)

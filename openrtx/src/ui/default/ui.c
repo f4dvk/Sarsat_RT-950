@@ -101,6 +101,13 @@ extern void _ui_drawMainMEM(ui_state_t* ui_state);
 extern void _ui_drawMenuTop(ui_state_t* ui_state);
 extern void _ui_drawMenuBank(ui_state_t* ui_state);
 extern void _ui_drawMenuChannel(ui_state_t* ui_state);
+#ifdef PLATFORM_RD55
+/* a memory channel edited as a table (ui_menu.c) */
+extern bool ui_chEditOpen(uint8_t listIndex);
+extern bool ui_chEditKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
+extern bool ui_chEditBack(void);
+extern void _ui_drawChEdit(ui_state_t *ui);
+#endif
 extern void _ui_drawMenuContacts(ui_state_t* ui_state);
 #ifdef CONFIG_GPS
 extern void _ui_drawMenuGPS();
@@ -330,6 +337,11 @@ static ui_state_t ui_state;
 static bool macro_menu = false;
 static bool layout_ready = false;
 static bool redraw_needed = true;
+#ifdef PLATFORM_RD55
+/* channel list: "*" given once on this entry at this time (delete asks twice) */
+long long ui_chListDelAt  = -3000;
+uint16_t  ui_chListDelPos = 0;
+#endif
 
 static bool standby = false;
 static long long last_event_tick = 0;
@@ -2241,7 +2253,7 @@ void ui_updateFSM(bool *sync_rtx)
         {
             /* memory channel written or removed by the app: done here, in
              * the thread that owns the list and the channel on screen */
-            uint8_t  chOp, chWire[BTL_CH_WIRE];
+            uint8_t  chOp, chWire[BTL_CH_WIRE_POS];
             uint16_t chPos;
             if(btlink_takeChanRequest(&chOp, &chPos, chWire))
             {
@@ -2531,12 +2543,22 @@ void ui_updateFSM(bool *sync_rtx)
                     }
                 }
                 break;
+#ifdef PLATFORM_RD55
+            case MENU_CHEDIT:
+                if(!ui_chEditKey(&ui_state, msg, sync_rtx))
+                    state.ui_screen = MENU_CHANNEL;
+                break;
+#endif
             // Boot name editor (Display -> BootNm)
             case MENU_BOOTNAME:
             {
                 bool toDir = ui_state.bn_dircall || ui_state.bn_freemsg;
                 if(!v6_bootNameKey(&ui_state, msg))
+                #ifdef PLATFORM_RD55
+                    state.ui_screen = ui_chEditBack() ? MENU_CHEDIT : (toDir ? MENU_MSGDIR : MENU_TOP);
+                #else
                     state.ui_screen = toDir ? MENU_MSGDIR : MENU_TOP;
+                #endif
                 break;
             }
             // callsign directory and free messages (Modes -> APRS -> Message)
@@ -3179,9 +3201,24 @@ void ui_updateFSM(bool *sync_rtx)
             case MENU_CHANNEL:
             // Contacts menu screen
             case MENU_CONTACTS:
+                #ifdef PLATFORM_RD55
+                if((msg.keys != 0) && !(msg.keys & KEY_STAR)) ui_chListDelAt = -3000;
+                #endif
                 if(msg.keys & KEY_UP || msg.keys & KNOB_LEFT)
+                {
+                    #ifdef PLATFORM_RD55
+                    /* the channel list goes round: up from the first one
+                     * shows the last (the APRS channel) -- user, 2026-12-13 */
+                    if((state.ui_screen == MENU_CHANNEL) && (ui_state.menu_selected == 0))
+                    {
+                        uint16_t last = cps_rd55_channelCount();
+                        ui_state.menu_selected = (uint8_t) ((last > 254) ? 254 : last);
+                    }
+                    else
+                    #endif
                     // Using 1 as parameter disables menu wrap around
                     _ui_menuUp(1);
+                }
                 else if(msg.keys & KEY_DOWN || msg.keys & KNOB_RIGHT)
                 {
                     if(state.ui_screen == MENU_BANK)
@@ -3202,6 +3239,10 @@ void ui_updateFSM(bool *sync_rtx)
                         if(cps_readChannel(&channel, ui_state.menu_selected + 1) != -1)
                         #endif
                             ui_state.menu_selected += 1;
+                        #ifdef PLATFORM_RD55
+                        else
+                            ui_state.menu_selected = 0;         /* and down from the last, the first */
+                        #endif
                     }
                     else if(state.ui_screen == MENU_CONTACTS)
                     {
@@ -3250,6 +3291,48 @@ void ui_updateFSM(bool *sync_rtx)
                         state.ui_screen = MAIN_MEM;
                     }
                 }
+#ifdef PLATFORM_RD55
+                else if((state.ui_screen == MENU_CHANNEL) && (msg.keys & KEY_HASH) && !msg.long_press)
+                {
+                    /* edit the channel under the cursor, as a table */
+                    if(ui_chEditOpen(ui_state.menu_selected))
+                        state.ui_screen = MENU_CHEDIT;
+                }
+                else if((state.ui_screen == MENU_CHANNEL) && (msg.keys & KEY_STAR) && !msg.long_press)
+                {
+                    /* delete the channel under the cursor: the key twice */
+                    uint16_t n   = cps_rd55_channelCount();
+                    uint16_t pos = ui_state.menu_selected;
+                    long long now = getTick();
+                    if(pos >= n) { /* the APRS channel stays */ }
+                    else if(((now - ui_chListDelAt) >= 3000) || (ui_chListDelPos != pos))
+                    {
+                        ui_chListDelAt  = now;
+                        ui_chListDelPos = pos;
+                    }
+                    else
+                    {
+                        channel_t ch = cps_getDefaultChannel();
+                        ui_chListDelAt = -3000;
+                        if(cps_deleteChannel(ch, pos) == 0)
+                        {
+                            bool mem = (ui_state.last_main_state == MAIN_MEM);
+                            uint16_t left = cps_rd55_channelCount();
+                            if(mem && (state.channel_index != RD55_APRS_POS) &&
+                               (state.channel_index >= pos))
+                            {
+                                /* the channel of the radio moved, or it was this one */
+                                if(state.channel_index > pos) state.channel_index--;
+                                if(state.channel_index >= left)
+                                    state.channel_index = (left > 0) ? (uint16_t) (left - 1) : RD55_APRS_POS;
+                                (void) _ui_fsm_loadChannel((int16_t) state.channel_index, sync_rtx);
+                                *sync_rtx = true;
+                            }
+                            if(ui_state.menu_selected > left) ui_state.menu_selected = (uint8_t) left;
+                        }
+                    }
+                }
+#endif
                 else if(msg.keys & KEY_ESC)
                     _ui_menuBack(MENU_TOP);
                 break;
@@ -4271,6 +4354,11 @@ bool ui_updateGUI()
         case MENU_BOOTNAME:
             v6_drawBootName(&ui_state);
             break;
+#ifdef PLATFORM_RD55
+        case MENU_CHEDIT:
+            _ui_drawChEdit(&ui_state);
+            break;
+#endif
         case MENU_SQLMES:
             v6_drawSqlMes(&ui_state);
             break;

@@ -1133,6 +1133,8 @@ static void drawCompass(int16_t cx, int16_t cy, int16_t r, uint16_t brg)
 }
 
 /* bearing and distance from here, and the compass: rows 226 to 295 */
+/* drawn once: slow part of the flash, the fast one is full (2026-12-13) */
+__attribute__((section(".restext"), noinline))
 static void drawGeo(uint16_t brg, uint32_t dist_m)
 {
     char s[24];
@@ -1768,15 +1770,91 @@ static void decCarrier(void)
     shownDecCar = dec.live.carrier;
 }
 
+/*
+ * The list of the channels (view 5): the card of the channel under the
+ * cursor in rows 31 to 141, with the compass toward its station when the
+ * GPS has a fix, then six channels. In the slow part of the flash: drawn
+ * once per key, and the fast part is full.
+ */
+__attribute__((section(".restext"), noinline))
+static void drawChList(bool part)
+{
+    /* part: the list was already there, only what the texts do not paint
+     * themselves is cleared. Painting the whole body black, then the card,
+     * then the texts made each step of the cursor slow (user, 2026-12-13) */
+    bool hasPlace = (dec.line[3][0] != '\0');
+    if(!part)
+    {
+        fill(2, 31, PANEL_W - 4, 111, C_ROW);
+        fill(2, 31, PANEL_W - 4, 1, dec.accent);
+        fill(2, 141, PANEL_W - 4, 1, C_LINE);
+        fill(2, 31, 1, 111, C_LINE);
+        fill(PANEL_W - 3, 31, 1, 111, C_LINE);
+    }
+    else if(hasPlace) fill(154, 63, 4, 78, C_ROW);  /* end of a wide line of the channel before */
+    else
+    {
+        fill(154, 63, 82, 78, C_ROW);       /* where the compass was */
+        fill(8, 110, 146, 31, C_ROW);       /* and the locator       */
+    }
+
+    fitText(8, 33, 226, 30, 0, dec.line[0], dec.warn ? C_TX : C_TEXT, C_ROW);
+    bool     place = (dec.line[3][0] != '\0');
+    uint16_t wl    = place ? 146 : 226;
+    fitText(8, 64, wl, 26, 1, dec.line[1], C_AMBER, C_ROW);
+    drawText(8, 92, wl, DEC_LH, decFont, DEC_LB, dec.line[2], dec.warn ? C_TX : C_LABEL, C_ROW);
+    if(place)
+    {
+        drawText(8, 114, 146, 24, &UbuntuRegular12pt7b, 18, dec.line[3], C_CYAN, C_ROW);
+        fill(158, 63, 78, 78, C_BG);
+        if(dec.hasGeo) drawCompass(197, 99, 22, dec.brg);
+        uint16_t w = textW(decFont, dec.line[4]);
+        if(w > 76) w = 76;
+        drawText((uint16_t) (197 - w / 2), dec.hasGeo ? 123 : 93, w, 17, decFont, 13, dec.line[4],
+                 dec.hasGeo ? C_TEXT : C_DIM, C_BG);
+    }
+
+    uint16_t y = 146;
+    for(uint8_t i = 0; (i < dec.nrows) && (y + 25 <= DEC_BOT + 1); i++, y = (uint16_t) (y + 25))
+    {
+        bool     sel = (i == dec.selRow);
+        uint16_t bg  = sel ? (uint16_t) ((dec.accent >> 2) & 0x39E7) : C_BG;
+        char     name[26];
+        const char *fq = "";
+        snprintf(name, sizeof(name), "%s", dec.row[i]);
+        char *tab = strchr(name, '\t');
+        if(tab != NULL) { *tab = '\0'; fq = tab + 1; }
+        if(sel || part) fill(2, y, PANEL_W - 4, 24, bg);
+        if(sel) fill(2, y, 3, 24, dec.accent);
+        drawText(9, (uint16_t) (y + 6), 24, 13, &UbuntuRegular6pt7b, 10, dec.tag[i], C_DIM, bg);
+        drawText(36, (uint16_t) (y + 3), 118, DEC_LH, decFont, DEC_LB, name,
+                 sel ? C_TEXT : C_LABEL, bg);
+        uint16_t w = textW(decFont, fq);
+        if(w > 78) w = 78;
+        drawText((uint16_t) (234 - w), (uint16_t) (y + 3), w, DEC_LH, decFont, DEC_LB, fq,
+                 sel ? C_AMBER : C_DIM, bg);
+    }
+    if(part && (y < DEC_BOT)) fill(2, y, PANEL_W - 4, (uint16_t) (DEC_BOT - y), C_BG);
+}
+
 static void drawDecoder(bool full, const uint8_t *fb)
 {
     char s[48];
     uint32_t sig = fnv(2166136261u, &dec, offsetof(rt950Dec_t, status));
     uint16_t top = dec.header ? 78 : 31;            /* first row of the body */
 
+    static uint8_t shownView = 0xFF;
+    if(!full && (sig != shownDec) && (dec.view == 5) && (shownView == 5))
+    {
+        /* the cursor of the channel list moved: the title band and the
+         * frame stay, the card and the rows are painted over */
+        shownDec = sig;
+        drawChList(true);
+    }
     if(full || (sig != shownDec))
     {
         shownDec     = sig;
+        shownView    = dec.view;
         shownDecStat = shownDecHint = shownDecLive = 0xFFFFFFFFu;
         shownSweep   = 0xFF;
 
@@ -1825,6 +1903,7 @@ static void drawDecoder(bool full, const uint8_t *fb)
             decCard(top, (uint16_t) (bot - top), pitch, true, fb);
             if(dec.hasGeo) drawGeo(dec.brg, dec.dist_m);
         }
+        else if(dec.view == 5) drawChList(false);
         else if(dec.view == 3)
         {
             drawText(8, top + 6,  40, DEC_LH, decFont, DEC_LB, "rms",  C_LABEL, C_BG);
@@ -1990,6 +2069,8 @@ void rt950_splashEnd(void)
     splashOn = false;
 }
 
+/* drawn once: slow part of the flash, the fast one is full (2026-12-13) */
+__attribute__((section(".restext"), noinline))
 static void drawSplash(void)
 {
     static const char *const modes[6] = { "406", "APRS", "POCSAG", "SONDE", "SSTV", "ISM" };
