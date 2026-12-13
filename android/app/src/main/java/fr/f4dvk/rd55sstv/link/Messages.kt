@@ -128,7 +128,10 @@ data class RadioPanel(
     val at: Long = 0,
 )
 
-/** Un canal mémoire du poste (34 octets sur le lien, btlink_RD55.h). */
+/**
+ * Un canal mémoire du poste (btlink_RD55.h) : 34 octets sur le lien, suivis de
+ * la position de la station (8 octets) quand le firmware la connaît.
+ */
 data class MemChannel(
     val pos: Int = NEW,           // position dans la liste ; 199 = canal APRS ; NEW = à créer
     val rxHz: Long = 145_500_000,
@@ -144,11 +147,15 @@ data class MemChannel(
     val rxDcs: Int = 0,
     val txDcs: Int = 0,
     val name: String = "",
+    /** Position de la station (relais, aérodrome), gardée par le poste : son locator en vient. */
+    val lat: Double? = null,
+    val lon: Double? = null,
 ) {
     val isAprs: Boolean get() = pos == APRS
+    val hasPlace: Boolean get() = lat != null && lon != null
 
     fun wire(): ByteArray {
-        val b = ByteArray(34)
+        val b = ByteArray(WIRE)
         fun w32(at: Int, v: Long) { for (i in 0 until 4) b[at + i] = (v shr (8 * i)).toByte() }
         w32(0, rxHz); w32(4, txHz); w32(8, powerMw.toLong())
         b[12] = ((if (wide) 1 else 0) or (if (rxOnly) 4 else 0) or (if (discri) 8 else 0) or
@@ -159,12 +166,18 @@ data class MemChannel(
         b[16] = rxDcs.toByte(); b[17] = txDcs.toByte()
         val n = name.toByteArray(Charsets.ISO_8859_1)
         System.arraycopy(n, 0, b, 18, minOf(n.size, 16))
+        // la position, en millionièmes de degré ; 0x7FFFFFFF = inconnue
+        val la = lat; val lo = lon
+        w32(34, if (la != null && lo != null) Math.round(la * 1e6) else NOPOS)
+        w32(38, if (la != null && lo != null) Math.round(lo * 1e6) else NOPOS)
         return b
     }
 
     companion object {
         const val NEW = 0xFFFF
         const val APRS = 199
+        const val WIRE = 42
+        private const val NOPOS = 0x7FFFFFFFL
         /** Table CTCSS du firmware, en dixièmes de Hz. */
         val CTCSS = intArrayOf(670, 693, 719, 744, 770, 797, 825, 854, 885, 915, 948, 974, 1000, 1035,
             1072, 1109, 1148, 1188, 1230, 1273, 1318, 1365, 1413, 1462, 1514, 1567,
@@ -177,11 +190,16 @@ data class MemChannel(
                 (u8(a + 2).toLong() shl 16) or (u8(a + 3).toLong() shl 24)
             val fl = u8(12)
             fun tone(v: Int) = if (v and 0x80 != 0 && (v and 0x7F) < CTCSS.size) v and 0x7F else -1
+            // un firmware d'avant le locator s'arrête à 34 octets
+            val la = if (p.size >= at + WIRE) u32(34).toInt() else NOPOS.toInt()
+            val lo = if (p.size >= at + WIRE) u32(38).toInt() else NOPOS.toInt()
+            val place = la != NOPOS.toInt() && lo != NOPOS.toInt()
             return MemChannel(pos = pos, rxHz = u32(0), txHz = u32(4), powerMw = u32(8).toInt(),
                 wide = fl and 1 != 0, rxOnly = fl and 4 != 0, discri = fl and 8 != 0, am = fl and 16 != 0,
                 mode = u8(13), rxTone = tone(u8(14)), txTone = tone(u8(15)),
                 rxDcs = u8(16), txDcs = u8(17),
-                name = String(p, at + 18, 16, Charsets.ISO_8859_1).substringBefore('\u0000').trim())
+                name = String(p, at + 18, 16, Charsets.ISO_8859_1).substringBefore('\u0000').trim(),
+                lat = if (place) la / 1e6 else null, lon = if (place) lo / 1e6 else null)
         }
     }
 }
@@ -245,6 +263,7 @@ data class MsgUi(
     val channels: ChannelList = ChannelList(), // canaux mémoire (onglet Canaux)
     val hf: HfUi = HfUi(),                     // récepteur HF du RT-950 (onglet HF)
     val spots: Map<String, Ft8Spot> = emptyMap(), // stations FT8 à locator (carte)
+    val posAck: Long = 0,                      // dernière position du téléphone acceptée par le poste (ms)
 )
 
 /**
@@ -263,6 +282,22 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
     private var job: Job? = null
     @Volatile private var link: BleTransport? = null
     @Volatile private var wanted = false
+
+    /** Le modèle de poste à chercher (choisi au bouton Connexion). */
+    @Volatile var choice: RadioChoice = RadioChoice.ANY
+
+    /* La position du téléphone pour le poste (POSSET) : la dernière donnée,
+     * renvoyée quand elle change (5 s au moins entre deux) et toutes les 30 s. */
+    @Volatile private var posData: ByteArray? = null
+    @Volatile private var posNew = false
+    @Volatile private var posSentAt = 0L
+
+    /** Donne la position à transmettre au poste ; null : ne plus rien envoyer. */
+    fun setPosition(p: ByteArray?) {
+        if (p != null && posData?.contentEquals(p) == true) return
+        posData = p
+        posNew = p != null
+    }
     @Volatile private var pollFast = false   // interroger vite (station/msg récent)
     @Volatile private var lending = false    // la photo emprunte la liaison : pause du poll
     private var seq = 1
@@ -323,7 +358,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         link = null
         // le poste n'est plus connu : la prochaine liaison peut être l'autre
         // (RD-55 ou RT-950), son premier POLL le dira
-        _state.update { it.copy(link = LinkState.Off, status = RadioStatus()) }
+        _state.update { it.copy(link = LinkState.Off, status = RadioStatus(), channels = ChannelList(), posAck = 0) }
     }
 
     /** Coupe la liaison le temps d'un transfert de photo, puis reprend. */
@@ -346,8 +381,13 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
             try {
                 _state.update { it.copy(link = LinkState.Searching) }
                 if (!t.bluetoothOn) throw TransferException("Bluetooth du téléphone éteint")
-                val dev = t.find() ?: throw TransferException(
-                    "poste introuvable : Service → BT → ON ?")
+                val want = choice
+                val dev = t.find(want = want) ?: throw TransferException(when {
+                    want != RadioChoice.ANY && t.others > 0 ->
+                        "${want.label} introuvable (${t.others} autre(s) poste(s) vu(s))"
+                    want != RadioChoice.ANY -> "${want.label} introuvable : son Bluetooth est-il allumé ?"
+                    else -> "poste introuvable : Service → BT → ON ?"
+                })
                 t.connect(dev)
                 link = t
                 // chunk 202 = MTU négocié à 247 ; chunk 20 = repli MTU 23,
@@ -358,6 +398,10 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                 t.write(Proto.frame(Proto.MSGSTATE, nextSeq()))
                 // l'heure du téléphone : les satellites en ont besoin sans GPS
                 t.write(timeFrame())
+                // ce poste sait-il donner ses canaux ? (onglets Canaux et Relais)
+                posSentAt = 0
+                _state.update { it.copy(channels = ChannelList(), posAck = 0) }
+                probeChannels()
                 // Interrogation régulière : chaque POLL maintient la liaison
                 // active et tire un élément (état / station / message). Plus
                 // vite quand ça défile, au ralenti sinon. En pause pendant la
@@ -436,6 +480,19 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         // est appliqué), puis les canaux un par un ; 1 POLL sur 3 est gardé
         chanTick++
         val nowC = System.currentTimeMillis()
+        if (chanListWanted && chanGiveUpAt != 0L && nowC > chanGiveUpAt && chanWaitUntil == 0L) {
+            // pas de réponse : ce poste ne connaît pas les canaux par la liaison
+            chanListWanted = false
+            chanGiveUpAt = 0
+            _state.update { it.copy(channels = it.channels.copy(loading = false)) }
+        }
+        posData?.let { p ->
+            if (nowC - posSentAt > (if (posNew) 5_000 else 30_000)) {
+                posSentAt = nowC
+                posNew = false
+                return Proto.frame(Proto.POSSET, nextSeq(), p)
+            }
+        }
         if (chanListWanted && nowC - chanListAsked > 400) {
             chanListAsked = nowC
             return Proto.frame(Proto.CHLIST, nextSeq())
@@ -498,6 +555,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
     @Volatile private var chanSerial = -1         // compteur vu avant le changement en cours
     @Volatile private var chanSeen = -1           // dernier compteur lu dans une CHLIST
     @Volatile private var chanWaitUntil = 0L      // changement en attente jusque-là
+    @Volatile private var chanGiveUpAt = 0L       // sans réponse à cette heure : poste sans canaux
     private var chanTick = 0
 
     /** Relit la liste des canaux du poste. */
@@ -505,11 +563,39 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
         chanWaitUntil = 0
         chanSerial = -1
         chanListAsked = 0
+        chanGiveUpAt = System.currentTimeMillis() + 5_000
         chanListWanted = true
         _state.update { it.copy(channels = it.channels.copy(loading = true, note = "")) }
     }
 
+    /** À la connexion : demande la liste sans rien afficher tant que le poste n'a pas répondu. */
+    private fun probeChannels() {
+        chanWaitUntil = 0
+        chanSerial = -1
+        chanListAsked = 0
+        chanGiveUpAt = System.currentTimeMillis() + 5_000
+        chanListWanted = true
+    }
+
+    /**
+     * Crée plusieurs canaux à la suite (onglet Relais) : chacun attend que le
+     * poste ait confirmé le précédent. Rend le nombre de canaux créés.
+     */
+    suspend fun saveChannels(list: List<MemChannel>, progress: (Int) -> Unit): Int {
+        var done = 0
+        for (c in list) {
+            if (_state.value.link != LinkState.Connected) break
+            if (!saveChannel(c)) break
+            val until = System.currentTimeMillis() + 8_000
+            while (chanWaitUntil != 0L && System.currentTimeMillis() < until) delay(100)
+            if (chanWaitUntil != 0L || _state.value.channels.note.isNotEmpty()) break
+            progress(++done)
+        }
+        return done
+    }
+
     private suspend fun changeChannel(type: Int, payload: ByteArray): Boolean {
+        chanGiveUpAt = 0
         chanSerial = chanSeen                     // le compteur d'avant ; -1 : inconnu
         chanWaitUntil = System.currentTimeMillis() + 6_000
         chanListAsked = 0
@@ -667,6 +753,12 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
             pollFast = false
             return
         }
+        // Le poste a pris la position du téléphone
+        if (type == Proto.POSSET) {
+            if (r.payload.isNotEmpty() && (r.payload[0].toInt() and 0xFF) == Proto.OK)
+                _state.update { it.copy(posAck = System.currentTimeMillis()) }
+            return
+        }
         // Canaux mémoire : nombre, puis résultat et compteur des changements
         if (type == Proto.CHLIST) {
             val p = r.payload
@@ -693,6 +785,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                 _state.update { it.copy(channels = it.channels.copy(note = note)) }
             }
             chanListWanted = false
+            chanGiveUpAt = 0
             synchronized(chanQueue) {
                 chanQueue.clear()
                 for (i in 0 until n) chanQueue.addLast(i)

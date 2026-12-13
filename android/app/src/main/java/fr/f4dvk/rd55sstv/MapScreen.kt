@@ -209,6 +209,75 @@ private fun ft8MarkerDraw(px: Int, label: String, color: Int): Pair<Bitmap, Floa
     return out to (r + 1f) / h
 }
 
+/* Les marqueurs des relais : un pylône (treillis, ondes en tête) au-dessus de
+ * l'étiquette ; le pied du pylône est sur la position. */
+private val relaisCache = object : LinkedHashMap<String, Pair<Bitmap, Float>>(64, 0.75f, true) {
+    override fun removeEldestEntry(e: MutableMap.MutableEntry<String, Pair<Bitmap, Float>>) = size > 400
+}
+
+private fun relaisMarkerBitmap(px: Int, label: String, color: Int): Pair<Bitmap, Float> =
+    relaisCache.getOrPut("$px|$color|$label") {
+        val p = Paint(Paint.ANTI_ALIAS_FLAG)
+        p.textSize = px * 0.42f
+        p.textAlign = Paint.Align.CENTER
+        val padX = p.textSize * 0.4f
+        val boxW = p.measureText(label) + 2 * padX
+        val boxH = p.textSize * 1.35f
+        val gap = px * 0.08f
+        val w = maxOf(px.toFloat(), boxW).toInt()
+        val h = (px + gap + boxH).toInt() + 1
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val c = Canvas(out)
+        val cx = w / 2f
+        val top = px * 0.30f; val foot = px - 1f
+        val half = px * 0.26f                       // demi-largeur du pied
+        val dark = 0xFF0E1626.toInt()
+        fun x(t: Float, side: Int) = cx + side * half * t          // t : 0 en tête, 1 au pied
+        fun y(t: Float) = top + (foot - top) * t
+        // deux passes : un contour sombre épais, puis le trait de couleur
+        for (pass in 0..1) {
+            p.style = Paint.Style.STROKE
+            p.strokeCap = Paint.Cap.ROUND
+            p.strokeWidth = if (pass == 0) px * 0.17f else px * 0.075f
+            p.color = if (pass == 0) dark else color
+            c.drawLine(cx, top, x(1f, -1), foot, p)                // montants
+            c.drawLine(cx, top, x(1f, 1), foot, p)
+            for (t in floatArrayOf(0.4f, 0.7f)) c.drawLine(x(t, -1), y(t), x(t, 1), y(t), p)   // traverses
+            c.drawLine(x(0.4f, -1), y(0.4f), x(0.7f, 1), y(0.7f), p)                           // croisillons
+            c.drawLine(x(0.4f, 1), y(0.4f), x(0.7f, -1), y(0.7f), p)
+            c.drawLine(x(0.7f, -1), y(0.7f), x(1f, 1), foot, p)
+            c.drawLine(x(0.7f, 1), y(0.7f), x(1f, -1), foot, p)
+            c.drawLine(cx, top, cx, px * 0.12f, p)                 // antenne
+            // ondes de part et d'autre de la tête, d'un trait plus fin que le treillis
+            p.strokeWidth = if (pass == 0) px * 0.11f else px * 0.05f
+            for ((r, sweep) in listOf(px * 0.22f to 64f, px * 0.36f to 56f)) {
+                val box = android.graphics.RectF(cx - r, px * 0.16f - r, cx + r, px * 0.16f + r)
+                c.drawArc(box, -sweep / 2f, sweep, false, p)
+                c.drawArc(box, 180f - sweep / 2f, sweep, false, p)
+            }
+        }
+        p.style = Paint.Style.FILL
+        val boxTop = px + gap
+        val bx = (w - boxW) / 2f
+        p.color = 0xD90E1626.toInt()
+        c.drawRoundRect(bx, boxTop, bx + boxW, boxTop + boxH, boxH * 0.28f, boxH * 0.28f, p)
+        val fm = p.fontMetrics
+        p.color = color
+        c.drawText(label, w / 2f, boxTop + boxH / 2f - (fm.ascent + fm.descent) / 2f, p)
+        out to foot / h
+    }
+
+/** Le point de notre position : un disque bleu cerclé de blanc. */
+private var meDot: Bitmap? = null
+private fun meBitmap(px: Int): Bitmap = meDot?.takeIf { it.width == px } ?: Bitmap.createBitmap(
+    px, px, Bitmap.Config.ARGB_8888).also { b ->
+    val c = Canvas(b); val p = Paint(Paint.ANTI_ALIAS_FLAG); val r = px / 2f
+    p.color = 0x402F7BFF; c.drawCircle(r, r, r, p)
+    p.color = 0xFFFFFFFF.toInt(); c.drawCircle(r, r, r * 0.55f, p)
+    p.color = 0xFF2F7BFF.toInt(); c.drawCircle(r, r, r * 0.42f, p)
+    meDot = b
+}
+
 /**
  * Onglet Carte : toutes les stations APRS entendues par le poste, poussées
  * par Bluetooth, et les stations FT8 de l'écran HF du RT-950 au centre de
@@ -223,6 +292,43 @@ fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
     var showFt8 by remember { mutableStateOf(true) }
     var centered by remember { mutableStateOf(false) }
     var mapRef by remember { mutableStateOf<MapView?>(null) }
+
+    // Relais, au choix (le bouton passe de l'un à l'autre) :
+    //  1 = ceux dont le poste a le canal (le relais est retrouvé dans la
+    //      liste par les fréquences et le nom du canal) ;
+    //  2 = ceux que le volet Relais propose (son rayon, ses bandes), ou à
+    //      50 km du téléphone si ce volet n'a pas encore servi.
+    var relaisMode by androidx.compose.runtime.saveable.rememberSaveable {
+        androidx.compose.runtime.mutableIntStateOf(0) }
+    var selectedRelais by remember { mutableStateOf<Int?>(null) }
+    val rel by model.relais.ui.collectAsStateWithLifecycle()
+    val fix by PhonePosition.fix.collectAsStateWithLifecycle()
+    val proposed by model.proposed.collectAsStateWithLifecycle()
+    androidx.compose.runtime.LaunchedEffect(relaisMode) { if (relaisMode != 0) model.relais.load() }
+    val relais: List<Pair<fr.f4dvk.rd55sstv.relais.Repeater, fr.f4dvk.rd55sstv.link.MemChannel?>> =
+        remember(relaisMode, rel.version, ui.channels.items, proposed,
+                 fix?.let { (it.lat * 10).toInt() to (it.lon * 10).toInt() }) {
+            val all = model.relais.all
+            val R = fr.f4dvk.rd55sstv.relais.Relais
+            val mine = ui.channels.items.values.sortedBy { it.pos }
+            when (relaisMode) {
+                // la position gardée par le poste avec le canal d'abord ; sinon le
+                // relais retrouvé dans la liste par les fréquences et le nom
+                1 -> mine.mapNotNull { c ->
+                    val m = R.match(c, all, fix?.lat, fix?.lon)
+                    if (c.hasPlace && !c.isAprs) fr.f4dvk.rd55sstv.relais.Repeater(
+                        id = 1_000_000_000 + c.pos, call = c.name.ifEmpty { "canal ${c.pos + 1}" },
+                        lat = c.lat!!, lon = c.lon!!, rxHz = c.rxHz, offsetHz = c.txHz - c.rxHz,
+                        mode = if (c.am) "AM" else "FM", toneDHz = 0, city = m?.city ?: "",
+                        operational = true) to c
+                    else m?.let { it to c }
+                }.distinctBy { it.first.id }
+                2 -> (proposed.ifEmpty {
+                        fix?.let { p -> R.near(all, p.lat, p.lon, 50, setOf(0, 1)).map { it.r } } ?: emptyList()
+                    }).map { r -> r to mine.firstOrNull { c -> !c.isAprs && c.rxHz == r.rxHz && c.txHz == r.txHz } }
+                else -> emptyList()
+            }
+        }
 
     Box(Modifier.fillMaxSize()) {
         AndroidView(
@@ -248,8 +354,35 @@ fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
                     m.setAnchor(Marker.ANCHOR_CENTER, anchorV)
                     m.icon = BitmapDrawable(map.resources, bmp)
                     m.title = call
-                    m.setOnMarkerClickListener { _, _ -> selected = call; selectedFt8 = null; true }
+                    m.setOnMarkerClickListener { _, _ -> selected = call; selectedFt8 = null; selectedRelais = null; true }
                     map.overlays.add(m)
+                }
+                // notre position (celle du téléphone, si sa lecture est en marche)
+                fix?.let { p ->
+                    val m = Marker(map)
+                    m.position = GeoPoint(p.lat, p.lon)
+                    val px = (26f * map.resources.displayMetrics.density).toInt()
+                    m.setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                    m.icon = BitmapDrawable(map.resources, meBitmap(px))
+                    m.title = "Ma position"
+                    m.setOnMarkerClickListener { _, _ -> true }
+                    map.overlays.add(0, m)
+                }
+                // relais : sous tout le reste ; ceux que le poste a déjà en vert
+                if (relaisMode != 0) {
+                    val px = (26f * map.resources.displayMetrics.density).toInt().coerceIn(26, 80)
+                    for ((r, c) in relais) {
+                        val m = Marker(map)
+                        m.position = GeoPoint(r.lat, r.lon)
+                        val (bmp, anchorV) = relaisMarkerBitmap(px, c?.name?.ifEmpty { null } ?: r.call,
+                            if (c != null) 0xFF5BD68A.toInt() else 0xFF4FC3F7.toInt())
+                        m.setAnchor(Marker.ANCHOR_CENTER, anchorV)
+                        m.icon = BitmapDrawable(map.resources, bmp)
+                        m.title = r.call
+                        m.setOnMarkerClickListener { _, _ ->
+                            selectedRelais = r.id; selected = null; selectedFt8 = null; true }
+                        map.overlays.add(0, m)
+                    }
                 }
                 // stations FT8 : sous les stations APRS (ajoutées avant elles)
                 if (showFt8) {
@@ -261,14 +394,19 @@ fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
                         m.setAnchor(Marker.ANCHOR_CENTER, anchorV)
                         m.icon = BitmapDrawable(map.resources, bmp)
                         m.title = call
-                        m.setOnMarkerClickListener { _, _ -> selectedFt8 = call; selected = null; true }
+                        m.setOnMarkerClickListener { _, _ -> selectedFt8 = call; selected = null; selectedRelais = null; true }
                         map.overlays.add(0, m)
                     }
                 }
                 if (!centered) {
                     val s = ui.stations.values.filter { it.hasPos }.maxByOrNull { it.at }
                     val f = ui.spots.values.maxByOrNull { it.at }
-                    if (s != null) {
+                    val me = fix
+                    if (relaisMode != 0 && me != null) {
+                        // on regarde les relais : la carte part de chez nous
+                        centered = true
+                        map.controller.setCenter(GeoPoint(me.lat, me.lon))
+                    } else if (s != null) {
                         centered = true
                         map.controller.setCenter(GeoPoint(s.lat, s.lon))
                     } else if (f != null && showFt8) {
@@ -285,13 +423,42 @@ fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
             onDispose { mapRef?.onDetach() }
         }
 
-        if (ui.stations.isEmpty() && ui.spots.isEmpty())
+        // les relais : masqués → ceux du poste → ceux proposés
+        Text(when {
+                relaisMode == 0 -> "◇ Relais"
+                rel.count == 0 -> "◆ Relais : liste à télécharger (volet Relais)"
+                relaisMode == 1 && ui.channels.count < 0 -> "◆ Relais du poste : poste non connecté"
+                relaisMode == 1 -> "◆ Relais du poste ${relais.size}"
+                proposed.isEmpty() && fix == null -> "◆ Relais proposés : ouvrez le volet Relais"
+                else -> "◆ Relais proposés ${relais.size}"
+            },
+            color = when (relaisMode) { 0 -> Dim; 1 -> Color(0xFF5BD68A); else -> Color(0xFF4FC3F7) },
+            fontSize = 13.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.align(Alignment.TopStart).padding(10.dp)
+                .clip(RoundedCornerShape(8.dp)).background(Panel)
+                .clickable { relaisMode = (relaisMode + 1) % 3; selectedRelais = null }
+                .padding(horizontal = 10.dp, vertical = 6.dp))
+
+        val startPos = rememberPositionStarter(model)
+        val posOn by model.posRead.collectAsStateWithLifecycle()
+        Text(if (fix != null) "◎ Moi" else if (posOn) "◎ position…" else "◎ Ma position",
+            color = if (fix != null) Color(0xFF6EA8FF) else Dim, fontSize = 13.sp, fontWeight = FontWeight.Bold,
+            modifier = Modifier.align(Alignment.TopStart).padding(start = 10.dp, top = 52.dp)
+                .clip(RoundedCornerShape(8.dp)).background(Panel)
+                .clickable {
+                    val p = fix
+                    if (p != null) mapRef?.controller?.animateTo(GeoPoint(p.lat, p.lon))
+                    else if (!posOn) startPos()
+                }
+                .padding(horizontal = 10.dp, vertical = 6.dp))
+
+        if (ui.stations.isEmpty() && ui.spots.isEmpty() && relaisMode == 0)
             Text(
                 "Aucune station pour l'instant : les trames à position entendues " +
                     "par le poste arrivent ici quand la liaison est établie, et les " +
                     "locators FT8 de son écran HF.",
                 color = Color.White, fontSize = 13.sp,
-                modifier = Modifier.align(Alignment.TopCenter).padding(16.dp)
+                modifier = Modifier.align(Alignment.TopCenter).padding(start = 16.dp, end = 16.dp, top = 98.dp)
                     .clip(RoundedCornerShape(8.dp)).background(Panel).padding(10.dp))
 
         // les stations FT8 se montrent ou se cachent
@@ -312,6 +479,32 @@ fun MapScreen(model: MainViewModel, onMessageTo: (String) -> Unit) {
         val f = selectedFt8?.let { ui.spots[it] }
         if (f != null)
             Ft8Fiche(f, Modifier.align(Alignment.BottomCenter), onClose = { selectedFt8 = null })
+        relais.firstOrNull { it.first.id == selectedRelais }?.let { (r, c) ->
+            Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().padding(10.dp)
+                    .clip(RoundedCornerShape(10.dp)).background(Panel)
+                    .clickable { selectedRelais = null }.padding(12.dp)) {
+                Text(r.call + (c?.let { "   canal ${it.pos + 1} du poste" } ?: ""), color = Color.White,
+                    fontSize = 17.sp, fontWeight = FontWeight.Bold)
+                val rx = c?.rxHz ?: r.rxHz; val tx = c?.txHz ?: r.txHz
+                val tone = c?.let { ch -> ch.txTone.takeIf { it >= 0 }?.let {
+                        fr.f4dvk.rd55sstv.link.MemChannel.CTCSS[it] } ?: 0 } ?: r.toneDHz
+                Text("%.4f MHz  %+.1f  %s".format(java.util.Locale.US, rx / 1e6, (tx - rx) / 1e6, r.mode) +
+                    (if (tone > 0) "  CTCSS %.1f".format(java.util.Locale.US, tone / 10.0) else ""),
+                    color = Color(0xFF4FC3F7), fontSize = 14.sp)
+                Text(fr.f4dvk.rd55sstv.relais.Relais.locator(r.lat, r.lon) + "  " + r.city +
+                    (fix?.let { p ->
+                        val (km, az) = fr.f4dvk.rd55sstv.relais.Relais.distance(p.lat, p.lon, r.lat, r.lon)
+                        "" } ?: ""),
+                    color = Dim, fontSize = 13.sp)
+                // la distance depuis notre position, bien visible
+                Text(fix?.let { p ->
+                        val (km, az) = fr.f4dvk.rd55sstv.relais.Relais.distance(p.lat, p.lon, r.lat, r.lon)
+                        "À %.1f km de vous, azimut %d°".format(km, az)
+                    } ?: "Distance : activez « Ma position ».",
+                    color = if (fix != null) Color(0xFFFFB340) else Dim, fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold)
+            }
+        }
     }
 }
 

@@ -21,6 +21,28 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 
+/** Le poste qu'on cherche, quand plusieurs sont allumés. */
+enum class RadioChoice(val label: String) {
+    ANY("Premier poste trouvé"),
+    RD55("RD-55 Pro"),
+    RT950("RT-950 Pro"),
+    MINI("UV-5R Mini / autre");
+
+    companion object {
+        /**
+         * Le poste derrière une annonce Bluetooth, d'après son nom : le module
+         * du RD-55 s'appelle « WX_UART2BLE », celui du RT-950 « walkie-talkie » ;
+         * l'UV-5R Mini annonce le service de la liaison sous son propre nom.
+         */
+        fun of(name: String?, raw: String): RadioChoice = when {
+            name == BleTransport.NAME || raw.contains(BleTransport.NAME) -> RD55
+            name.equals(BleTransport.NAME_RT950, ignoreCase = true) ||
+                raw.contains(BleTransport.NAME_RT950, ignoreCase = true) -> RT950
+            else -> MINI
+        }
+    }
+}
+
 /**
  * Liaison Bluetooth basse consommation avec le module du RD-55 Pro : un pont
  * serie (« WX_UART2BLE »), service FFE0, caracteristique FFE1 : ce qu'on y
@@ -32,6 +54,7 @@ import java.util.UUID
 class BleTransport(private val context: Context) : Transport {
     companion object {
         const val NAME = "WX_UART2BLE"
+        const val NAME_RT950 = "walkie-talkie"
         val SERVICE: UUID = UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb")
         val DATA: UUID = UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
@@ -75,12 +98,20 @@ class BleTransport(private val context: Context) : Transport {
         return !androidx.core.location.LocationManagerCompat.isLocationEnabled(lm)
     }
 
-    /** Cherche le poste ; null s'il n'est pas vu dans le temps donne. */
-    suspend fun find(timeoutMs: Long = 15_000): BluetoothDevice? {
+    /** Postes vus par la derniere recherche qui n'etaient pas le modele demande. */
+    var others = 0
+        private set
+
+    /**
+     * Cherche le poste ; null s'il n'est pas vu dans le temps donne. Avec
+     * [want], seul un poste de ce modele est pris (les autres sont comptes).
+     */
+    suspend fun find(timeoutMs: Long = 15_000, want: RadioChoice = RadioChoice.ANY): BluetoothDevice? {
         val scanner = adapter?.bluetoothLeScanner ?: return null
         val found = CompletableDeferred<BluetoothDevice>()
         val addresses = HashSet<String>()
-        seen = 0; scanError = 0
+        val skipped = HashSet<String>()
+        seen = 0; scanError = 0; others = 0
         val cb = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult) {
                 synchronized(addresses) { addresses.add(result.device.address); seen = addresses.size }
@@ -89,8 +120,12 @@ class BleTransport(private val context: Context) : Transport {
                 // par son nom (le module le repete dans ses donnees constructeur),
                 // ou par son service
                 val raw = result.scanRecord?.bytes?.let { String(it, Charsets.ISO_8859_1) } ?: ""
-                if (name == NAME || raw.contains(NAME) || uuids.contains(ParcelUuid(SERVICE)))
-                    found.complete(result.device)
+                if (name == NAME || raw.contains(NAME) || name.equals(NAME_RT950, ignoreCase = true) ||
+                    uuids.contains(ParcelUuid(SERVICE))) {
+                    if (want == RadioChoice.ANY || RadioChoice.of(name, raw) == want)
+                        found.complete(result.device)
+                    else synchronized(addresses) { skipped.add(result.device.address); others = skipped.size }
+                }
             }
             override fun onScanFailed(errorCode: Int) { scanError = errorCode }
         }

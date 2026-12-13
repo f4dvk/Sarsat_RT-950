@@ -79,6 +79,64 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Le modèle de poste à connecter, quand plusieurs sont allumés. */
+    private val _choice = MutableStateFlow(
+        fr.f4dvk.rd55sstv.link.RadioChoice.entries.getOrElse(prefs.getInt("choice", 0)) {
+            fr.f4dvk.rd55sstv.link.RadioChoice.ANY })
+    val choice: StateFlow<fr.f4dvk.rd55sstv.link.RadioChoice> = _choice
+
+    fun setChoice(c: fr.f4dvk.rd55sstv.link.RadioChoice) {
+        _choice.value = c
+        messages.choice = c
+        prefs.edit().putInt("choice", c.ordinal).apply()
+    }
+
+    /** La liste des relais (onglet Relais). */
+    val relais = fr.f4dvk.rd55sstv.relais.RelaisRepo(app)
+
+    /** Les relais que le volet Relais propose en ce moment (rayon, bandes) : la carte peut les montrer. */
+    val proposed = MutableStateFlow<List<fr.f4dvk.rd55sstv.relais.Repeater>>(emptyList())
+
+    /* Position du téléphone : lue si l'utilisateur l'a demandée, et donnée
+     * au poste connecté s'il l'a demandé aussi (postes sans GPS). */
+    private val _posRead = MutableStateFlow(prefs.getBoolean("posRead", false))
+    val posRead: StateFlow<Boolean> = _posRead
+    private val _posSend = MutableStateFlow(prefs.getBoolean("posSend", false))
+    val posSend: StateFlow<Boolean> = _posSend
+
+    /** Lance ou arrête la lecture ; l'autorisation est demandée par l'écran avant. */
+    fun setPosRead(on: Boolean) {
+        val app = getApplication<Application>()
+        val ok = if (on) PhonePosition.start(app) else { PhonePosition.stop(); false }
+        _posRead.value = ok
+        prefs.edit().putBoolean("posRead", ok).apply()
+        // le service de la liaison garde la position écran éteint : il doit
+        // être relancé pour en prendre le droit
+        if (ok && messages.active) runCatching { fr.f4dvk.rd55sstv.link.LinkService.start(app) }
+    }
+
+    fun setPosSend(on: Boolean) {
+        _posSend.value = on
+        prefs.edit().putBoolean("posSend", on).apply()
+    }
+
+    init {
+        messages.choice = _choice.value
+        if (_posRead.value) _posRead.value = PhonePosition.start(app)
+        viewModelScope.launch {
+            while (true) {
+                val f = PhonePosition.fix.value
+                // une position vieille de plus de 5 minutes n'est plus donnée au poste
+                messages.setPosition(
+                    if (_posRead.value && _posSend.value && f != null &&
+                        System.currentTimeMillis() - f.at < 5 * 60_000L)
+                        Proto.position(f.lat, f.lon, f.altM, f.speedKmh, f.course, f.accuracyM)
+                    else null)
+                kotlinx.coroutines.delay(2_000)
+            }
+        }
+    }
+
     /** Destinataire demandé par la carte (bouton Message d'une station). */
     val prefillTo = MutableStateFlow("")
 
@@ -346,7 +404,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 show(Step.Searching)
                 if (link.locationNeeded)
                     throw TransferException("Activez la position du téléphone : sur cette version d'Android, la recherche Bluetooth ne voit rien sans elle.")
-                val device = link.find() ?: throw TransferException(when {
+                val device = link.find(want = messages.choice) ?: throw TransferException(when {
                     link.scanError != 0 ->
                         "La recherche Bluetooth a échoué (code ${link.scanError}). Coupez puis rallumez le Bluetooth du téléphone."
                     link.seen == 0 ->

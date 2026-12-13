@@ -54,7 +54,18 @@ class LinkService : Service() {
                 NotificationManager.IMPORTANCE_LOW).apply {
                 description = "Liaison Bluetooth permanente avec le poste (RD-55 ou RT-950)"
             })
-        startForeground(1, note("liaison avec le poste…"))
+        // écran éteint, la position du téléphone ne continue d'être lue que si
+        // le service en a le type, qu'Android refuse sans l'autorisation
+        if (Build.VERSION.SDK_INT >= 29) {
+            var type = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (fr.f4dvk.rd55sstv.PhonePosition.allowed(this) && fr.f4dvk.rd55sstv.PhonePosition.on.value)
+                type = type or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            runCatching { startForeground(1, note("liaison avec le poste…"), type) }
+                .onFailure {
+                    startForeground(1, note("liaison avec le poste…"),
+                        android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
+                }
+        } else startForeground(1, note("liaison avec le poste…"))
 
         // la notification suit l'état de la liaison (pas chaque POLL : seul
         // un texte différent la refait)

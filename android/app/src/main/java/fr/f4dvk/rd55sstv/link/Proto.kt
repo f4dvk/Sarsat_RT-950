@@ -49,6 +49,24 @@ object Proto {
     const val CHDEL = 0x23     // supprimer un canal
     const val TIMESET = 0x24   // RT-950 : l'heure du téléphone (UTC), pour les satellites
     const val HFREAD = 0x25    // RT-950 : récepteur HF, messages FT8 et texte CW / RTTY
+    const val POSSET = 0x26    // la position du téléphone, pour les postes sans GPS (16 octets)
+
+    /**
+     * POSSET : latitude et longitude en millionièmes de degré (signées),
+     * altitude en mètres (signée, 0x7FFF inconnue), vitesse en dixièmes de
+     * km/h, route en degrés (0xFFFF inconnue), précision en mètres.
+     */
+    fun position(lat: Double, lon: Double, altM: Int?, speedKmh: Double?, course: Int?, accuracyM: Int): ByteArray {
+        val b = ByteArray(16)
+        fun w(at: Int, v: Int, n: Int) { for (i in 0 until n) b[at + i] = (v shr (8 * i)).toByte() }
+        w(0, Math.round(lat * 1e6).toInt(), 4)
+        w(4, Math.round(lon * 1e6).toInt(), 4)
+        w(8, altM?.coerceIn(-1000, 30000) ?: 0x7FFF, 2)
+        w(10, ((speedKmh ?: 0.0) * 10).toInt().coerceIn(0, 0xFFFF), 2)
+        w(12, course?.let { ((it % 360) + 360) % 360 } ?: 0xFFFF, 2)
+        w(14, accuracyM.coerceIn(0, 0xFFFF), 2)
+        return b
+    }
 
     const val FORMAT_LOGO = 0
     const val FORMAT_JPEG = 1

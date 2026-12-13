@@ -14,6 +14,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.material.icons.filled.Menu
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -92,19 +94,17 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@Composable
-private fun TabLabel(t: String) = Text(t, fontSize = 13.sp, maxLines = 1,
-    softWrap = false, overflow = androidx.compose.ui.text.style.TextOverflow.Visible)
-
-/** Les onglets dans l'ordre de la rangée : numéro (celui de `tab`), titre. */
+/** Les volets dans l'ordre du menu : numéro (celui de `tab`), titre. */
 private val AllTabs = listOf(
-    9 to "Écran", 10 to "Canaux", 11 to "Satellites", 0 to "Photo", 1 to "Messages",
-    2 to "ADRASEC", 3 to "Carte", 4 to "Stations", 5 to "Trafic", 6 to "Journal",
-    7 to "Décodage", 8 to "RX SSTV", 12 to "HF")
+    9 to "Écran", 10 to "Canaux", 13 to "Relais", 11 to "Satellites", 12 to "HF", 0 to "Photo",
+    8 to "RX SSTV", 1 to "Messages", 2 to "ADRASEC", 3 to "Carte", 4 to "Stations", 5 to "Trafic",
+    7 to "Décodage", 14 to "Position", 6 to "Journal")
 
-/** Les onglets des fonctions que seul le RT-950 a (le RD-55 ne connaît ni
- *  les canaux par Bluetooth, ni les satellites, ni le récepteur HF). */
-private val Rt950Tabs = setOf(10, 11, 12)
+/** Les volets des fonctions que seul le RT-950 a (satellites, récepteur HF). */
+private val Rt950Tabs = setOf(11, 12)
+/** Le volet Canaux : seulement quand le poste connecté donne ses canaux par
+ *  la liaison (RT-950, UV-5R Mini, RD-55 à partir du firmware du locator). */
+private const val ChannelsTab = 10
 
 /** Les volets de l'appli, sous le bandeau (poste, fréquence, connexion). */
 @Composable
@@ -135,10 +135,38 @@ private fun Tabs(model: MainViewModel) {
         // bandeau : titre + bouton de connexion, hors des onglets
         Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically) {
-            // le nom du poste connecté (son état l'annonce), celui de l'appli sinon
-            Text(if (linkUi.status.at != 0L) linkUi.status.modelName
-                 else androidx.compose.ui.res.stringResource(R.string.app_name),
-                fontSize = 18.sp, fontWeight = FontWeight.Bold, color = Color.White)
+            // le menu des volets, en haut à gauche : le bouton montre le volet ouvert
+            val rt950 = linkUi.status.isRt950
+            val hasChannels = linkUi.channels.count >= 0
+            val shown = AllTabs.filter { (id, _) ->
+                (rt950 || id !in Rt950Tabs) && (hasChannels || id != ChannelsTab) }
+            var menu by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+            Box {
+                Row(Modifier.clip(RoundedCornerShape(8.dp)).background(Panel)
+                        .clickable { menu = true }.padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Filled.Menu,
+                        "Menu", tint = Color.White)
+                    Spacer(Modifier.width(8.dp))
+                    Column {
+                        Text(AllTabs.firstOrNull { it.first == tab }?.second ?: "", fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
+                        // le nom du poste connecté (son état l'annonce), celui de l'appli sinon
+                        Text(if (linkUi.status.at != 0L) linkUi.status.modelName
+                             else androidx.compose.ui.res.stringResource(R.string.app_name),
+                            fontSize = 11.sp, color = Color(0xFF7F8FA6), maxLines = 1)
+                    }
+                }
+                androidx.compose.material3.DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    shown.forEach { (id, label) ->
+                        androidx.compose.material3.DropdownMenuItem(
+                            text = { Text(label, fontSize = 16.sp,
+                                fontWeight = if (id == tab) FontWeight.Bold else FontWeight.Normal,
+                                color = if (id == tab) Orange else Color.White) },
+                            onClick = { menu = false; tab = id })
+                    }
+                }
+            }
             Spacer(Modifier.weight(1f))
             val connected = linkUi.link == fr.f4dvk.rd55sstv.link.LinkState.Connected
             // fréquence + RSSI du poste, rafraîchis par les réponses de POLL ;
@@ -150,18 +178,35 @@ private fun Tabs(model: MainViewModel) {
             Spacer(Modifier.width(10.dp))
             val busyLink = linkUi.link is fr.f4dvk.rd55sstv.link.LinkState.Searching ||
                 linkUi.link is fr.f4dvk.rd55sstv.link.LinkState.Lost
+            // Connexion : d'abord le choix du poste, pour en viser un quand
+            // plusieurs sont allumés
+            val choice by model.choice.collectAsStateWithLifecycle()
+            var pickRadio by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
+            Box {
+            androidx.compose.material3.DropdownMenu(expanded = pickRadio, onDismissRequest = { pickRadio = false }) {
+                Text("Quel poste connecter ?", color = Color(0xFF7F8FA6), fontSize = 12.sp,
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
+                fr.f4dvk.rd55sstv.link.RadioChoice.entries.forEach { c ->
+                    androidx.compose.material3.DropdownMenuItem(
+                        text = { Text((if (c == choice) "✓ " else "    ") + c.label, fontSize = 16.sp,
+                            color = if (c == choice) Orange else Color.White) },
+                        onClick = {
+                            pickRadio = false
+                            model.setChoice(c)
+                            pending = {
+                                fr.f4dvk.rd55sstv.link.LinkService.start(context)
+                                model.messages.start()
+                            }
+                            askMsg.launch(wanted)
+                        })
+                }
+            }
             Button(
                 onClick = {
                     if (model.messages.active) {
                         model.messages.stop()
                         fr.f4dvk.rd55sstv.link.LinkService.stop(context)
-                    } else {
-                        pending = {
-                            fr.f4dvk.rd55sstv.link.LinkService.start(context)
-                            model.messages.start()
-                        }
-                        askMsg.launch(wanted)
-                    }
+                    } else pickRadio = true
                 },
                 colors = ButtonDefaults.buttonColors(
                     containerColor = when {
@@ -176,23 +221,12 @@ private fun Tabs(model: MainViewModel) {
                     else -> "Connexion"
                 }, fontWeight = FontWeight.Bold)
             }
-        }
-        // Canaux (10), Satellites (11) et HF (12) n'existent que sur le RT-950 :
-        // onglets montrés seulement quand un RT-950 a répondu sur la liaison
-        // (gardés pendant une coupure passagère, retirés quand on la coupe)
-        val rt950 = linkUi.status.isRt950
-        val shown = AllTabs.filter { rt950 || it.first !in Rt950Tabs }
-        androidx.compose.runtime.LaunchedEffect(rt950) {
-            if (!rt950 && tab in Rt950Tabs) tab = 9
-        }
-        androidx.compose.material3.ScrollableTabRow(
-            selectedTabIndex = shown.indexOfFirst { it.first == tab }.coerceAtLeast(0),
-            containerColor = Navy, edgePadding = 0.dp) {
-            shown.forEach { (id, label) ->
-                androidx.compose.material3.Tab(selected = tab == id, onClick = { tab = id },
-                    text = { TabLabel(label) })
             }
         }
+        // un volet qui n'existe pas sur le poste connecté laisse la place à l'écran
+        val rt950 = linkUi.status.isRt950
+        val gone = (!rt950 && tab in Rt950Tabs) || (tab == ChannelsTab && linkUi.channels.count < 0)
+        androidx.compose.runtime.LaunchedEffect(gone) { if (gone) tab = 9 }
         // clipToBounds : la carte (vue Android) ne doit jamais peindre
         // par-dessus les onglets
         Box(Modifier.weight(1f).clipToBounds()) {
@@ -200,7 +234,7 @@ private fun Tabs(model: MainViewModel) {
                 model.prefillTo.value = call
                 tab = 1
             }
-            when (if (!rt950 && tab in Rt950Tabs) 9 else tab) {
+            when (if (gone) 9 else tab) {
                 0 -> Screen(model)
                 1 -> MessagesScreen(model)
                 2 -> AdrasecScreen(model)
@@ -213,6 +247,8 @@ private fun Tabs(model: MainViewModel) {
                 10 -> ChannelsScreen(model)
                 11 -> SatellitesScreen(model)
                 12 -> HfScreen(model)
+                13 -> RelaisScreen(model)
+                14 -> PositionScreen(model)
                 else -> SstvRxScreen(model)
             }
         }
