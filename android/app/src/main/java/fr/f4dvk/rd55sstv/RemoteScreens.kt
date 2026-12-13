@@ -87,7 +87,8 @@ fun StatusStrip(status: RadioStatus, connected: Boolean,
     Row(verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         Column(horizontalAlignment = Alignment.End) {
-            // même écriture que l'écran du poste : 144.800 MHz (point, kHz sur
+            // même écriture que l'écran du poste, sans l'unité (elle rognait le
+            // niveau en dBm sur un téléphone étroit) : 144.800 (point, kHz sur
             // trois chiffres, les centièmes de kHz seulement s'ils existent) ;
             // un appui ouvre le pavé numérique pour retuner le poste
             val mhz = status.freqHz / 1_000_000
@@ -95,9 +96,9 @@ fun StatusStrip(status: RadioStatus, connected: Boolean,
             val hz = status.freqHz % 1_000
             Text(
                 when {
-                    status.at == 0L -> "---.--- MHz"
-                    hz == 0L -> "%d.%03d MHz".format(mhz, khz)
-                    else -> "%d.%03d%02d MHz".format(mhz, khz, hz / 10)
+                    status.at == 0L -> "---.---"
+                    hz == 0L -> "%d.%03d".format(mhz, khz)
+                    else -> "%d.%03d%02d".format(mhz, khz, hz / 10)
                 },
                 color = fg, fontSize = 15.sp, fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false,

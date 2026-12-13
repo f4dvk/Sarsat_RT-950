@@ -46,4 +46,10 @@ class ProtoTest {
         val r = p.feed(a)
         assertEquals(1, r.size); assertEquals(Proto.END or 0x80, r[0].type)
     }
+
+    /** L'accusé de la position (POSSET, le dernier type) n'était pas reconnu : 1.2.0 à 1.2.3. */
+    @Test fun positionAckParsed() {
+        val r = ReplyParser().feed(Proto.frame(Proto.POSSET or 0x80, 2, byteArrayOf(0)))
+        assertEquals(1, r.size); assertEquals(Proto.POSSET or 0x80, r[0].type)
+    }
 }

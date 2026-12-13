@@ -193,7 +193,7 @@ class ReplyParser {
             // un octet de type hors protocole = pas un début de trame : on se
             // resynchronise tout de suite au lieu d'attendre une longueur fantôme
             val t = buf[i + 1].toInt() and 0x7F
-            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.HFREAD) { i++; continue }
+            if (t !in Proto.HELLO..Proto.ABORT && t !in Proto.MSGSTATE..Proto.POSSET) { i++; continue }
             val n = buf[i + 3].toInt() and 0xFF
             if (n > 168) { i++; continue }              // IMGREAD 161, DECRX ≤ 160
             if (buf.size - i < n + 6) break
