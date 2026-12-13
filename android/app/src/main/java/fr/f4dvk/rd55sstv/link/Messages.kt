@@ -389,7 +389,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     want != RadioChoice.ANY -> "${want.label} introuvable : son Bluetooth est-il allumé ?"
                     else -> "poste introuvable : Service → BT → ON ?"
                 })
-                t.connect(dev)
+                t.connect(dev) { t.find(timeoutMs = 6_000, want = want) }
                 link = t
                 // chunk 202 = MTU négocié à 247 ; chunk 20 = repli MTU 23,
                 // l'envoi d'image est alors ~10x plus lent (diagnostic)

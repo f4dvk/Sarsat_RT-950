@@ -206,19 +206,24 @@ class BleTransport(private val context: Context) : Transport {
      * [TransferException] avec l'etape qui a manque. Les telephones ratent
      * souvent la premiere connexion (code 133) : trois essais.
      */
-    suspend fun connect(device: BluetoothDevice) {
+    suspend fun connect(first: BluetoothDevice, again: (suspend () -> BluetoothDevice?)? = null) {
         var g: BluetoothGatt? = null
         var why = ""
+        var device = first
         for (attempt in 1..3) {
             events = Channel(Channel.UNLIMITED)
             g = device.connectGatt(context, false, callback, BluetoothDevice.TRANSPORT_LE)
             gatt = g
-            val r = await("lie", 8_000)
+            val r = await("lie", 6_000)
             if (r != null && r != -1) break
             why = if (r == null) "pas de réponse" else "code $lastDrop"
             runCatching { g?.disconnect() }; runCatching { g?.close() }
             g = null; gatt = null
             delay(700)
+            // un poste qui vient de redémarrer peut s'annoncer sous une autre
+            // adresse (UV-5R Mini) : on le recherche au lieu d'insister sur
+            // l'ancienne (45 s pour revenir, 1.2.4)
+            if (attempt < 3 && again != null) device = again() ?: device
         }
         val link = g ?: throw TransferException("Connexion Bluetooth au poste impossible ($why).")
         fun fail(step: String, r: Int?): Nothing {
