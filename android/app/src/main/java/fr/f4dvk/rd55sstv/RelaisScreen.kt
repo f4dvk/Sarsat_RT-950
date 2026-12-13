@@ -183,7 +183,7 @@ fun RelaisScreen(model: MainViewModel) {
                 else -> "Pas de position : activez-la, ou donnez un locator."
             }, color = if (center != null) RlAmber else RlDim, fontSize = 13.sp, modifier = Modifier.weight(1f))
             if (!posOn) OutlinedButton(onClick = startPos) { Text("Ma position") }
-            OutlinedTextField(value = grid, onValueChange = { v -> grid = v.filter { it.isLetterOrDigit() }.take(6) },
+            OutlinedTextField(value = grid, onValueChange = { v -> grid = v.filter { it.isLetterOrDigit() }.take(6).uppercase() },
                 label = { Text("Locator") }, singleLine = true, isError = grid.isNotEmpty() && typed == null,
                 modifier = Modifier.width(110.dp))
         }

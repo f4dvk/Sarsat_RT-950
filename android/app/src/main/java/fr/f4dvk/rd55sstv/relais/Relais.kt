@@ -348,13 +348,13 @@ object Relais {
     fun known(r: Repeater, channels: Collection<MemChannel>): Boolean =
         channels.any { !it.isAprs && it.rxHz == r.rxHz && it.txHz == r.txHz }
 
-    /** Locator à 6 caractères d'une position. */
+    /** Locator à 6 caractères d'une position, tout en majuscules (comme sur les postes). */
     fun locator(lat: Double, lon: Double): String {
         val lo = (lon + 180.0).coerceIn(0.0, 359.9999); val la = (lat + 90.0).coerceIn(0.0, 179.9999)
         return buildString {
             append('A' + (lo / 20).toInt()); append('A' + (la / 10).toInt())
             append('0' + ((lo % 20) / 2).toInt()); append('0' + (la % 10).toInt())
-            append('a' + ((lo % 2) * 12).toInt()); append('a' + ((la % 1) * 24).toInt())
+            append('A' + ((lo % 2) * 12).toInt()); append('A' + ((la % 1) * 24).toInt())
         }
     }
 

@@ -113,7 +113,7 @@ class RelaisTest {
     }
 
     @Test fun locator() {
-        assertEquals("JN18eu", Relais.locator(48.8566, 2.3522))
+        assertEquals("JN18EU", Relais.locator(48.8566, 2.3522))
         val (lat, lon) = Relais.fromLocator("jn18eu")!!
         assertEquals(48.85, lat, 0.03)
         assertEquals(2.37, lon, 0.05)
@@ -162,7 +162,7 @@ class RelaisTest {
         val r = l[0]
         assertEquals(430_250_000L, r.rxHz); assertEquals(431_850_000L, r.txHz)
         assertEquals(670, r.toneDHz); assertEquals("DMR/FM", r.mode); assertTrue(r.operational)
-        assertEquals("JN19rn", Relais.locator(r.lat, r.lon))
+        assertEquals("JN19RN", Relais.locator(r.lat, r.lon))
         assertEquals(49.577, r.lat, 0.001); assertEquals(3.431, r.lon, 0.001)
         assertEquals("SAINT-GOBAIN", r.city); assertTrue(r.id < 0)
         assertEquals(1_297_000_000L, l[1].rxHz); assertEquals("YSF/FM", l[1].mode); assertFalse(l[1].operational)

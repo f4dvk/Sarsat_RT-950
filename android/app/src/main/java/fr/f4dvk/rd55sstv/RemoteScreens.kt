@@ -100,7 +100,7 @@ fun StatusStrip(status: RadioStatus, connected: Boolean,
                     else -> "%d.%03d%02d MHz".format(mhz, khz, hz / 10)
                 },
                 color = fg, fontSize = 15.sp, fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
+                fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false,
                 modifier = Modifier.clickable(enabled = connected && onSetFreq != null) {
                     pad = true
                 })
@@ -124,7 +124,7 @@ fun StatusStrip(status: RadioStatus, connected: Boolean,
         }
         if (status.at != 0L) Column(horizontalAlignment = Alignment.Start) {
             Text("${status.rssi} dBm", color = fg, fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace)
+                fontFamily = FontFamily.Monospace, maxLines = 1, softWrap = false)
             // petit S-mètre : -127 dBm -> vide, -50 dBm -> plein (8 barres)
             val bars = (((status.rssi + 127) * 8) / 77).coerceIn(0, 8)
             Row(horizontalArrangement = Arrangement.spacedBy(1.dp)) {

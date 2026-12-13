@@ -329,8 +329,8 @@ internal fun ChannelEditor(c0: MemChannel, onDismiss: () -> Unit, onSave: (MemCh
 
                 if (!c0.isAprs) Section("Position de la station") {
                     OutlinedTextField(value = grid,
-                        onValueChange = { v -> grid = v.filter { it.isLetterOrDigit() }.take(6) },
-                        label = { Text("Locator (JN19rn), vide = aucun") }, singleLine = true, isError = !gridOk,
+                        onValueChange = { v -> grid = v.filter { it.isLetterOrDigit() }.take(6).uppercase() },
+                        label = { Text("Locator (JN19RN), vide = aucun") }, singleLine = true, isError = !gridOk,
                         modifier = Modifier.fillMaxWidth())
                     Text("Gardé dans le poste avec le canal : il place le relais sur la carte.",
                         color = ChDim, fontSize = 12.sp)

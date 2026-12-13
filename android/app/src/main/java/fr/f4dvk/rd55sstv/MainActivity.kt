@@ -152,7 +152,9 @@ private fun Tabs(model: MainViewModel) {
                         Text(AllTabs.firstOrNull { it.first == tab }?.second ?: "", fontSize = 16.sp,
                             fontWeight = FontWeight.Bold, color = Color.White, maxLines = 1)
                         // le nom du poste connecté (son état l'annonce), celui de l'appli sinon
-                        Text(if (linkUi.status.at != 0L) linkUi.status.modelName
+                        Text(if (linkUi.status.at != 0L)
+                                 (if (linkUi.radio == fr.f4dvk.rd55sstv.link.RadioChoice.MINI) "UV-5R Mini"
+                                  else linkUi.status.modelName)
                              else androidx.compose.ui.res.stringResource(R.string.app_name),
                             fontSize = 11.sp, color = Color(0xFF7F8FA6), maxLines = 1)
                     }
@@ -167,15 +169,19 @@ private fun Tabs(model: MainViewModel) {
                     }
                 }
             }
-            Spacer(Modifier.weight(1f))
             val connected = linkUi.link == fr.f4dvk.rd55sstv.link.LinkState.Connected
             // fréquence + RSSI du poste, rafraîchis par les réponses de POLL ;
             // un appui sur la fréquence ouvre le pavé de saisie (télécommande)
             val freqScope = androidx.compose.runtime.rememberCoroutineScope()
-            StatusStrip(linkUi.status, connected, onSetFreq = { hz ->
-                freqScope.launch { model.messages.setMode(linkUi.status.kind, hz) }
-            })
-            Spacer(Modifier.width(10.dp))
+            // mesurée après le bouton : sur un écran étroit c'est elle qui se
+            // resserre, plus le bouton (« Connecté » passait sur quatre lignes)
+            Box(Modifier.weight(1f).padding(start = 6.dp).clipToBounds(),
+                contentAlignment = Alignment.CenterEnd) {
+                StatusStrip(linkUi.status, connected, onSetFreq = { hz ->
+                    freqScope.launch { model.messages.setMode(linkUi.status.kind, hz) }
+                })
+            }
+            Spacer(Modifier.width(8.dp))
             val busyLink = linkUi.link is fr.f4dvk.rd55sstv.link.LinkState.Searching ||
                 linkUi.link is fr.f4dvk.rd55sstv.link.LinkState.Lost
             // Connexion : d'abord le choix du poste, pour en viser un quand
@@ -214,12 +220,13 @@ private fun Tabs(model: MainViewModel) {
                         busyLink -> Orange
                         else -> Blue
                     }),
+                contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             ) {
                 Text(when {
                     connected -> "Connecté"
                     busyLink -> "Liaison…"
                     else -> "Connexion"
-                }, fontWeight = FontWeight.Bold)
+                }, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
             }
             }
         }

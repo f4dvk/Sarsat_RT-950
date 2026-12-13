@@ -100,6 +100,9 @@ class BleTransport(private val context: Context) : Transport {
 
     /** Postes vus par la derniere recherche qui n'etaient pas le modele demande. */
     var others = 0
+
+    /** Le modèle du poste trouvé, d'après son annonce. */
+    var kind = RadioChoice.ANY
         private set
 
     /**
@@ -122,8 +125,10 @@ class BleTransport(private val context: Context) : Transport {
                 val raw = result.scanRecord?.bytes?.let { String(it, Charsets.ISO_8859_1) } ?: ""
                 if (name == NAME || raw.contains(NAME) || name.equals(NAME_RT950, ignoreCase = true) ||
                     uuids.contains(ParcelUuid(SERVICE))) {
-                    if (want == RadioChoice.ANY || RadioChoice.of(name, raw) == want)
+                    if (want == RadioChoice.ANY || RadioChoice.of(name, raw) == want) {
+                        if (!found.isCompleted) kind = RadioChoice.of(name, raw)
                         found.complete(result.device)
+                    }
                     else synchronized(addresses) { skipped.add(result.device.address); others = skipped.size }
                 }
             }

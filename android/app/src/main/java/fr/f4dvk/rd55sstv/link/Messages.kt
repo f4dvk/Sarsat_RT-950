@@ -72,7 +72,7 @@ data class RadioStatus(
     val sstvState: Int = 0,       // enum sstvSendState
     val sstvPct: Int = 0,
     val rxMode: Int = 0xFF,       // canal FM : b0-1 FM/DISC/AM, b4 narrow ; FF sinon
-    val model: Int = 1,           // 1 = RD-55 Pro, 2 = RT-950 Pro
+    val model: Int = 1,           // 1 = RD-55 Pro, 2 = RT-950 Pro, 3 = UV-5R Mini
     val ssb: Int = -1,            // RT-950, patch SSB : 0 absent, 1 en mémoire, 2 dans le firmware ; -1 firmware ancien
     val sats: Int = -1,           // RT-950, satellites dans le poste ; -1 firmware sans satellites
     val satMade: Long = 0,        // date de cette table (s UTC), celle que l'appli lui a donnée
@@ -82,7 +82,7 @@ data class RadioStatus(
     val hfOpen: Boolean get() = hf >= 0 && (hf and 0x80) != 0
 
     /** Nom du poste connecté, pour le titre de l'appli. */
-    val modelName: String get() = if (model == 2) "RT-950" else "RD-55"
+    val modelName: String get() = when (model) { 2 -> "RT-950"; 3 -> "UV-5R Mini"; else -> "RD-55" }
 
     /** Un RT-950 a répondu sur cette liaison : ses onglets propres (Canaux,
      *  Satellites, HF) s'affichent. Remis à zéro quand on coupe la liaison. */
@@ -257,6 +257,7 @@ data class MsgUi(
     val log: List<String> = emptyList(),       // journal BLE (diagnostic), récent en tête
     val traffic: List<String> = emptyList(),   // trafic APRS entendu (stations/télémétrie/statut), récent en tête
     val status: RadioStatus = RadioStatus(),   // fréquence, RSSI, mode (POLL vide)
+    val radio: RadioChoice = RadioChoice.ANY,  // le poste trouvé, d'après son annonce Bluetooth
     val decoded: List<DecEntry> = emptyList(), // miroir du journal des décodeurs, récent en tête
     val sstv: SstvRx = SstvRx(),               // l'image SSTV reçue par le poste
     val panel: RadioPanel = RadioPanel(),      // l'écran du RT-950 (onglet Écran)
@@ -393,7 +394,7 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                 // chunk 202 = MTU négocié à 247 ; chunk 20 = repli MTU 23,
                 // l'envoi d'image est alors ~10x plus lent (diagnostic)
                 log("connecté au poste (MTU ${t.mtu}, écritures de ${t.chunk} o)")
-                _state.update { it.copy(link = LinkState.Connected, note = "") }
+                _state.update { it.copy(link = LinkState.Connected, note = "", radio = t.kind) }
                 // rattrapage : où en est l'ack (le poste a continué sans nous)
                 t.write(Proto.frame(Proto.MSGSTATE, nextSeq()))
                 // l'heure du téléphone : les satellites en ont besoin sans GPS
@@ -742,7 +743,10 @@ class MessagesSession(private val context: Context, private val scope: Coroutine
                     decoderOn = (flags and 1) != 0, sstvTx = (flags and 2) != 0,
                     sstvState = p[8].toInt() and 0xFF, sstvPct = p[9].toInt() and 0xFF,
                     rxMode = if (p.size >= 11) p[10].toInt() and 0xFF else 0xFF,
-                    model = if (p.size >= 12) p[11].toInt() and 0xFF else 1,
+                    // l'UV-5R Mini se dit « 1 » (il parle comme un RD-55) : on le
+                    // reconnaît à son annonce Bluetooth ; 3 = UV-5R Mini
+                    model = (if (p.size >= 12) p[11].toInt() and 0xFF else 1).let { m ->
+                        if (m == 1 && it.radio == RadioChoice.MINI) 3 else m },
                     ssb = if (p.size >= 13) p[12].toInt() and 0xFF else -1,
                     sats = if (p.size >= 18) p[13].toInt() and 0xFF else -1,
                     satMade = if (p.size >= 18) ((p[14].toLong() and 0xFF) or ((p[15].toLong() and 0xFF) shl 8) or
