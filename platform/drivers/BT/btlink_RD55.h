@@ -233,6 +233,8 @@ void btlink_chanFromWire(const uint8_t *w, void *channel);
 /* The place of a channel's station (channel_t ch_location) in millionths of
  * a degree; false when the channel has none. */
 bool btlink_chanPlace(const void *channel, int32_t *lat, int32_t *lon);
+/* The same, set (from the channel table of the radio); has false = none. */
+void btlink_chanPlaceSet(void *channel, bool has, int32_t lat, int32_t lon);
 
 #ifdef __cplusplus
 }

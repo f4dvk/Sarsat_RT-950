@@ -27,6 +27,7 @@
 #include "protocols/DECODERS/sstv_tx.h"
 #include "rtx/sstvsend.h"
 #endif
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -208,6 +209,10 @@ static uint32_t toneHz(const rtxStatus_t *status)
 #ifdef PLATFORM_RD55
 extern "C" bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr);
 #endif
+#ifdef PLATFORM_RT950
+/* the tone squelch of the VFO the speaker plays, the watch included */
+extern "C" bool radio_rt950ToneOn(void);
+#endif
 #if defined(PLATFORM_DM1701) || defined(PLATFORM_MDUV3x0) || defined(PLATFORM_RD55)
 extern "C" void radio_txAudioSource(void);
 #else
@@ -259,6 +264,38 @@ static void aprsFrameTap(const uint8_t *ax25, int len)
                                   (uint32_t) getTick(), aprsQFrame, sizeof(aprsQFrame));
         if(n > 0) { aprsQLen = (uint16_t) n; aprsQSrc = 0; }
     }
+}
+
+/* when the next beacon is due (getTick, 0 = no beacon on the timer), for the
+ * screen: the user interface shows the countdown */
+static volatile long long aprsBcnAt = 0;
+
+extern "C" bool aprstx_nextIn(uint32_t *secs)
+{
+    long long at = aprsBcnAt;
+    if(at == 0) return false;
+    long long left = at - getTick();
+    if(left < 0) left = 0;
+    if(secs != NULL) *secs = (uint32_t) ((left + 999) / 1000);
+    return true;
+}
+
+/* what the digipeater did with the last frame, read by the user interface
+ * (pop-up and APRS menu) */
+extern "C" bool aprstx_digiTake(char *txt, int cap)
+{
+    uint32_t at = aprsDigiSt.last_at;
+    if(at == 0) return false;
+    aprsDigiSt.last_at = 0;                     /* reported once */
+    if(((uint32_t) getTick() - at) > 2000u) return false;
+    snprintf(txt, (size_t) cap, "%s", aprsDigiSt.last);
+    return true;
+}
+
+extern "C" void aprstx_digiStats(uint32_t *repeated, uint32_t *dupes)
+{
+    if(repeated != NULL) *repeated = aprsDigiSt.n_repeated;
+    if(dupes    != NULL) *dupes    = aprsDigiSt.n_dupes;
 }
 
 static volatile bool    aprsCalReq  = false;
@@ -1130,6 +1167,7 @@ void OpMode_FM::enable()
     aprsCalReq = false;
     beaconNext = 0;
     beaconMin  = 0;
+    aprsBcnAt  = 0;
     aprsWaitT0 = 0;
     // When starting, close squelch and prepare for entering in RX mode.
     rfSqlOpen = false;
@@ -1155,6 +1193,7 @@ void OpMode_FM::disable()
     }
     aprsTxReq  = false;
     aprsCalReq = false;
+    aprsBcnAt  = 0;             // no countdown outside FM
 #ifdef PLATFORM_RD55
     sstvReq    = false;
 #endif
@@ -1203,6 +1242,12 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
 
         // Local flags for current RF and tone squelch status
         bool toneOn  = (status->rxToneEn == 1) || (status->rxDcs != 0);
+#ifdef PLATFORM_RT950
+        // The watch may be playing another VFO: its own CTCSS / DCS decides,
+        // not the one of the VFO in use (user, 2026-12-16: a VFO without
+        // CTCSS stayed mute, and one with CTCSS was heard without it)
+        toneOn = radio_rt950ToneOn();
+#endif
         bool rfSql   = ((toneOn == false) && (rfSqlOpen == true));
         // carrier present: the RF squelch, or the noise against level 1 when
         // the squelch is set to 0 (always open)
@@ -1347,6 +1392,7 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
         }
         bool due = (beaconNext != 0) && (now >= beaconNext);
         long long period = (long long) beaconMin * 60000;
+        aprsBcnAt = beaconNext;         // the countdown of the screen
 #ifdef PLATFORM_RD55
         bool sbLive = false;
         if(beaconMin >= APRS_BCN_SB_CAR)
@@ -1369,6 +1415,7 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                     else if((sbFirstAt == 0) && sbDue(p, now)) sbPending = true;
                 }
                 due = sbPending && (now >= sbHold);
+                aprsBcnAt = 0;      // by speed and turns: no countdown
             }
         }
 #endif

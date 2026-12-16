@@ -64,6 +64,7 @@
 #ifdef PLATFORM_RD55
 #include "drivers/NVM/nvmem_RD55.h"
 #include "drivers/BT/btlink_RD55.h"
+#include "drivers/BT/bt_RD55.h"
 #endif
 #include "interfaces/nvmem.h"
 #include "interfaces/delays.h"
@@ -107,6 +108,10 @@ extern bool ui_chEditOpen(uint8_t listIndex);
 extern bool ui_chEditKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
 extern bool ui_chEditBack(void);
 extern void _ui_drawChEdit(ui_state_t *ui);
+/* ChList shown nearest first on the RT-950: entry of the list <-> storage */
+extern void     ui_chOrderReset(void);
+extern uint16_t ui_chListPos(uint16_t idx);
+extern uint16_t ui_chListIdx(uint16_t pos);
 #endif
 extern void _ui_drawMenuContacts(ui_state_t* ui_state);
 #ifdef CONFIG_GPS
@@ -1571,6 +1576,33 @@ static void rt950Panel(void)
     }
     p.stepHz = freq_steps[(last_state.step_index < n_freq_steps) ? last_state.step_index : 4];
     p.sql    = last_state.settings.sqlLevel;
+
+    /* left of the status bar, where the "VFO A" tab used to be (user,
+     * 2026-12-16): the GPS, the Bluetooth link and the APRS beacon */
+#ifdef CONFIG_GPS
+    if(last_state.settings.gps_enabled)
+    {
+        uint8_t q = last_state.gps_data.fix_quality;
+        bool    fix = (q != FIX_QUALITY_NO_FIX) && (q != FIX_QUALITY_ESTIMATED);
+        p.gps  = fix ? 2 : 1;
+        p.sats = fix ? last_state.gps_data.satellites_tracked : 0;
+    }
+#endif
+    if(rd55bt_on())
+    {
+        /* the module never tells whether a phone is connected: a frame of
+         * the application in the last ten seconds says it is */
+        uint32_t last = btlink_lastFrame();
+        p.bt = ((last != 0) && (((uint32_t) now - last) < 10000u)) ? 2 : 1;
+    }
+    {
+        uint32_t bcn = 0;
+        if((last_state.channel.mode == OPMODE_FM) && aprstx_nextIn(&bcn))
+        {
+            p.bcn    = 1;
+            p.bcnSec = (uint16_t) ((bcn < 60000u) ? bcn : 59999u);
+        }
+    }
     rt950_panelSet(&p);
 }
 #endif
@@ -1758,6 +1790,11 @@ static void _ui_aprsTick(long long now)
     bool fresh = (seq > ui_state.aprs_seq);
     ui_state.aprs_seq = seq;
     if(!fresh) return;
+
+    /* did the digipeater repeat this frame? Taken for every new entry, so a
+     * repeat is never shown on a later frame */
+    if(!aprstx_digiTake(ui_state.aprs_digi, sizeof(ui_state.aprs_digi)))
+        ui_state.aprs_digi[0] = '\0';
 
     bool mainScr = (state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM);
     if(!mainScr || (state.channel.mode != OPMODE_FM) || (declog_kind() != DEC_APRS))
@@ -2262,6 +2299,10 @@ void ui_updateFSM(bool *sync_rtx)
                                 (ui_state.last_main_state == MAIN_MEM);
                 uint16_t  n   = cps_rd55_channelCount();
                 channel_t ch  = cps_getDefaultChannel();
+                /* the list on screen: its cursor stays on its channel when
+                 * the order changes (nearest first on the RT-950) */
+                bool      onList = (state.ui_screen == MENU_CHANNEL);
+                uint16_t  keep   = onList ? ui_chListPos(ui_state.menu_selected) : 0;
                 if(chOp == 1)
                 {
                     if(chPos == 0xFFFF)
@@ -2294,6 +2335,22 @@ void ui_updateFSM(bool *sync_rtx)
                         (void) ui_loadChannel((int16_t) state.channel_index, sync_rtx);
                         *sync_rtx = true;
                     }
+                }
+                ui_chOrderReset();                  /* a locator may have changed */
+                if(ok && onList)
+                {
+                    uint16_t left = cps_rd55_channelCount();
+                    if(keep >= n)                   keep = left;        /* the APRS channel */
+                    else if((chOp == 2) && (keep > chPos)) keep--;
+                    else if((chOp == 2) && (keep == chPos))
+                        keep = 0xFFFF;              /* it went: the cursor where it was */
+                    if(keep != 0xFFFF)
+                    {
+                        uint16_t at = ui_chListIdx(keep);
+                        ui_state.menu_selected = (uint8_t) ((at > 254) ? 254 : at);
+                    }
+                    else if(ui_state.menu_selected > left)
+                        ui_state.menu_selected = (uint8_t) ((left > 254) ? 254 : left);
                 }
                 btlink_chanDone(ok);
                 redraw_needed = true;
@@ -3283,7 +3340,7 @@ void ui_updateFSM(bool *sync_rtx)
                         if(ui_state.last_main_state == MAIN_VFO)
                             state.vfo_channel = state.channel;
                         #ifdef PLATFORM_RD55
-                        _ui_fsm_loadChannel((int16_t) cps_rd55_listPos(ui_state.menu_selected), sync_rtx);
+                        _ui_fsm_loadChannel((int16_t) ui_chListPos(ui_state.menu_selected), sync_rtx);
                         #else
                         _ui_fsm_loadChannel(ui_state.menu_selected, sync_rtx);
                         #endif
@@ -3295,20 +3352,22 @@ void ui_updateFSM(bool *sync_rtx)
                 else if((state.ui_screen == MENU_CHANNEL) && (msg.keys & KEY_HASH) && !msg.long_press)
                 {
                     /* edit the channel under the cursor, as a table */
-                    if(ui_chEditOpen(ui_state.menu_selected))
+                    uint16_t pos = ui_chListPos(ui_state.menu_selected);
+                    if((pos < cps_rd55_channelCount()) && ui_chEditOpen((uint8_t) pos))
                         state.ui_screen = MENU_CHEDIT;
                 }
                 else if((state.ui_screen == MENU_CHANNEL) && (msg.keys & KEY_STAR) && !msg.long_press)
                 {
                     /* delete the channel under the cursor: the key twice */
                     uint16_t n   = cps_rd55_channelCount();
-                    uint16_t pos = ui_state.menu_selected;
+                    uint16_t idx = ui_state.menu_selected;      /* entry shown */
+                    uint16_t pos = ui_chListPos(idx);           /* in the storage */
                     long long now = getTick();
                     if(pos >= n) { /* the APRS channel stays */ }
-                    else if(((now - ui_chListDelAt) >= 3000) || (ui_chListDelPos != pos))
+                    else if(((now - ui_chListDelAt) >= 3000) || (ui_chListDelPos != idx))
                     {
                         ui_chListDelAt  = now;
-                        ui_chListDelPos = pos;
+                        ui_chListDelPos = idx;
                     }
                     else
                     {

@@ -1615,7 +1615,8 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             break;
         case V_APDIGI:
         {
-            static const char *const dn[APRS_DIGI_COUNT] = {"OFF", "WIDE1", "W1+W2"};
+            static const char *const dn[APRS_DIGI_COUNT] = {"OFF", "WIDE1", "W1+W2",
+                                                             "W1-2-3"};
             snprintf(buf, len, "%s", dn[(v >= 0 && v < APRS_DIGI_COUNT) ? v : 0]);
             break;
         }
@@ -1857,7 +1858,15 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
             chanDelete(ui, sync_rtx);
             break;
 #endif
-        case V_CHLIST: state.ui_screen = MENU_CHANNEL; break;
+        case V_CHLIST:
+#ifdef PLATFORM_RD55
+            {
+                extern void ui_chOrderReset(void);
+                ui_chOrderReset();          /* sorted again from where the radio is */
+            }
+#endif
+            state.ui_screen = MENU_CHANNEL;
+            break;
         case V_BANKS:  state.ui_screen = MENU_BANK;    break;
         case V_SYSINF: state.ui_screen = MENU_INFO;    break;
 #ifdef CONFIG_GPS
@@ -2736,7 +2745,17 @@ void v6_menuDraw(ui_state_t *ui)
     }
 #endif
     else if(sid == V_APDIGI)
-        snprintf(pos, sizeof(pos), cur ? "repeats on 144-148 FM" : "digipeater off");
+    {
+        /* what it repeats, and what it has done since power on */
+        if(cur == 0) snprintf(pos, sizeof(pos), "digipeater off");
+        else
+        {
+            uint32_t rpt = 0, dup = 0;
+            aprstx_digiStats(&rpt, &dup);
+            snprintf(pos, sizeof(pos), "up to WIDE%ld: %lu rpt, %lu dup",
+                     (long) cur, (unsigned long) rpt, (unsigned long) dup);
+        }
+    }
     else if(sid == V_APKISS)
         snprintf(pos, sizeof(pos), cur ? "USB TNC, until power-off" : "KISS TNC on USB: off");
     else if(sid == V_TONEHZ)

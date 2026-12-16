@@ -37,6 +37,16 @@ ISM, Marine, ACARS) et historique, écran de démarrage. L'image SSTV reste en
 160 × 128 agrandie à 240 × 192 (65 536 couleurs), entourée de son état. Les
 sous-menus de réglage sont ceux du RD-55, agrandis 1,5 fois.
 
+Barre d'état : le pavé « VFO A » a disparu (16 décembre 2026) — la lettre du
+VFO est déjà sur la plaque de chaque bloc. À sa place, de gauche à droite :
+le **GPS** (épingle verte avec le nombre de satellites quand le point est
+fait, grise pendant la recherche, rien quand le GPS est éteint), le symbole
+**Bluetooth** (cyan quand l'appli dialogue, gris quand le module est seulement
+allumé) et, quand la balise APRS est réglée sur un intervalle, une flèche et
+le **décompte avant la prochaine trame** (`m:ss`, ambre, magenta dans les dix
+dernières secondes ; rien en SmartBeaconing, qui suit la vitesse et les
+virages). Le décompte est aussi en bas de l'écran 160 × 128 (`BCN m:ss`).
+
 Le bus de l'écran est lent (8080 piloté bit à bit) : depuis le 6 décembre, les
 tracés d'un écran sont d'abord notés puis composés par bandes de 16 lignes, et
 chaque pixel n'est envoyé qu'une fois, dans sa couleur finale. Plus de
@@ -372,11 +382,42 @@ fréquence surveillée l'est par la puce de sa bande (A en VHF, B en UHF) :
 - pas de veille pendant 4,2 s après une émission ; on émet toujours sur le
   VFO en service.
 
-Pendant la veille, un autre VFO est écouté en squelch de porteuse, avec la
-largeur de bande du VFO en service (ni son CTCSS ni son DCS). Les deux
+Pendant la veille, chaque VFO garde **son propre CTCSS / DCS** (16 décembre
+2026) : le code du VFO regardé est programmé sur la puce pendant qu'elle
+l'écoute, et le squelch sous-porteuse d'OpMode_FM suit le VFO réellement
+entendu. Avant, le CTCSS du VFO en service était appliqué à toutes les
+fréquences : un VFO programmé sans CTCSS restait muet quand on était sur un
+VFO qui en avait, et à l'inverse un VFO à CTCSS était entendu sans son code
+dès qu'un autre VFO était en service. La fréquence APRS reste écoutée en
+squelch de porteuse (le décodeur doit voir toutes les trames), et la largeur
+de bande d'un VFO regardé est toujours celle du VFO en service. Les deux
 sorties audio étant additionnées sur une seule entrée du microcontrôleur et
 sur le haut-parleur, une seule est ouverte à la fois : le VFO qui reçoit,
 sinon la puce sur l'APRS.
+
+### Digipeater APRS (Modes → APRS → Digi)
+
+Le répéteur suit la règle « New N-Paradigm », comme la carte RP2040 du projet
+SARSAT : le niveau choisi dit jusqu'où le poste répète — **WIDE1**,
+**W1+W2** ou **W1-2-3** (cumulatif). Une trame est répétée quand la première
+adresse de chemin encore inutilisée est `WIDEn-N` avec *n* dans le niveau
+choisi et *N ≥ 1* : le compteur de sauts est décrémenté (`WIDE2-2` →
+`WIDE2-1`, l'alias garde son nom) et l'indicatif du poste est inséré devant,
+drapeau H posé, pour que chaque saut reste visible :
+`F4DVK-3*,WIDE2-1`. L'alias prend son propre drapeau H quand son dernier saut
+est consommé (`WIDE1-1` → `F4DVK-3*,WIDE1*`). Faute de place (huit adresses de
+chemin déjà, ou trame pleine), l'alias lui-même devient l'indicatif.
+
+Le poste ne répète jamais ses propres trames, ni une trame qui porte déjà son
+indicatif dans le chemin (preuve qu'elle est déjà passée par lui), ni la même
+trame (source, destination, informations, quel que soit le chemin) deux fois
+en 30 s.
+
+Chaque trame répétée est signalée : la fiche de station qui s'ouvre à la
+réception porte, en vert à côté du type de trame, **`RPT`** suivi de ce qui
+reste du chemin (`RPT WIDE2-1`, `RPT WIDE1` quand le dernier saut vient d'être
+consommé). Le menu Digi compte les trames répétées et les doublons écartés
+depuis l'allumage.
 
 ### Bluetooth
 

@@ -48,10 +48,15 @@ int main(void)
     int n = mk(f, "F1ABC", 9, p1, s1, h0, 2, "!4851.40N/00220.15E>test");
     int r = aprs_digi_process(&d, APRS_DIGI_W1, "F4DVK", 3, f, n, 1000, o, sizeof(o));
     ax25_via_str(o, r, via, sizeof(via));
-    check("WIDE1-1,WIDE2-1 repeated", (r == n) && (strcmp(via, "F4DVK-3") == 0));
-    check("rest of the frame unchanged",
-          (memcmp(o, f, 14) == 0) && (memcmp(o + 21, f + 21, (size_t) (n - 21)) == 0));
-    check("WIDE2-1 left unused behind", ((o[27] & 0x80) == 0) && ((o[27] & 1) == 1));
+    check("WIDE1-1,WIDE2-1 repeated, trace hop inserted",
+          (r == n + 7) && (strcmp(via, "F4DVK-3") == 0));
+    check("dst, src and info field unchanged",
+          (memcmp(o, f, 14) == 0) && (memcmp(o + 35, f + 28, (size_t) (n - 28)) == 0));
+    check("our hop used, WIDE1 used up", ((o[20] & 0x80) != 0) && ((o[27] & 0x80) != 0) &&
+                                         (((o[27] >> 1) & 0x0F) == 0));
+    check("WIDE2-1 left unused behind", ((o[34] & 0x80) == 0) && ((o[34] & 1) == 1) &&
+                                        (((o[34] >> 1) & 0x0F) == 1));
+    check("what is left of the path, for the screen", strcmp(d.last, "WIDE1") == 0);
 
     r = aprs_digi_process(&d, APRS_DIGI_W1, "F4DVK", 3, f, n, 5000, o, sizeof(o));
     check("same packet 4 s later: not repeated", r == 0);
@@ -63,26 +68,61 @@ int main(void)
     check("same packet via another digi: duplicate", r == 0);
     n = mk(f, "F1ABC", 9, p1, s1, h0, 2, "!4851.40N/00220.15E>test");
     r = aprs_digi_process(&d, APRS_DIGI_W1, "F4DVK", 3, f, n, 32000, o, sizeof(o));
-    check("same packet 31 s later: repeated again", r == n);
+    check("same packet 31 s later: repeated again", r == n + 7);
 
     n = mk(f, "F1ABC", 9, p2, s2, h1, 2, "!4851.40N/00220.15E>other");
     r = aprs_digi_process(&d, APRS_DIGI_W1, "F4DVK", 3, f, n, 40000, o, sizeof(o));
     check("first unused = WIDE2-1, mode WIDE1 only: no", r == 0);
     r = aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 40000, o, sizeof(o));
     ax25_via_str(o, r, via, sizeof(via));
-    check("first unused = WIDE2-1, extended mode: yes", (r == n) && (strcmp(via, "F6XYZ-3,F4DVK-3") == 0));
+    check("first unused = WIDE2-1, extended mode: yes",
+          (r == n + 7) && (strcmp(via, "F6XYZ-3,F4DVK-3") == 0));
 
+    /* WIDEn-N with more than one hop left: decremented, the alias stays */
     const char *p3[] = {"WIDE2"}; const int s3[] = {2};
     n = mk(f, "F1ABC", 9, p3, s3, h0, 1, ">status");
-    check("WIDE2-2: no", aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 50000, o, sizeof(o)) == 0);
+    r = aprs_digi_process(&d, APRS_DIGI_W1, "F4DVK", 3, f, n, 50000, o, sizeof(o));
+    check("WIDE2-2, mode WIDE1 only: no", r == 0);
+    r = aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 50000, o, sizeof(o));
+    ax25_via_str(o, r, via, sizeof(via));
+    check("WIDE2-2 -> F4DVK-3*,WIDE2-1",
+          (r == n + 7) && (strcmp(via, "F4DVK-3") == 0) &&
+          ((o[20] & 0x80) != 0) && ((o[27] & 0x80) == 0) && (((o[27] >> 1) & 0x0F) == 1) &&
+          (strcmp(d.last, "WIDE2-1") == 0));
+
+    const char *p4[] = {"WIDE3"}; const int s4[] = {3};
+    n = mk(f, "F1ABC", 9, p4, s4, h0, 1, ">wide3");
+    check("WIDE3-3, mode W1+W2: no",
+          aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 60000, o, sizeof(o)) == 0);
+    r = aprs_digi_process(&d, APRS_DIGI_W1W2W3, "F4DVK", 3, f, n, 60000, o, sizeof(o));
+    check("WIDE3-3, mode W1+2+3: yes, two hops left",
+          (r == n + 7) && (((o[27] >> 1) & 0x0F) == 2) && (strcmp(d.last, "WIDE3-2") == 0));
+
+    /* our callsign already in the path: it went through us once */
+    const char *p5[] = {"F4DVK", "WIDE2"}; const int s5[] = {3, 1};
+    n = mk(f, "F1ABC", 9, p5, s5, h1, 2, ">loop");
+    check("our own callsign in the path: no",
+          aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 70000, o, sizeof(o)) == 0);
+
+    /* a full path (eight addresses): no room for a trace hop, the alias
+     * itself becomes our callsign */
+    const char *p6[] = {"A1A", "A2A", "A3A", "A4A", "A5A", "A6A", "A7A", "WIDE1"};
+    const int   s6[] = {1, 1, 1, 1, 1, 1, 1, 1};
+    const bool  h6[] = {true, true, true, true, true, true, true, false};
+    n = mk(f, "F1ABC", 9, p6, s6, h6, 8, ">full");
+    r = aprs_digi_process(&d, APRS_DIGI_W1, "F4DVK", 3, f, n, 80000, o, sizeof(o));
+    ax25_via_str(o, r, via, sizeof(via));
+    check("path full: the alias becomes our callsign, no growth",
+          (r == n) && (strcmp(via, "A1A-1,A2A-1,A3A-1,A4A-1,A5A-1,A6A-1,A7A-1,F4DVK-3") == 0));
+
     n = mk(f, "F1ABC", 9, NULL, NULL, NULL, 0, ">direct");
-    check("no path: no", aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 50000, o, sizeof(o)) == 0);
+    check("no path: no", aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 90000, o, sizeof(o)) == 0);
     n = mk(f, "F4DVK", 3, p1, s1, h0, 2, ">mine");
-    check("own frame: no", aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 50000, o, sizeof(o)) == 0);
+    check("own frame: no", aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 90000, o, sizeof(o)) == 0);
     n = mk(f, "F1ABC", 9, p1, s1, h0, 2, ">x");
-    check("digi off: no", aprs_digi_process(&d, APRS_DIGI_OFF, "F4DVK", 3, f, n, 50000, o, sizeof(o)) == 0);
+    check("digi off: no", aprs_digi_process(&d, APRS_DIGI_OFF, "F4DVK", 3, f, n, 90000, o, sizeof(o)) == 0);
     f[28] = 0x13;        /* control byte: not a UI frame */
-    check("not a UI frame: no", aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 60000, o, sizeof(o)) == 0);
+    check("not a UI frame: no", aprs_digi_process(&d, APRS_DIGI_W1W2, "F4DVK", 3, f, n, 100000, o, sizeof(o)) == 0);
 
     /* KISS */
     uint8_t raw[40], k[100];

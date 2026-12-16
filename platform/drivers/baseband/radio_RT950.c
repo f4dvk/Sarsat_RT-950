@@ -244,8 +244,13 @@ static int8_t  pathFor(freq_t f)
  * with a signal (speaker on), else the chip on P (decoder only, speaker
  * off). The squelch of OpMode_FM sees the noise of the VFO heard
  * (radio_getNoise): of X on the main chip, of a Y held, closed during the
- * looks and on P. The tone squelch, the bandwidth and the mode of a Y are
- * not applied while it is looked at: carrier squelch, the settings of X.
+ * looks and on P. Each Y keeps its OWN tone squelch: its CTCSS / DCS is
+ * programmed on the chip while it is looked at, and radio_rt950ToneOn()
+ * tells OpMode_FM whether the VFO heard asks for one at all (before
+ * 2026-12-16 the CTCSS of X was applied to every frequency: a Y without
+ * CTCSS stayed mute, and X with one was heard without its tone whenever
+ * another VFO was in use). The bandwidth and the mode of a Y are still
+ * those of X, and the APRS frequency stays on carrier squelch.
  */
 #define W_VFO      1
 #define W_APRS     2
@@ -255,11 +260,13 @@ static int8_t  pathFor(freq_t f)
 #define W_AHOLD    300          /* P after the end of its carrier       */
 #define W_AFTERTX  4200         /* no watch after a transmission        */
 
-typedef struct { freq_t hz; uint8_t role; } wMem_t;
+typedef struct { freq_t hz; uint8_t role; uint16_t tone; uint8_t dcs; } wMem_t;
 
 static bool amRx(void);
 
 static volatile freq_t   wWant[3] = { 0, 0, 0 };   /* UI: P, Y, Y (0: none) */
+static volatile uint16_t wWantTone[3] = { 0, 0, 0 };  /* their CTCSS, 0.1 Hz  */
+static volatile uint8_t  wWantDcs[3]  = { 0, 0, 0 };  /* their DCS selection  */
 static volatile uint32_t wWantSeq = 1;
 static uint32_t          wSeq     = 0;             /* applied               */
 static wMem_t            wMain[2], wOth[2];        /* besides X: main chip, other chip */
@@ -314,6 +321,43 @@ void radio_rt950HfAudio(bool on)
 
 static freq_t calFreq(freq_t f);
 
+/* CTCSS / DCS detection, as nicAI950 sets it up (level 0x46), on one chip:
+ * the main one for the VFO heard there, the other one for its own VFO */
+static uint8_t subMode = 0;         // 0 none, 1 CTCSS, 2 DCS normal, 3 DCS inverted
+static uint8_t othSub  = 0;         // the same, on the other chip
+
+static void setSubAudioOn(uint8_t chip, uint16_t tone, uint8_t dcs, uint8_t *mode)
+{
+    if(dcs_selValid(dcs))
+    {
+        bool     inv  = (dcs > DCS_CODE_COUNT);
+        uint32_t word = dcs_codeWord(inv ? (uint8_t) (dcs - DCS_CODE_COUNT) : dcs);
+        bkWrite(chip, 0x07, 0x4AD7);
+        bkWrite(chip, 0x08, (uint16_t) (word & 0x0FFF));
+        bkWrite(chip, 0x08, (uint16_t) (0x8000 | ((word >> 12) & 0x0FFF)));
+        bkWrite(chip, 0x51, 0x0046);
+        *mode = inv ? 3 : 2;
+    }
+    else if((dcs == 0) && (tone != 0))
+    {
+        uint32_t word = ((uint32_t) tone * 2064888u + 500000u) / 1000000u;
+        bkWrite(chip, 0x07, (uint16_t) (word & 0x1FFF));
+        bkWrite(chip, 0x07, 0x21CD);
+        bkWrite(chip, 0x51, 0x1046);
+        *mode = 1;
+    }
+    else
+    {
+        bkWrite(chip, 0x51, 0x0000);
+        *mode = 0;
+    }
+}
+
+static void setSubAudio(uint16_t tone, uint8_t dcs)
+{
+    setSubAudioOn(cur, tone, dcs, &subMode);
+}
+
 /* a frequency the watch can take: not on the HF path (the relay), on a
  * chip that answered */
 static bool wOk(freq_t f)
@@ -325,13 +369,25 @@ static bool wOk(freq_t f)
  * (0: none, or it is the VFO in use) and the other VFOs (0: none); true
  * when the APRS frequency is in the watch. Applied by the rtx thread
  * (radio_getRssi, radio_enableRx). */
-bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz)
+bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz,
+                      const uint16_t yTone[2], const uint8_t yDcs[2])
 {
-    if((wWant[0] != aprs) || (wWant[1] != y1) || (wWant[2] != y2))
+    /* the APRS frequency is listened to on carrier squelch: every frame
+     * must reach the decoder */
+    uint16_t tone[3] = { 0, yTone ? yTone[0] : 0, yTone ? yTone[1] : 0 };
+    uint8_t  dcs[3]  = { 0, yDcs  ? yDcs[0]  : 0, yDcs  ? yDcs[1]  : 0 };
+    if((wWant[0] != aprs) || (wWant[1] != y1) || (wWant[2] != y2) ||
+       (wWantTone[1] != tone[1]) || (wWantTone[2] != tone[2]) ||
+       (wWantDcs[1] != dcs[1]) || (wWantDcs[2] != dcs[2]))
     {
         wWant[0] = aprs;
         wWant[1] = y1;
         wWant[2] = y2;
+        for(uint8_t i = 0; i < 3; i++)
+        {
+            wWantTone[i] = tone[i];
+            wWantDcs[i]  = dcs[i];
+        }
         wWantSeq++;
     }
     return wOk(aprs) && wOk(mainHz) && (aprs != mainHz);
@@ -443,13 +499,21 @@ static void applyAf(void)
     if(secOn) bkWrite(otherChip(), 0x47, o);
 }
 
-/* the main chip to another frequency of its band (same path, settings of X) */
+/* the main chip to another frequency of its band (same path and settings as
+ * X, its own tone squelch) */
 static void setFrequency(freq_t freq);
-static void mainTune(freq_t hz)
+static void mainTuneSub(freq_t hz, uint16_t tone, uint8_t dcs)
 {
     setFrequency(hz);
+    setSubAudio((opMode == OPMODE_FM) ? tone : 0, (opMode == OPMODE_FM) ? dcs : 0);
     writeReg(0x30, 0x0000);
     writeReg(0x30, 0xBFF1);
+}
+
+/* back on the VFO in use: its own CTCSS / DCS again */
+static void mainTune(freq_t hz)
+{
+    mainTuneSub(hz, (config->rxToneEn != 0) ? (uint16_t) config->rxTone : 0, config->rxDcs);
 }
 
 static void mainHome(long long now)
@@ -480,8 +544,10 @@ static void othProfile(uint8_t role)
 }
 
 /* The other chip: FM, wide filter, on hz with the profile of its role */
-static void othSetup(freq_t hz, uint8_t role)
+static void othSetup(const wMem_t *m)
 {
+    freq_t   hz = m->hz;
+    uint8_t  role = m->role;
     uint8_t  other = otherChip();
     uint32_t f = calFreq(hz) / 10;
     bkWrite(other, 0x13, gainIdle);
@@ -495,7 +561,7 @@ static void othSetup(freq_t hz, uint8_t role)
     bkWrite(other, 0x3D, fmReg3D);
     bkWrite(other, 0x73, fmReg73);
     othProfile(role);
-    bkWrite(other, 0x51, 0x0000);
+    setSubAudioOn(other, m->tone, m->dcs, &othSub);
     bkWrite(other, 0x52, 0x0292);
     bkWrite(other, 0x37, 0x9F1F);
     bkWrite(other, 0x47, 0x6042);
@@ -507,17 +573,18 @@ static void othSetup(freq_t hz, uint8_t role)
     secHz = hz;
 }
 
-static void othTune(freq_t hz, uint8_t role)
+static void othTune(const wMem_t *m)
 {
     uint8_t  other = otherChip();
-    uint32_t f = calFreq(hz) / 10;
+    uint32_t f = calFreq(m->hz) / 10;
     bkWrite(other, 0x47, 0x6042);
-    othProfile(role);
+    othProfile(m->role);
     bkWrite(other, 0x39, (uint16_t) (f >> 16));
     bkWrite(other, 0x38, (uint16_t) f);
+    setSubAudioOn(other, m->tone, m->dcs, &othSub);
     bkWrite(other, 0x30, 0x0000);
     bkWrite(other, 0x30, 0xBFF1);
-    secHz = hz;
+    secHz = m->hz;
 }
 
 static void othOff(void)
@@ -530,10 +597,11 @@ static void othOff(void)
         if(pathOn != 0) gpio_clearPin(RF_VHF_RX);
         if(pathOn != 1) uhfRxPin(false);
     }
-    secOn = false;
-    secHz = 0;
-    oAt   = -1;
-    oHold = false;
+    secOn  = false;
+    secHz  = 0;
+    oAt    = -1;
+    oHold  = false;
+    othSub = 0;
 }
 
 /* The members of the watch from what the UI asked, the main chip on X, the
@@ -555,7 +623,8 @@ static void wReset(freq_t mainHz)
         for(uint8_t k = 0; k < wMainN; k++) if(wMain[k].hz == hz) dup = true;
         for(uint8_t k = 0; k < wOthN; k++)  if(wOth[k].hz == hz)  dup = true;
         if(dup) continue;
-        wMem_t mb = { hz, (uint8_t) ((i == 0) ? W_APRS : W_VFO) };
+        wMem_t mb = { hz, (uint8_t) ((i == 0) ? W_APRS : W_VFO),
+                      wWantTone[i], wWantDcs[i] };
         if(chipFor(hz) == cur) { if(wMainN < 2) wMain[wMainN++] = mb; }
         else                   { if(wOthN < 2)  wOth[wOthN++]   = mb; }
     }
@@ -567,7 +636,8 @@ static void wReset(freq_t mainHz)
     else
     {
         bool same = secOn && (secHz == wOth[0].hz);
-        if(!same) othSetup(wOth[0].hz, wOth[0].role);
+        if(!same) othSetup(&wOth[0]);
+        else      setSubAudioOn(otherChip(), wOth[0].tone, wOth[0].dcs, &othSub);
         oAt   = 0;
         oNext = (wOthN > 1) ? 1 : 0;
         oHold = false;
@@ -612,7 +682,7 @@ static void mainStep(long long now)
         mHold = false;
         mT    = now;
         applyAf();
-        mainTune(wMain[mAt].hz);
+        mainTuneSub(wMain[mAt].hz, wMain[mAt].tone, wMain[mAt].dcs);
         return;
     }
     if((now - mT) < W_SETTLE) return;
@@ -647,7 +717,7 @@ static void othStep(long long now)
             oNext = (uint8_t) ((oNext + 1u) % wOthN);
             oT    = now;
             applyAf();
-            othTune(wOth[oAt].hz, wOth[oAt].role);
+            othTune(&wOth[oAt]);
         }
         return;
     }
@@ -1132,44 +1202,34 @@ void radio_setOpmode(const enum opmode mode)
     if(ready) setBandwidth();
 }
 
-/* CTCSS / DCS detection, as nicAI950 sets it up (level 0x46) */
-static uint8_t subMode = 0;         // 0 none, 1 CTCSS, 2 DCS normal, 3 DCS inverted
-
-static void setSubAudio(uint16_t tone, uint8_t dcs)
-{
-    if(dcs_selValid(dcs))
-    {
-        bool     inv  = (dcs > DCS_CODE_COUNT);
-        uint32_t word = dcs_codeWord(inv ? (uint8_t) (dcs - DCS_CODE_COUNT) : dcs);
-        writeReg(0x07, 0x4AD7);
-        writeReg(0x08, (uint16_t) (word & 0x0FFF));
-        writeReg(0x08, (uint16_t) (0x8000 | ((word >> 12) & 0x0FFF)));
-        writeReg(0x51, 0x0046);
-        subMode = inv ? 3 : 2;
-    }
-    else if((dcs == 0) && (tone != 0))
-    {
-        uint32_t word = ((uint32_t) tone * 2064888u + 500000u) / 1000000u;
-        writeReg(0x07, (uint16_t) (word & 0x1FFF));
-        writeReg(0x07, 0x21CD);
-        writeReg(0x51, 0x1046);
-        subMode = 1;
-    }
-    else
-    {
-        writeReg(0x51, 0x0000);
-        subMode = 0;
-    }
-}
-
 bool radio_checkRxDigitalSquelch()
 {
-    if(!ready || (radioStatus != RX) || (subMode == 0)) return false;
+    if(!ready || (radioStatus != RX)) return false;
 
-    uint16_t r = readReg(0x0C);
-    if(subMode == 1) return (r & 0x0C00) == 0x0400;
+    /* the watch: the chip and the tone of the VFO the speaker plays */
+    uint8_t chip = cur, mode = subMode;
+    if(pickSrc() == 2) { chip = otherChip(); mode = othSub; }
+    if(mode == 0) return false;
+
+    uint16_t r = bkRead(chip, 0x0C);
+    if(mode == 1) return (r & 0x0C00) == 0x0400;
     if((r & 0x0C00) != 0) return false;
-    return (r >> 14) == ((subMode == 2) ? 1 : 2);
+    return (r >> 14) == ((mode == 2) ? 1 : 2);
+}
+
+/*
+ * True when the VFO the speaker plays asks for a tone squelch of its own:
+ * the one in use (X), or the one a chip of the watch holds. OpMode_FM gates
+ * the audio with it instead of the setting of X alone.
+ */
+bool radio_rt950ToneOn(void)
+{
+    bool x = (config->rxToneEn != 0) || (config->rxDcs != 0);
+    if(!ready || (radioStatus != RX)) return x;
+    int8_t s = pickSrc();
+    if((s == 1) && (mAt >= 0)) return (wMain[mAt].tone != 0) || (wMain[mAt].dcs != 0);
+    if((s == 2) && (oAt >= 0)) return (wOth[oAt].tone != 0) || (wOth[oAt].dcs != 0);
+    return x;
 }
 
 /*
@@ -1432,7 +1492,11 @@ void radio_enableTx()
         writeReg(0x07, 0x4AD7);
         writeReg(0x08, (uint16_t) (word & 0x0FFF));
         writeReg(0x08, (uint16_t) (0x8000 | ((word >> 12) & 0x0FFF)));
-        writeReg(0x51, (uint16_t) (0x8046 | (inv ? 0x2000 : 0)));
+        /* BK4829: bit 13 SET = normal code, cleared = inverted, as the stock
+         * V0.27 (0x0800D3D4: 0xA000, 0x8000 for type 3 only) and the RM-08
+         * V0.15; the opposite (nicAI950) went out inverted (user test 14/12:
+         * RT-950 "N" only heard as "I" by the RM-08). */
+        writeReg(0x51, (uint16_t) (0x8046 | (inv ? 0 : 0x2000)));
     }
     else if((config->txToneEn != 0) && (config->txTone != 0))
     {

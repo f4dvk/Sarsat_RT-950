@@ -213,6 +213,14 @@ bool btlink_chanPlace(const void *channel, int32_t *lat, int32_t *lon)
     return true;
 }
 
+/* the place typed on the radio (its channel table): has false = none */
+void btlink_chanPlaceSet(void *channel, bool has, int32_t lat, int32_t lon)
+{
+    geo_t *g = &((channel_t *) channel)->ch_location;
+    if(has) placeSet(g, lat, lon);
+    else    memset(g, 0, sizeof(*g));
+}
+
 static void chanToWire(const channel_t *c, uint8_t *w)
 {
     int32_t lat = BTL_CH_NOPOS, lon = BTL_CH_NOPOS;

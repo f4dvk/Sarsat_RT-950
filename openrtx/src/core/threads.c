@@ -203,14 +203,18 @@ void *ui_threadFunc(void *arg)
             // taking turns where they share one (radio_RT950.c, the watch);
             // the decoder runs while no VFO is heard.
             {
-                extern bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz);
+                extern bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz,
+                                             const uint16_t yTone[2], const uint8_t yDcs[2]);
                 extern bool sat_aprsWanted(void);
                 bool   act = false;
                 bool   fm  = (state.channel.mode == OPMODE_FM);
                 /* a satellite followed: no watch, the receiver stays on it */
                 bool   sat = state.sat_on;
                 freq_t sec = (fm && !sat) ? rt950_aprsVfoFreq(&state, &act) : 0;
-                freq_t y[2] = { 0, 0 };
+                freq_t   y[2]  = { 0, 0 };
+                /* each watched VFO keeps its own tone squelch */
+                uint16_t yt[2] = { 0, 0 };
+                uint8_t  yd[2] = { 0, 0 };
                 uint8_t a = state.settings.aprs_vfo;
                 if(fm && !sat && (state.settings.dw_off == 0))
                 {
@@ -224,10 +228,16 @@ void *ui_threadFunc(void *arg)
                         if((i == sel) || (i == (uint8_t) (a - 1))) continue;
                         uint8_t d = (uint8_t) ((i + 3 - sel) % 3);
                         const vfoMem_t *v = (d == 1) ? &state.vfo_other : &state.vfo_third;
-                        if(v->ch.mode == OPMODE_FM) y[n++] = v->ch.rx_frequency;
+                        if(v->ch.mode == OPMODE_FM)
+                        {
+                            yt[n] = v->ch.fm.rxToneEn ? ctcss_tone[v->ch.fm.rxTone] : 0;
+                            yd[n] = v->ch.fm.rxDcs;
+                            y[n++] = v->ch.rx_frequency;
+                        }
                     }
                 }
-                bool dual = radio_rt950Watch(sec, y[0], y[1], state.channel.rx_frequency);
+                bool dual = radio_rt950Watch(sec, y[0], y[1], state.channel.rx_frequency,
+                                             yt, yd);
                 if((state.settings.aprs_fm_off == 0) && fm && (act || dual))
                     rtx_cfg.aprsListen = true;
                 /* its APRS digipeater (ISS on 145.825): the decoder on it */

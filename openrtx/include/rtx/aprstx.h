@@ -71,6 +71,23 @@ void    aprstx_carrier(uint32_t mW);
 /* The calibration tone or carrier is on the air. */
 bool    aprstx_calOn(void);
 
+/*
+ * The frame the digipeater has just repeated, for the pop-up: true, with
+ * what is left of its path ("WIDE2-1"), when one was repeated in the last
+ * two seconds. The record is taken: it is reported once only.
+ */
+bool    aprstx_digiTake(char *txt, int cap);
+
+/* Frames repeated and duplicates dropped since power on. */
+void    aprstx_digiStats(uint32_t *repeated, uint32_t *dupes);
+
+/*
+ * Time left before the next beacon, in seconds (0: due now, or waiting for a
+ * free channel). false when the beacon is off, or follows the speed and the
+ * turns (smart beaconing) instead of a timer.
+ */
+bool    aprstx_nextIn(uint32_t *secs);
+
 #ifdef __cplusplus
 }
 #endif

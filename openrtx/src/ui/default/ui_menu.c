@@ -784,6 +784,36 @@ static bool menuChannelDelAsked(uint8_t sel)
     return ((getTick() - ui_chListDelAt) < 3000) && (ui_chListDelPos == sel);
 }
 
+/* the place of a channel's station, typed on the radio (the table): kept
+ * as the application gives it, see btlink_RD55.c */
+static void chPlaceSet(channel_t *ch, bool has, int32_t lat, int32_t lon)
+{
+    btlink_chanPlaceSet(ch, has, lat, lon);
+}
+
+/* "JN18DU" (or the four first characters) to the middle of the square */
+static bool chLocatorParse(const char *t, int32_t *lat, int32_t *lon)
+{
+    char   c[6];
+    size_t n = strlen(t);
+    if((n != 4) && (n != 6)) return false;
+    for(size_t i = 0; i < n; i++)
+        c[i] = (char) (((t[i] >= 'a') && (t[i] <= 'z')) ? t[i] - 32 : t[i]);
+    if((c[0] < 'A') || (c[0] > 'R') || (c[1] < 'A') || (c[1] > 'R')) return false;
+    if((c[2] < '0') || (c[2] > '9') || (c[3] < '0') || (c[3] > '9')) return false;
+    int32_t lo = (c[0] - 'A') * 20000000 + (c[2] - '0') * 2000000 - 180000000;
+    int32_t la = (c[1] - 'A') * 10000000 + (c[3] - '0') * 1000000 - 90000000;
+    if(n == 6)
+    {
+        if((c[4] < 'A') || (c[4] > 'X') || (c[5] < 'A') || (c[5] > 'X')) return false;
+        lo += (c[4] - 'A') * 83333 + 41667;
+        la += (c[5] - 'A') * 41667 + 20833;
+    }
+    else { lo += 1000000; la += 500000; }
+    *lat = la; *lon = lo;
+    return true;
+}
+
 /*
  * Where the station of a channel is: its locator (given by the application
  * with the repeater lists) and, once the GPS has a fix, how far and in which
@@ -826,6 +856,115 @@ static void menuFreqText(char *t, size_t n, uint32_t hz)
     sniprintf(t, n, "%lu.%04lu", (unsigned long) (hz / 1000000u),
               (unsigned long) ((hz % 1000000u) / 100u));
 }
+
+#ifdef PLATFORM_RT950
+/*
+ * ChList nearest first (user, 2026-12-13): the list is shown sorted by the
+ * distance from the GPS position of the radio, the channels without a
+ * locator after them in their storage order, the APRS channel last. Only
+ * the display: the storage, and up/down on the memory screen, keep their
+ * order. Every channel is read once when the list opens (reading them at
+ * each key was slow), again when the list changed or the radio moved.
+ * Without a GPS position the storage order is kept.
+ */
+#define CH_ORD_MOVE_M   3000u                       /* sorted again past this */
+
+static uint32_t chOrdK[RD55_USER_CHANNELS];         /* distance /10 m << 8 | position */
+static uint16_t chOrdN = 0xFFFF;                    /* entries, 0xFFFF = to build     */
+static int32_t  chOrdLa, chOrdLo;                   /* sorted from there, 1e-5 deg    */
+static bool     chOrdGeo;                           /* there was a position           */
+
+void ui_chOrderReset(void)
+{
+    chOrdN = 0xFFFF;
+}
+
+static void chOrdBuild(void)
+{
+    uint16_t n = cps_rd55_channelCount();
+    if(n > RD55_USER_CHANNELS) n = RD55_USER_CHANNELS;
+    int32_t hla = 0, hlo = 0;
+    chOrdGeo = declog_herePos(&hla, &hlo);
+    chOrdLa  = hla;
+    chOrdLo  = hlo;
+
+    for(uint16_t i = 0; i < n; i++)
+    {
+        uint32_t  d = 0xFFFFFFu;                    /* no place: after the others */
+        channel_t ch;
+        int32_t   la, lo;
+        uint32_t  m;
+        uint16_t  b;
+        if(chOrdGeo && (cps_readChannel(&ch, i) != -1) && btlink_chanPlace(&ch, &la, &lo) &&
+           aprs_geo(hla, hlo, la / 10, lo / 10, &m, &b))
+            d = ((m / 10u) < 0xFFFFFEu) ? (m / 10u) : 0xFFFFFEu;
+        chOrdK[i] = (d << 8) | i;
+    }
+
+    /* insertion: at most 199 entries; equal distances keep the storage order */
+    for(uint16_t i = 1; i < n; i++)
+    {
+        uint32_t k = chOrdK[i];
+        uint16_t j = i;
+        while((j > 0) && (chOrdK[j - 1] > k))
+        {
+            chOrdK[j] = chOrdK[j - 1];
+            j--;
+        }
+        chOrdK[j] = k;
+    }
+    chOrdN = n;
+}
+
+/* the storage position of the entry `idx` of the list as shown */
+uint16_t ui_chListPos(uint16_t idx)
+{
+    uint16_t n = cps_rd55_channelCount();
+    if(chOrdN != n) chOrdBuild();
+    if(idx < chOrdN) return (uint16_t) (chOrdK[idx] & 0xFFu);
+    return cps_rd55_listPos(idx);
+}
+
+/* the entry of the list showing the storage position `pos` */
+uint16_t ui_chListIdx(uint16_t pos)
+{
+    uint16_t n = cps_rd55_channelCount();
+    if(chOrdN != n) chOrdBuild();
+    if(pos >= n) return n;                          /* the APRS channel */
+    for(uint16_t i = 0; i < chOrdN; i++)
+        if((chOrdK[i] & 0xFFu) == pos) return i;
+    return pos;
+}
+
+/* the radio moved, or got its position: sorted again, the cursor kept on
+ * the channel it was on */
+static void chOrdFollow(ui_state_t *ui)
+{
+    uint16_t n = cps_rd55_channelCount();
+    if(chOrdN != n) return;                         /* built at the first use */
+    int32_t  hla, hlo;
+    uint32_t m;
+    uint16_t b;
+    bool     geo  = declog_herePos(&hla, &hlo);
+    bool     redo = (geo != chOrdGeo);
+    if(geo && !redo)
+        redo = aprs_geo(chOrdLa, chOrdLo, hla, hlo, &m, &b) && (m >= CH_ORD_MOVE_M);
+    if(!redo) return;
+
+    uint16_t keep = ui_chListPos(ui->menu_selected);
+    chOrdBuild();
+    uint16_t at = ui_chListIdx(keep);
+    ui->menu_selected = (uint8_t) ((at > 254) ? 254 : at);
+}
+#else
+void     ui_chOrderReset(void)       { }
+uint16_t ui_chListPos(uint16_t idx)  { return cps_rd55_listPos(idx); }
+uint16_t ui_chListIdx(uint16_t pos)
+{
+    uint16_t n = cps_rd55_channelCount();
+    return (pos >= n) ? n : pos;
+}
+#endif
 
 #ifndef PLATFORM_RT950
 /*
@@ -890,7 +1029,7 @@ static void menuChannelNative(uint8_t sel)
     d->accent = (uint16_t) (((ac.r >> 3) << 11) | ((ac.g >> 2) << 5) | (ac.b >> 3));
     sniprintf(d->title, sizeof(d->title), "%s", currentLanguage->channels);
 
-    if(cps_readChannel(&ch, cps_rd55_listPos(sel)) != -1)
+    if(cps_readChannel(&ch, ui_chListPos(sel)) != -1)
     {
         char t[16], loc[7];
         sniprintf(d->line[0], sizeof(d->line[0]), "%s", ch.name);
@@ -935,7 +1074,7 @@ static void menuChannelNative(uint8_t sel)
     if(first + 6 > count) first = (count > 6) ? (uint16_t) (count - 6) : 0;
     for(uint8_t i = 0; (i < 6) && (first + i < count); i++)
     {
-        if(cps_readChannel(&ch, cps_rd55_listPos(first + i)) == -1) break;
+        if(cps_readChannel(&ch, ui_chListPos(first + i)) == -1) break;
         char t[16];
         menuFreqText(t, sizeof(t), ch.rx_frequency);
         sniprintf(d->tag[i], sizeof(d->tag[i]), "%02u", (unsigned) (first + i + 1));
@@ -965,10 +1104,10 @@ static void menuChannelNative(uint8_t sel)
  * (user, 2026-12-13: a table, not the Channels menu). A copy is edited: the
  * radio stays where it is, nothing is stored before "Enregistrer".
  * --------------------------------------------------------------------- */
-enum { CE_NAME, CE_FREQ, CE_SHIFT, CE_TXTONE, CE_RXTONE, CE_POWER, CE_WIDTH, CE_MODE, CE_SAVE, CE_ROWS };
+enum { CE_NAME, CE_FREQ, CE_SHIFT, CE_TXTONE, CE_RXTONE, CE_POWER, CE_WIDTH, CE_MODE, CE_LOC, CE_SAVE, CE_ROWS };
 
 static const char *const ceLabel[CE_ROWS] =
-    { "Nom", "RX", "Decal", "Ton TX", "Ton RX", "Puiss", "Larg", "Mode", "MENU" };
+    { "Nom", "RX", "Decal", "Ton TX", "Ton RX", "Puiss", "Larg", "Mode", "Locator", "MENU" };
 static const int32_t ceShift[9] =
     { 0, -600000, 600000, -1600000, 1600000, -7600000, 7600000, -9400000, 9400000 };
 static const uint32_t cePower[3] = { 1000, 2500, 5000 };
@@ -979,7 +1118,7 @@ static uint8_t   ceRow;
 static bool      ceEdit;            /* the field under the cursor is being changed   */
 static bool      ceDirty;           /* something changed since it was read           */
 static bool      ceQuit;            /* EXIT given once with changes not stored       */
-static bool      ceName;            /* the name editor works for the table           */
+static uint8_t   ceName;            /* the text editor works for the table: 1 name, 2 locator */
 static char      ceNum[8];          /* digits typed: frequency or shift              */
 static bool      ceNeg;             /* sign of the shift typed                       */
 
@@ -991,25 +1130,38 @@ bool ui_chEditOpen(uint8_t listIndex)
     if(cps_readChannel(&ceCh, listIndex) == -1) return false;
     cePos   = listIndex;
     ceRow   = 0;
-    ceEdit  = ceDirty = ceQuit = ceName = false;
+    ceEdit  = ceDirty = ceQuit = false;
+    ceName  = 0;
     return true;
 }
 
 /* the name editor closed: true when it was opened from the table */
 bool ui_chEditBack(void)
 {
-    bool was = ceName;
-    ceName = false;
+    bool was = (ceName != 0);
+    ceName = 0;
     return was;
 }
 
 /* the name typed, for the table: false when the editor was not opened by it */
 bool ui_chEditNameTake(const char *name)
 {
-    if(!ceName) return false;
+    if(ceName == 0) return false;
     size_t m = strlen(name), s0 = 0;
     while((m > 0) && (name[m - 1] == ' ')) m--;
     while((s0 < m) && (name[s0] == ' ')) s0++;
+    if(ceName == 2)
+    {
+        /* the locator: empty removes the position, a wrong one changes nothing */
+        char    t[8] = "";
+        int32_t la, lo;
+        geo_t   was = ceCh.ch_location;
+        if(m - s0 < sizeof(t)) memcpy(t, name + s0, m - s0);
+        if(m == s0) chPlaceSet(&ceCh, false, 0, 0);
+        else if(chLocatorParse(t, &la, &lo)) chPlaceSet(&ceCh, true, la, lo);
+        if(memcmp(&was, &ceCh.ch_location, sizeof(was)) != 0) ceDirty = true;
+        return true;
+    }
     if(m > s0)
     {
         if(m - s0 > sizeof(ceCh.name) - 1) m = s0 + sizeof(ceCh.name) - 1;
@@ -1074,6 +1226,15 @@ static void ceValue(uint8_t row, char *o, size_t n)
             break;
         case CE_WIDTH: sniprintf(o, n, "%s", (ceCh.bandwidth == BW_12_5) ? "etroit 12.5" : "large 25"); break;
         case CE_MODE:  sniprintf(o, n, "%s", ceCh.am ? "AM (RX)" : (ceCh.discri ? "DISC" : "FM")); break;
+        case CE_LOC:
+        {
+            char     loc[7];
+            uint32_t d;
+            uint16_t bg;
+            (void) menuChannelPlace(&ceCh, loc, &d, &bg);
+            sniprintf(o, n, "%s", (loc[0] != '\0') ? loc : "aucun");
+            break;
+        }
         default:
             sniprintf(o, n, "%s", ceDirty ? "Enregistrer" : "Enregistrer (inchange)");
             break;
@@ -1218,10 +1379,18 @@ bool ui_chEditKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
     else if(down) ceRow = (ceRow + 1 >= CE_ROWS) ? 0 : (uint8_t) (ceRow + 1);
     else if(msg.keys & KEY_ENTER)
     {
-        if(ceRow == CE_NAME)
+        if((ceRow == CE_NAME) || (ceRow == CE_LOC))
         {
-            /* the name editor of the radio, which gives the name back */
-            sniprintf(ui->bn_buf, sizeof(ui->bn_buf), "%.12s", ceCh.name);
+            /* the text editor of the radio, which gives the text back */
+            if(ceRow == CE_NAME) sniprintf(ui->bn_buf, sizeof(ui->bn_buf), "%.12s", ceCh.name);
+            else
+            {
+                char     loc[7];
+                uint32_t d;
+                uint16_t bg;
+                (void) menuChannelPlace(&ceCh, loc, &d, &bg);
+                sniprintf(ui->bn_buf, sizeof(ui->bn_buf), "%s", loc);
+            }
             ui->bn_cur = (uint8_t) strlen(ui->bn_buf);
             if(ui->bn_cur >= BOOTNAME_LEN) ui->bn_cur = BOOTNAME_LEN - 1;
             ui->bn_key  = 0;
@@ -1231,7 +1400,7 @@ bool ui_chEditKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
             ui->bn_msgto = false;
             ui->bn_dircall = false;
             ui->bn_freemsg = false;
-            ceName = true;
+            ceName = (ceRow == CE_NAME) ? 1 : 2;
             state.ui_screen = MENU_BOOTNAME;
         }
         else if(ceRow == CE_SAVE)
@@ -1242,6 +1411,12 @@ bool ui_chEditKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
                 /* the radio is on this channel: it follows */
                 (void) ui_loadChannel((int16_t) cePos, sync_rtx);
                 *sync_rtx = true;
+            }
+            /* the locator may have moved it in the list: the cursor follows */
+            ui_chOrderReset();
+            {
+                uint16_t at = ui_chListIdx(cePos);
+                ui->menu_selected = (uint8_t) ((at > 254) ? 254 : at);
             }
             return false;
         }
@@ -1296,13 +1471,13 @@ void _ui_drawChEdit(ui_state_t *ui)
     _ui_drawStatusBar(title, false);
     for(uint8_t i = 0; i < CE_ROWS; i++)
     {
-        int16_t y   = (int16_t) (27 + i * 10);
+        int16_t y   = (int16_t) (26 + i * 9);         /* ten rows above the hint */
         bool    sel = (i == ceRow);
         color_t fg  = th_text;
         if(sel)
         {
             point_t r = {0, (int16_t) (y - 8)};
-            gfx_drawRect(r, SCREEN_W, 10, ceEdit ? yellow_fab413 : color_white, true);
+            gfx_drawRect(r, SCREEN_W, 9, ceEdit ? yellow_fab413 : color_white, true);
             fg = color_black;
         }
         ceValue(i, v, sizeof(v));
@@ -1321,6 +1496,7 @@ void _ui_drawMenuChannel(ui_state_t* ui_state)
     _ui_drawStatusBar(currentLanguage->channels, false);
 #if defined(PLATFORM_RT950)
     /* drawn full screen at the panel resolution, the RD-55 list is not shown */
+    chOrdFollow(ui_state);
     menuChannelNative(ui_state->menu_selected);
 #elif defined(PLATFORM_RD55)
     {

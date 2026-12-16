@@ -41,6 +41,7 @@
 #include "core/dcs.h"
 #include "ui/utils.h"
 #include "rtx/rtx.h"
+#include "rtx/aprstx.h"
 #include "rtx/decoders.h"
 #include "protocols/DECODERS/declog.h"
 #include "protocols/DECODERS/decoder.h"
@@ -905,11 +906,13 @@ static void drawBottom(const char *hintL, const char *hintR)
         }
     }
 
+    int16_t xr = SCREEN_W - 3;
 #ifdef CONFIG_RTC
     char clk[12];
     datetime_t t = utcToLocalTime(last_state.time, last_state.settings.utc_timezone);
     snprintf(clk, sizeof(clk), "%02d:%02d", t.hour, t.minute);
-    aa_textR(AA_TINY, SCREEN_W - 3, BOT_Y, c_cyan, clk);
+    aa_textR(AA_TINY, xr, BOT_Y, c_cyan, clk);
+    xr = (int16_t) (xr - aa_width(AA_TINY, clk) - 6);
 #elif defined(PLATFORM_RD55) && defined(CONFIG_GPS)
     /* GPS, bottom right (no clock on this radio): nothing when it is off,
      * "GPS" in red while it searches, green with the satellites used once it
@@ -925,8 +928,19 @@ static void drawBottom(const char *hintL, const char *hintR)
             snprintf(g, sizeof(g), "GPS %u", last_state.gps_data.satellites_tracked);
             aa_textR(AA_TINY, SCREEN_W - 3, BOT_Y, c_green, g);
         }
+        xr = (int16_t) (xr - aa_width(AA_TINY, "GPS 00") - 6);
     }
 #endif
+
+    /* beacon on the timer: how long before the next frame goes out */
+    uint32_t bcn = 0;
+    if((last_state.channel.mode == OPMODE_FM) && aprstx_nextIn(&bcn))
+    {
+        char b[14];
+        snprintf(b, sizeof(b), "BCN %lu:%02lu", (unsigned long) (bcn / 60),
+                 (unsigned long) (bcn % 60));
+        aa_textR(AA_TINY, xr, BOT_Y, (bcn <= 10) ? c_mag : c_label, b);
+    }
 }
 
 /* ------------------------------------------------------------------------
@@ -1022,8 +1036,16 @@ static void drawAprsPopup(ui_state_t *ui)
         snprintf(kind, sizeof(kind), "%s", k);
     }
     aa_glow(AA_VAL, (int16_t) (x + 30), (int16_t) (y + 14), c_white, mix(c_bg, ic, 110), call, 0);
+    int16_t xk = (int16_t) (x + 30);
     if(kind[0] != '\0')
-        aa_text(AA_TINY, (int16_t) (x + 30), (int16_t) (y + 24), ic, kind);
+        xk = (int16_t) (aa_text(AA_TINY, xk, (int16_t) (y + 24), ic, kind) + 5);
+    /* the digipeater repeated this frame: what is left of its path */
+    if(ui->aprs_digi[0] != '\0')
+    {
+        char rp[20];
+        snprintf(rp, sizeof(rp), "RPT %s", ui->aprs_digi);
+        aa_text(AA_TINY, xk, (int16_t) (y + 24), c_green, rp);
+    }
     if(e.count > 1)
     {
         char c[8];
@@ -1102,6 +1124,7 @@ bool ui_rt950Pop(ui_state_t *ui, rt950Pop_t *o)
     snprintf(o->call, sizeof(o->call), "%s", t);
     o->count  = e.count;
     o->rssi   = e.rssi;
+    snprintf(o->digi, sizeof(o->digi), "%s", ui->aprs_digi);
     o->hasGeo = e.hasGeo;
     o->brg    = e.brg;
     o->dist_m = e.dist_m;

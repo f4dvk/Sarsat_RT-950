@@ -46,6 +46,13 @@
 
 #pragma GCC optimize("O2")
 
+/*
+ * Code of this file that does not need the fast half of the flash
+ * (linker_script.ld, _hot_end): drawn only when something changes, a few
+ * times a second at most.
+ */
+#define COLD __attribute__((section(".coldtext")))
+
 #define PANEL_W     240
 #define PANEL_H     320
 
@@ -584,7 +591,9 @@ static uint32_t barSig(void)
     uint32_t x = panel.status | ((uint32_t) panel.active << 4) | (panel.locked ? 0x80u : 0u)
                | ((uint32_t) (panel.rxRow & 3) << 24) | ((panel.rxRow >= 0) ? 0x40000000u : 0u)
                | ((uint32_t) panel.charge << 8) | ((uint32_t) (panel.vbat / 100) << 16);
-    return fnv(2166136261u, &x, sizeof(x));
+    uint32_t y = panel.gps | ((uint32_t) panel.sats << 2) | ((uint32_t) panel.bt << 8)
+               | ((uint32_t) panel.bcn << 11) | ((uint32_t) panel.bcnSec << 12);
+    return fnv(fnv(2166136261u, &x, sizeof(x)), &y, sizeof(y));
 }
 
 /* lit segments of the S-meter, 0..22, on the scale of the RD-55 screen
@@ -728,8 +737,66 @@ static void slant(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint16_t lean,
         fill((uint16_t) (x + (lean * (h - 1 - r)) / (h - 1)), (uint16_t) (y + r), w, 1, c);
 }
 
-/* status bar: slanted "VFO A" tab, RX / TX / STBY, battery gauge */
-static void drawBar(void)
+/* a small one-bit picture, the most significant bit of a row at its left */
+COLD static void glyph(uint16_t x, uint16_t y, uint8_t w, uint8_t h,
+                       const uint16_t *rows, uint16_t fg)
+{
+    for(uint8_t r = 0; r < h; r++)
+        for(uint8_t c = 0; c < w; c++)
+            if(rows[r] & (1u << (w - 1 - c)))
+                fill((uint16_t) (x + c), (uint16_t) (y + r), 1, 1, fg);
+}
+
+/*
+ * Left of the status bar, in the place the "VFO A" tab used to take (the
+ * letter is on the plate of every VFO block anyway, user 2026-12-16): the
+ * GPS, the Bluetooth link and the countdown to the next APRS beacon.
+ */
+COLD static void drawBarLeft(void)
+{
+    /* map pin, 11 x 14 */
+    static const uint16_t pin[14] =
+    {
+        0x0F8, 0x1FC, 0x306, 0x272, 0x2DA, 0x2DA, 0x272,
+        0x306, 0x1FC, 0x0F8, 0x070, 0x070, 0x020, 0x020
+    };
+    /* Bluetooth rune, 9 x 15 */
+    static const uint16_t bt[15] =
+    {
+        0x010, 0x018, 0x014, 0x012, 0x091, 0x052, 0x034,
+        0x018, 0x034, 0x052, 0x091, 0x012, 0x014, 0x018,
+        0x010
+    };
+    /* up arrow: the beacon about to be transmitted, 7 x 7 */
+    static const uint16_t up[7] = { 0x008, 0x01C, 0x03E, 0x008, 0x008, 0x008, 0x008 };
+    char s[12];
+
+    if(panel.gps != 0)
+    {
+        glyph(3, 5, 11, 14, pin, (panel.gps == 2) ? C_GREEN : C_DIM);
+        if(panel.gps == 2)
+        {
+            snprintf(s, sizeof(s), "%u", (unsigned) panel.sats);
+            drawText(16, 6, 14, 14, &UbuntuRegular6pt7b, 11, s, C_GREEN, C_BG);
+        }
+    }
+    if(panel.bt != 0)
+        glyph(32, 4, 9, 15, bt, (panel.bt == 2) ? C_CYAN : C_DIM);
+
+    /* beacon: minutes and seconds before the next frame, magenta in the
+     * last ten seconds */
+    if(panel.bcn != 0)
+    {
+        uint16_t c = (panel.bcnSec <= 10) ? C_MAGENTA : C_AMBER;
+        snprintf(s, sizeof(s), "%u:%02u", (unsigned) (panel.bcnSec / 60),
+                 (unsigned) (panel.bcnSec % 60));
+        glyph(45, 8, 7, 7, up, c);
+        drawText(54, 6, 34, 14, &UbuntuRegular6pt7b, 11, s, c, C_BG);
+    }
+}
+
+/* status bar: GPS, Bluetooth and beacon, RX / TX / STBY, battery gauge */
+COLD static void drawBar(void)
 {
     static const char *const st[] = { "STBY", "RX", "TX" };
     static const uint16_t    sc[] = { C_DIM, C_GREEN, C_TX };
@@ -738,14 +805,8 @@ static void drawBar(void)
 
     fill(0, 0, PANEL_W, BAR_H, C_BG);
 
-    /* tab: cyan plate with a slanted end, dark text */
-    /* the tab: the VFO in use, or in green the one the watch plays */
-    uint16_t tc = (meterRow() != panel.active) ? C_GREEN : C_CYAN;
-    fill(0, 2, 74, 20, tc);
-    for(uint16_t r = 0; r < 20; r++)
-        fill(74, (uint16_t) (2 + r), (uint16_t) ((19 - r) / 2 + 1), 1, tc);
-    snprintf(s, sizeof(s), "VFO %c", 'A' + meterRow());
-    drawText(4, 3, 68, 18, &UbuntuRegular12pt7b, 16, s, C_BG, tc);
+    /* GPS, Bluetooth, beacon countdown */
+    drawBarLeft();
 
     /* state, with its lamp; LOCK in its place while the keypad is locked
      * (the lamp keeps the state) */
@@ -1159,8 +1220,8 @@ static void drawGeo(uint16_t brg, uint32_t dist_m)
  * (16, 12, 9 then 6 points, from "first"): a long callsign or a long line of
  * the station sheet was cut at the edge of its box (user, 2026-12-05).
  */
-static void fitText(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t first,
-                    const char *t, uint16_t fg, uint16_t bg)
+COLD static void fitText(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t first,
+                         const char *t, uint16_t fg, uint16_t bg)
 {
     static const GFXfont *const f[4] = { &UbuntuRegular16pt7b, &UbuntuRegular12pt7b,
                                          &UbuntuRegular9pt7b, &UbuntuRegular6pt7b };
@@ -1171,7 +1232,7 @@ static void fitText(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint8_t firs
 }
 
 /* countdown: slanted segments emptying, magenta to cyan */
-static void popCountdown(uint8_t from, uint8_t to)
+COLD static void popCountdown(uint8_t from, uint8_t to)
 {
     for(uint8_t i = from; i < to; i++)
     {
@@ -1183,7 +1244,7 @@ static void popCountdown(uint8_t from, uint8_t to)
 
 /* fb: the RD-55 screen with its own pop-up, from which the symbol of the
  * station is taken (rows 28..49, columns 7..28), each pixel doubled */
-static void drawPopup(bool full, const uint8_t *fb)
+COLD static void drawPopup(bool full, const uint8_t *fb)
 {
     uint8_t  left = pop.left;
     pop.left = 0;
@@ -1231,7 +1292,21 @@ static void drawPopup(bool full, const uint8_t *fb)
             xk = (uint16_t) (xk - 6);
         }
         fitText(58, POP_HDR_Y + 4, (uint16_t) (xc - 58), 30, 0, pop.call, C_TEXT, C_NAVY);
-        fitText(58, POP_HDR_Y + 36, (uint16_t) (xk - 58), 16, 2, pop.kind, C_MAGENTA, C_NAVY);
+        uint16_t wk = (uint16_t) (xk - 58);
+        if(pop.digi[0] != '\0')
+        {
+            /* the digipeater repeated this frame: in green, after its type,
+             * with what is left of the path */
+            snprintf(s, sizeof(s), "RPT %s", pop.digi);
+            uint16_t w = (uint16_t) (textW(&UbuntuRegular9pt7b, s) + 8);
+            if(w < wk)
+            {
+                wk = (uint16_t) (wk - w);
+                drawText((uint16_t) (58 + wk + 8), POP_HDR_Y + 36, (uint16_t) (w - 8), 16,
+                         &UbuntuRegular9pt7b, 13, s, C_GREEN, C_NAVY);
+            }
+        }
+        fitText(58, POP_HDR_Y + 36, wk, 16, 2, pop.kind, C_MAGENTA, C_NAVY);
 
         /* details: six lines when the bottom shows where the station is */
         fill(0, POP_HDR_Y + POP_HDR_H, PANEL_W, (uint16_t) (PANEL_H - POP_HDR_Y - POP_HDR_H), C_BG);

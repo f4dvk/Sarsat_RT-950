@@ -314,6 +314,9 @@ typedef struct ui_state_t
     bool      hist_menu;          /* history opened from MENU -> Modes    */
     uint32_t  aprs_seq;           /* background APRS: last entry seen      */
     long long aprs_pop_until;     /* APRS popup deadline (getTick), 0 = none */
+    char      aprs_digi[10];      /* the pop-up frame was repeated by the
+                                   * digipeater: what is left of its path
+                                   * ("WIDE2-1"), "" when it was not       */
     freq_t    dec_prev_rx;        /* VFO before the mode retuned it       */
     freq_t    dec_prev_tx;
     bool      dec_retuned;

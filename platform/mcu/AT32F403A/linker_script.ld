@@ -122,6 +122,13 @@ SECTIONS
         *DECODERS_dec_sarsat*(.text .text.*)
         _hot_end = .;
 
+        /* Code of the files above that does not need to be fast: tagged
+         * COLD in the source (the status bar and the pop-ups of the display
+         * driver, the settings read by the user interface). It is drawn or
+         * called a few times a second at most, so the slow half of the
+         * flash costs nothing and the fast one stays for the loops. */
+        *(.coldtext .coldtext.*)
+
         /* the decoders that run from the RAM are left out here, see .data */
         *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_ft4.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_dec_hfaprs* *DECODERS_hfspec*) .text)
         *(EXCLUDE_FILE(*DECODERS_sstv_decoder* *DECODERS_dec_sstv* *DECODERS_cordic* *DECODERS_half_band_filter2* *DECODERS_pocsag* *DECODERS_flex* *DECODERS_dec_pocsag* *DECODERS_sonde_* *DECODERS_dec_sonde* *DECODERS_dec_ism* *DECODERS_ookpulse* *DECODERS_fskburst* *DECODERS_ais* *DECODERS_dsc* *DECODERS_dec_marine* *DECODERS_dec_acars* *rtl433_rtl433_glue* *rtl433_bitbuffer* *rtl433_util* *rtl433_bresser_5in1* *rtl433_bresser_6in1* *rtl433_bresser_7in1* *rtl433_lacrosse_tx34* *rtl433_lacrosse_tx35* *core_satorbit* *DECODERS_dec_ft8.c.o *DECODERS_dec_ft4.c.o *DECODERS_dec_cw* *DECODERS_dec_rtty* *DECODERS_dec_hfaprs* *DECODERS_hfspec*) .text.*)

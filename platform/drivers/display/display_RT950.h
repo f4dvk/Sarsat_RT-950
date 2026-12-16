@@ -54,6 +54,11 @@ typedef struct
     uint32_t   stepHz;      /* tuning step of the VFO in use              */
     uint8_t    sql;         /* squelch level                              */
     bool       locked;      /* keypad locked                              */
+    uint8_t    gps;         /* 0 off, 1 searching, 2 fix                  */
+    uint8_t    sats;        /* satellites used with a fix                 */
+    uint8_t    bt;          /* 0 off, 1 on, 2 the application is talking  */
+    uint8_t    bcn;         /* 1: APRS beacon on the timer                */
+    uint16_t   bcnSec;      /* seconds before the next beacon             */
     rt950Vfo_t vfo[3];      /* A, B, C                                    */
 }
 rt950Panel_t;
@@ -110,6 +115,8 @@ typedef struct
     uint8_t  hasGeo;        /* bearing and distance below are set         */
     uint16_t brg;           /* degrees                                    */
     uint32_t dist_m;
+    char     digi[10];      /* repeated by the digipeater: what is left of
+                             * the path ("WIDE2-1"), "" when it was not    */
     uint8_t  nlines;
     char     line[RT950_POP_LINES][26];
     uint16_t color[RT950_POP_LINES];    /* RGB565                         */
