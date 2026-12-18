@@ -189,6 +189,36 @@ static bool sbDue(const uint16_t *p, long long now)
     if(due) { sbLast = now; sbCourse = crs; }
     return due;
 }
+
+/*
+ * Time left before the next SmartBeaconing beacon, in seconds, for the
+ * screen: the rate of the speed in use, and the corner pegging as soon as
+ * the course has turned enough (the beacon then goes out at the end of the
+ * minimum time between two turn beacons). Changes nothing, unlike sbDue().
+ */
+static uint32_t sbLeft(const uint16_t *p, long long now)
+{
+    uint32_t v   = state.gps_data.speed;
+    long long sec = (now - sbLast) / 1000;
+
+    uint32_t rate = (v <= p[0]) ? p[2] : (v >= p[1]) ? p[3] : ((uint32_t) p[3] * p[1]) / v;
+    long long left = (long long) rate - sec;
+    if(left < 0) left = 0;
+
+    if(v > p[0])
+    {
+        int16_t dc = (int16_t) (state.gps_data.tmg_true - sbCourse);
+        if(dc < -180) dc += 360; else if(dc > 180) dc -= 360;
+        if(dc < 0) dc = (int16_t) -dc;
+        if(dc >= (int16_t) (p[4] + p[5] / v))
+        {
+            long long turn = (long long) p[6] - sec;
+            if(turn < 0) turn = 0;
+            if(turn < left) left = turn;
+        }
+    }
+    return (uint32_t) left;
+}
 #endif
 
 static volatile bool    aprsTxReq   = false;
@@ -212,6 +242,13 @@ extern "C" bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr);
 #ifdef PLATFORM_RT950
 /* the tone squelch of the VFO the speaker plays, the watch included */
 extern "C" bool radio_rt950ToneOn(void);
+// the APRS tones made by Tone1 of the BK4829 (radio_RT950.c), as the UV-K5
+// ports of the RP2040 project and the RM-08; the frame needs no audio buffer
+extern "C" void radio_rt950BkTone(uint16_t hz);
+extern "C" bool radio_rt950AfskStart(afsk_tx_t *t);
+extern "C" bool radio_rt950AfskDone(void);
+extern "C" void radio_rt950AfskStop(void);
+static bool aprsBk = false;             // the frame on the air goes by Tone1
 #endif
 #if defined(PLATFORM_DM1701) || defined(PLATFORM_MDUV3x0) || defined(PLATFORM_RD55)
 extern "C" void radio_txAudioSource(void);
@@ -313,6 +350,20 @@ extern "C" void aprstx_carrier(uint32_t mW)
 {
     aprsCalMwReq = mW;
     aprsCalReq   = (mW != 0);
+}
+
+/*
+ * DTMF of the keypad while transmitting (rtx/aprstx.h): the user interface
+ * leaves the key held here, the thread of the radio plays its tone pair in
+ * place of the microphone, as the stock firmware and the RM-08 do. '\0' when
+ * no key is held: the microphone comes back.
+ */
+static volatile char dtmfKeyReq = '\0';
+
+extern "C" __attribute__((section(".coldtext"), noinline)) void aprstx_dtmfKey(char digit)
+{
+    uint16_t lo, hi;
+    dtmfKeyReq = dtmf_pair(digit, &lo, &hi) ? digit : '\0';
 }
 
 extern "C" bool aprstx_calOn(void)
@@ -683,7 +734,10 @@ OpMode_FM::OpMode_FM() : rfSqlOpen(false), sqlOpen(false), enterRx(true),
                          aprsRun(false), aprsTxOn(false), aprsTxTail(0),
                          aprsTxPath(-1), aprsTxId(-1), aprsTxBuf(NULL),
                          aprsTxT0(0), aprsWaitT0(0), beaconNext(0), beaconMin(0),
-                         sideTone(false), toneLatch(false), pttTone(false), aprsCal(false), aprsCalLvl(0), aprsCalPh(0), aprsCalMw(0)
+                         sideTone(false), toneLatch(false), pttTone(false),
+                         dtmfOn(false), dtmfBlock(false), dtmfCur('\0'),
+                         dtmfLo(0), dtmfHi(0), dtmfPh1(0), dtmfPh2(0),
+                         dtmfT0(0), dtmfGap(0), aprsCal(false), aprsCalLvl(0), aprsCalPh(0), aprsCalMw(0)
 {
 }
 
@@ -818,6 +872,9 @@ bool OpMode_FM::startAprsTx(rtxStatus_t *const status)
         }
     }
 
+#ifdef PLATFORM_RT950
+    aprsBk = true;                          // openAprsTx: no audio buffer
+#endif
     if(!openAprsTx(status))
     {
         aprsTxState = APRSTX_FAIL;
@@ -827,6 +884,25 @@ bool OpMode_FM::startAprsTx(rtxStatus_t *const status)
     // full scale for the 8-bit PWM: the level (settings aprs_lvl) is the
     // HR_C6000 input gain, see radio_enableTx()
     afsk_begin(&aprsAfsk, frame, len, APRS_TX_RATE, APRS_TX_AMP, true, APRS_TX_DELAY_MS);
+
+#ifdef PLATFORM_RT950
+    // carrier with Tone1 on the mark, then the bits clocked out by the
+    // driver (TMR5); the amplitudes of afsk_begin are not used
+    status->txMcu = 1;
+    radio_rt950BkTone(1200);
+    keyAprsTx(status);
+    {
+        bool ok = radio_rt950AfskStart(&aprsAfsk);
+        status->opStatus = TX;
+        aprsTxOn    = true;
+        aprsCal     = false;
+        aprsTxTail  = 0;
+        aprsTxT0    = getTick();
+        aprsTxState = APRSTX_TX;
+        if(!ok) endAprsTx(status, APRSTX_FAIL);
+    }
+    return aprsTxOn;
+#endif
 
     // first block ready before the carrier, silence in the second one
     afsk_fill(&aprsAfsk, aprsTxBuf, APRS_TX_HALF);
@@ -932,6 +1008,106 @@ void OpMode_FM::endPttTone(rtxStatus_t *const status, bool backToMic)
     }
 }
 
+/*
+ * DTMF of the keypad during a PTT transmission: the tone pair in place of
+ * the microphone, on the audio path of the 1750 Hz key, for as long as the
+ * key is held (DTMF_MIN_MS at the least, so that a short press is still
+ * decoded, DTMF_MAX_MS at the most in case the key-up event is lost). The
+ * microphone comes back for DTMF_GAP_MS between two digits: the far end
+ * hears two presses of the same key apart.
+ *
+ * Level: 1.0 and 1.3 kHz of deviation for the two tones (0.46 and 0.58 of
+ * DTMF_AMP, the usual 2 dB twist), so the sum stays clear of the limiter
+ * near 3 kHz where the level is no longer proportional.
+ */
+static const long long DTMF_MIN_MS = 70;
+static const long long DTMF_MAX_MS = 4000;
+static const long long DTMF_GAP_MS = 60;
+static const int16_t   DTMF_AMP    = 19000;     /* below the 1750 Hz level */
+
+#define DTMF_COLD __attribute__((section(".coldtext"), noinline))
+
+DTMF_COLD bool OpMode_FM::startDtmf(rtxStatus_t *const status, char digit)
+{
+    if(!dtmf_pair(digit, &dtmfLo, &dtmfHi)) return false;
+
+    audioPath_release(txAudioPath);         // MIC -> RTX excludes MCU -> RTX
+    aprsTxBuf = (stream_sample_t *) dec_alloc(2 * APRS_TX_HALF * sizeof(stream_sample_t));
+    if(aprsTxBuf != NULL)
+        aprsTxPath = audioPath_request(SOURCE_MCU, SINK_RTX, PRIO_TX);
+    if((aprsTxBuf == NULL) || (aprsTxPath < 0))
+    {
+        dec_free(aprsTxBuf);
+        aprsTxBuf   = NULL;
+        aprsTxPath  = -1;
+        txAudioPath = audioPath_request(SOURCE_MIC, SINK_RTX, PRIO_TX);
+        return false;
+    }
+
+    dtmfPh1 = 0;
+    dtmfPh2 = 0;
+    afsk_tone2(&dtmfPh1, &dtmfPh2, dtmfLo, dtmfHi, TONE_KEY_RATE, DTMF_AMP,
+               aprsTxBuf, 2 * APRS_TX_HALF);
+    status->txMcu = 2;
+    radio_txAudioSource();
+    aprsTxId = audioStream_start(aprsTxPath, aprsTxBuf, 2 * APRS_TX_HALF, TONE_KEY_RATE,
+                                 STREAM_OUTPUT | BUF_CIRC_DOUBLE);
+    dtmfOn  = true;
+    dtmfCur = digit;
+    dtmfT0  = getTick();
+    if(aprsTxId < 0)
+    {
+        dtmfOn  = false;
+        dtmfGap = getTick() + DTMF_GAP_MS;
+        endPttTone(status, true);
+        return false;
+    }
+    return true;
+}
+
+DTMF_COLD void OpMode_FM::stepDtmf(rtxStatus_t *const status)
+{
+    status->txMcu = 2;                  // a new configuration clears it
+    long long now  = getTick();
+    long long held = now - dtmfT0;
+    bool over = (held >= DTMF_MAX_MS) ||
+                ((dtmfKeyReq != dtmfCur) && (held >= DTMF_MIN_MS));
+
+    stream_sample_t *idle = outputStream_getIdleBuffer(aprsTxId);
+    if(over || (idle == NULL))
+    {
+        dtmfOn    = false;
+        dtmfBlock = (held >= DTMF_MAX_MS);      // held down: wait for another key
+        dtmfGap   = now + DTMF_GAP_MS;
+        endPttTone(status, true);       // back to the microphone, same carrier
+        return;
+    }
+    afsk_tone2(&dtmfPh1, &dtmfPh2, dtmfLo, dtmfHi, TONE_KEY_RATE, DTMF_AMP,
+               idle, APRS_TX_HALF);
+    platform_ledOff(GREEN);
+    platform_ledOn(RED);
+    if(outputStream_sync(aprsTxId, true) == false) sleepFor(0u, 30u);
+}
+
+/* the keypad polled once a loop while transmitting: true when the stream
+ * paces the loop (the caller returns) */
+DTMF_COLD bool OpMode_FM::dtmfPoll(rtxStatus_t *const status)
+{
+    if(dtmfOn)
+    {
+        stepDtmf(status);
+        if(dtmfOn) return true;             // the stream paces the loop
+    }
+    else if(!pttTone && (dtmfKeyReq != '\0') && (getTick() >= dtmfGap) &&
+            !(dtmfBlock && (dtmfKeyReq == dtmfCur)))
+    {
+        dtmfBlock = false;
+        if(startDtmf(status, dtmfKeyReq)) return true;
+    }
+    if(dtmfKeyReq != dtmfCur) dtmfBlock = false;
+    return false;
+}
+
 /* receiver side closed, buffer and MCU -> RTX path ready */
 bool OpMode_FM::openAprsTx(rtxStatus_t *const status)
 {
@@ -941,6 +1117,22 @@ bool OpMode_FM::openAprsTx(rtxStatus_t *const status)
     stopCapture();
     radio_disableRtx();
 
+#ifdef PLATFORM_RT950
+    if(aprsBk)
+    {
+        // Tone1 frame: the path only, no sample buffer
+        aprsTxBuf  = NULL;
+        aprsTxPath = audioPath_request(SOURCE_MCU, SINK_RTX, PRIO_TX);
+        if(aprsTxPath < 0)
+        {
+            aprsBk      = false;
+            enterRx     = true;
+            status->opStatus = OFF;
+            return false;
+        }
+        return true;
+    }
+#endif
     aprsTxBuf = (stream_sample_t *) dec_alloc(2 * APRS_TX_HALF * sizeof(stream_sample_t));
     if(aprsTxBuf != NULL)
         aprsTxPath = audioPath_request(SOURCE_MCU, SINK_RTX, PRIO_TX);
@@ -961,6 +1153,11 @@ bool OpMode_FM::openAprsTx(rtxStatus_t *const status)
  * nothing in the speaker) */
 bool OpMode_FM::startAprsCal(rtxStatus_t *const status, bool key)
 {
+#ifdef PLATFORM_RT950
+    // the 2200 Hz by Tone1 as the frames, the carrier alone: no sample
+    // buffer, no DAC stream; the 1750 key keeps the DAC
+    aprsBk = !key;
+#endif
     if(!openAprsTx(status))
     {
         aprsCalReq = false;
@@ -969,6 +1166,25 @@ bool OpMode_FM::startAprsCal(rtxStatus_t *const status, bool key)
 
     aprsCalPh = 0;
     aprsCalMw = key ? 0 : aprsCalMwReq;
+#ifdef PLATFORM_RT950
+    if(aprsBk)
+    {
+        status->txMcu = 1;
+        aprsCalLvl    = status->aprsLevel;
+        memcpy(aprsCalTrim, status->pwrTrim, sizeof(aprsCalTrim));
+        radio_rt950BkTone((aprsCalMw == 0) ? 2200 : 0);
+        keyAprsTx(status, aprsCalMw, key);
+        sideTone = false;
+        aprsTxId = -1;
+
+        status->opStatus = TX;
+        aprsTxOn   = true;
+        aprsCal    = true;
+        aprsCalAir = true;
+        aprsTxT0   = getTick();
+        return aprsTxOn;
+    }
+#endif
     if(key)
         afsk_tone(&aprsCalPh, toneHz(status), TONE_KEY_RATE, TONE_KEY_AMP, aprsTxBuf, 2 * APRS_TX_HALF);
     else if(aprsCalMw != 0)
@@ -1026,8 +1242,18 @@ void OpMode_FM::stepAprsTx(rtxStatus_t *const status)
             aprsCalMw  = aprsCalMwReq;
             memcpy(aprsCalTrim, status->pwrTrim, sizeof(aprsCalTrim));
             radio_disableRtx();
+#ifdef PLATFORM_RT950
+            radio_rt950BkTone((aprsCalMw == 0) ? 2200 : 0);
+#endif
             keyAprsTx(status, aprsCalMw);
         }
+#ifdef PLATFORM_RT950
+        if(aprsBk)
+        {
+            sleepFor(0u, 30u);              // Tone1 or carrier: nothing to feed
+            return;
+        }
+#endif
         stream_sample_t *idle = outputStream_getIdleBuffer(aprsTxId);
         if(idle == NULL)
         {
@@ -1051,6 +1277,16 @@ void OpMode_FM::stepAprsTx(rtxStatus_t *const status)
         endAprsTx(status, APRSTX_FAIL);
         return;
     }
+
+#ifdef PLATFORM_RT950
+    if(aprsBk)
+    {
+        // Tone1 frame: the interrupt sends it, off after its last flag
+        if(radio_rt950AfskDone()) endAprsTx(status, APRSTX_SENT);
+        else                      sleepFor(0u, 10u);
+        return;
+    }
+#endif
 
     // the block the DMA is not playing: next part of the frame, or silence
     stream_sample_t *idle = outputStream_getIdleBuffer(aprsTxId);
@@ -1081,6 +1317,11 @@ void OpMode_FM::stepAprsTx(rtxStatus_t *const status)
 
 void OpMode_FM::endAprsTx(rtxStatus_t *const status, uint8_t result)
 {
+#ifdef PLATFORM_RT950
+    radio_rt950AfskStop();
+    radio_rt950BkTone(0);
+    aprsBk = false;
+#endif
     if(aprsTxId >= 0) audioStream_terminate(aprsTxId);
     if(aprsTxPath >= 0) audioPath_release(aprsTxPath);
     aprsTxId   = -1;
@@ -1165,6 +1406,9 @@ void OpMode_FM::enable()
 {
     aprsTxReq  = false;
     aprsCalReq = false;
+    dtmfKeyReq = '\0';
+    dtmfBlock  = false;
+    dtmfGap    = 0;
     beaconNext = 0;
     beaconMin  = 0;
     aprsBcnAt  = 0;
@@ -1197,11 +1441,14 @@ void OpMode_FM::disable()
 #ifdef PLATFORM_RD55
     sstvReq    = false;
 #endif
-    if(pttTone)
+    if(pttTone || dtmfOn)
     {
         rtxStatus_t dummy;
+        dtmfOn = false;
         endPttTone(&dummy, false);
     }
+    dtmfKeyReq = '\0';
+    dtmfBlock  = false;
     stopAprs();
     stopCapture();
     audioPath_release(rxAudioPath);
@@ -1331,10 +1578,21 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                 return;                     // the stream paces the loop
             }
         }
+
+        /* DTMF of the keypad, while no 1750 Hz tone is on: the key held
+         * goes out in place of the microphone (user, 2026-12-18) */
+        if(dtmfPoll(status)) return;
     }
 
     if(!ptt && (status->opStatus == TX))
     {
+        if(dtmfOn)
+        {
+            dtmfOn = false;
+            endPttTone(status, false);
+        }
+        dtmfKeyReq = '\0';             // nothing held goes out after the PTT
+        dtmfBlock  = false;
         if(pttTone) endPttTone(status, false);
         audioPath_release(txAudioPath);
         radio_disableRtx();
@@ -1415,7 +1673,13 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                     else if((sbFirstAt == 0) && sbDue(p, now)) sbPending = true;
                 }
                 due = sbPending && (now >= sbHold);
-                aprsBcnAt = 0;      // by speed and turns: no countdown
+                /* countdown of the screen: by speed and turns, worked out
+                 * again at every pass (a turn brings it down at once) */
+                long long at = now;
+                if(sbPending)           at = (sbHold > now) ? sbHold : now;
+                else if(sbFirstAt != 0) at = sbFirstAt;
+                else                    at = now + 1000LL * sbLeft(p, now);
+                aprsBcnAt = (at > now) ? at : now;
             }
         }
 #endif

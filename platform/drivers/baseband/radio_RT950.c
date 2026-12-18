@@ -29,6 +29,7 @@
 #include "core/settings.h"
 #include "core/dcs.h"
 #include "rtx/decoders.h"
+#include "protocols/DECODERS/aprs_tx.h"
 
 #define DEC_AF_BASE 0xB230      /* register 0x48 of the decoders: Gain2 = 35 */
 #define FM_AF_DAC   0x05        /* FM listening: DAC gain of 0x48 (Gain2 59), see setBandwidth */
@@ -92,16 +93,30 @@ static void shiftOut(uint32_t value, uint8_t bits)
     }
 }
 
-static void bkWrite(uint8_t chip, uint8_t reg, uint16_t value)
+/* the Tone1 AFSK of the APRS frames (below) writes the chip from the TMR5
+ * interrupt: a transfer of a thread is never cut by it, the interrupt
+ * waits for its end (at most one transfer, ~55 us of a write) */
+#define BUS_IRQ_OFF()  NVIC_DisableIRQ(TIM5_IRQn)
+#define BUS_IRQ_ON()   NVIC_EnableIRQ(TIM5_IRQn)
+
+/* one register write, no lock: the threads go through bkWrite() */
+static void bkWriteRaw(uint8_t chip, uint8_t reg, uint16_t value)
 {
-    if(hfHold && (reg == 0x47)) value = 0x6042;    /* AF muted: SI4732 heard */
-    pthread_mutex_lock(&busMutex);
     gpio_clearPin(BK_CLK);
     csLow(chip);
     shiftOut(((uint32_t) reg << 16) | value, 24);
     gpio_clearPin(BK_CLK);
     csHigh(chip);
     delayUs(1);
+}
+
+static void bkWrite(uint8_t chip, uint8_t reg, uint16_t value)
+{
+    if(hfHold && (reg == 0x47)) value = 0x6042;    /* AF muted: SI4732 heard */
+    pthread_mutex_lock(&busMutex);
+    BUS_IRQ_OFF();
+    bkWriteRaw(chip, reg, value);
+    BUS_IRQ_ON();
     pthread_mutex_unlock(&busMutex);
 }
 
@@ -110,6 +125,7 @@ static uint32_t bkSamples(uint8_t chip, uint8_t reg)
     const unsigned half = 5;
 
     pthread_mutex_lock(&busMutex);
+    BUS_IRQ_OFF();
     gpio_clearPin(BK_CLK);
     csLow(chip);
     delayUs(1);
@@ -131,6 +147,7 @@ static uint32_t bkSamples(uint8_t chip, uint8_t reg)
     csHigh(chip);
     delayUs(half);
     gpio_setMode(BK_DAT, OUTPUT);
+    BUS_IRQ_ON();
     pthread_mutex_unlock(&busMutex);
 
     return s;
@@ -1385,12 +1402,152 @@ static const uint16_t txSetup[][2] =
     {0x30, 0x0200}, {0x7D, 0xE93F}, {0x36, 0x007F}
 };
 
+#define TX_COLD __attribute__((section(".coldtext"), noinline))
+
+/*
+ * APRS AFSK made by Tone1 of the BK4829, as the UV-K5 ports of the RP2040
+ * project (firmware/f4hwn-v6, App/app/aprs.c APRS_SendTones), first done on
+ * the RM-08 (2026-12-17, frames decoded, 3.0 kHz measured): REG_70 = tone 1
+ * on at its lowest gain, REG_71 = f x 10.32444 written only when the tone
+ * changes (a run of one tone stays phase continuous), the microphone ADC off
+ * (REG_30 0xC3FA); the level is the deviation, REG_40 (AFSK_DEV). The bits
+ * are clocked by TMR5 at 1200 Hz: the UV-K5 busy-waits on SysTick for the
+ * whole frame, which would freeze every thread here. The state of the frame
+ * (afsk_tx_t, aprs_tx.c) is stepped by the interrupt alone. The DAC keeps
+ * the 1750 key and SSTV.
+ */
+static bool bkTone = false;
+
+/* transmit link again, with or without the microphone (RM-08 V0.15
+ * 0x0801F96C: 0x30 = 0, 50 us, then the new value) */
+TX_COLD static void txLink(void)
+{
+    writeReg(0x30, 0x0000);
+    delayUs(50);
+    writeReg(0x30, bkTone ? 0xC3FA : 0xC1FE);
+}
+
+/* Deviation of the APRS tones, set in the firmware (user, 2026-12-17: "pas
+ * besoin du niveau, cela est réglé dans le firmware"): REG_40 bits 11:0,
+ * Tone1 at its lowest gain (1) -- its lowest one already gave 3.5 kHz with
+ * REG_40 at 0x50A. REG_40 is not linear, the deviation goes as its cube
+ * (RM-08, the user's meter: 1106 -> 2.2 kHz, 1228 -> 3.0, 1276 -> 3.3,
+ * 1290 -> 3.5, 1326 -> 3.6). 1228: 3.0 kHz on the RM-08, 2.94 kHz on the
+ * RT-950 (LibreSDR, 144.800 MHz) -- the deviation is made inside the chip,
+ * whatever the board. */
+#define AFSK_DEV 1228u
+
+static afsk_tx_t *volatile afskTx   = NULL;
+static volatile bool       afskDone = false;
+static volatile int8_t     afskCur  = 0;
+static volatile uint16_t   bkReqHz  = 0;    /* tone asked for the next key-up */
+
+static uint16_t toneWord(uint32_t hz)
+{
+    return (uint16_t) ((hz * 1032444u + 50000u) / 100000u);
+}
+
+void TIM5_IRQHandler(void) __asm__("_Z15TIM5_IRQHandlerv");
+
+void __attribute__((used)) TIM5_IRQHandler(void)
+{
+    TIM5->SR = 0;
+    afsk_tx_t *t = afskTx;
+    if(t == NULL) return;
+    int tone = afsk_nextTone(t);
+    if(tone < 0)
+    {
+        TIM5->CR1  = 0;
+        TIM5->DIER = 0;
+        afskTx   = NULL;
+        afskDone = true;
+        return;
+    }
+    if(tone != afskCur)
+    {
+        afskCur = (int8_t) tone;
+        bkWriteRaw(cur, 0x71, toneWord(tone ? 2200u : 1200u));
+    }
+}
+
+/* the tone of the next key-up: Tone1 of the chip in place of the
+ * microphone (APRS frame: its mark, then radio_rt950AfskStart; calibration:
+ * 2200 Hz held); 0: the usual source */
+TX_COLD void radio_rt950BkTone(uint16_t hz)
+{
+    bkReqHz = hz;
+}
+
+/* the frame t (afsk_begin done) clocked out on the running transmission */
+TX_COLD bool radio_rt950AfskStart(afsk_tx_t *t)
+{
+    if(!ready || (radioStatus != TX) || !bkTone) return false;
+    afskDone = false;
+    afskCur  = 0;                           /* txSource left the mark on */
+    RCC->APB1ENR |= RCC_APB1ENR_TIM5EN;
+    __DSB();
+    TIM5->CR1  = 0;
+    TIM5->PSC  = (uint16_t) (SystemCoreClock / 1200000u - 1u);  /* 1.2 MHz */
+    TIM5->ARR  = 999u;                                          /* 1200 Hz */
+    TIM5->CNT  = 0;
+    TIM5->EGR  = 1;
+    TIM5->SR   = 0;
+    afskTx     = t;
+    TIM5->DIER = 1;
+    NVIC_SetPriority(TIM5_IRQn, 3);
+    NVIC_ClearPendingIRQ(TIM5_IRQn);
+    NVIC_EnableIRQ(TIM5_IRQn);
+    TIM5->CR1  = 1;
+    return true;
+}
+
+bool radio_rt950AfskDone(void)
+{
+    return afskDone;
+}
+
+TX_COLD void radio_rt950AfskStop(void)
+{
+    if(RCC->APB1ENR & RCC_APB1ENR_TIM5EN)
+    {
+        TIM5->CR1  = 0;
+        TIM5->DIER = 0;
+        TIM5->SR   = 0;
+    }
+    NVIC_ClearPendingIRQ(TIM5_IRQn);
+    afskTx = NULL;
+}
+
 /* Audio source of the transmission: the microphone goes straight to the
  * chip (PB8 low selects the radio microphone, unless an accessory is
  * plugged); the audio of the MCU (1750 Hz, APRS, SSTV) comes from DAC
  * channel 1 with PC12 high (nicAI950 board_packet_audio) */
 static void txSource(void)
 {
+    if((config->txMcu != 0) && (bkReqHz != 0))
+    {
+        /* APRS tones by Tone1 (above): lowest gain, the level is the
+         * deviation (AFSK_DEV); the microphone and the DAC out of the way */
+        writeReg(0x71, toneWord(bkReqHz));
+        writeReg(0x70, (uint16_t) (0x8000u | (1u << 8)));
+        writeReg(0x40, (uint16_t) (0x3000u | AFSK_DEV));
+        gpio_clearPin(AUDIO_DAC_SEL);
+        gpio_setPin(AUDIO_MIC_SEL);
+        if(!bkTone)
+        {
+            bkTone = true;
+            if(radioStatus == TX) txLink();
+        }
+        return;
+    }
+    if(bkTone)
+    {
+        writeReg(0x70, 0x0000);
+        writeReg(0x71, 0x0000);
+        writeReg(0x40, (config->bandwidth == BW_12_5) ? 0x3285 : 0x350A);  /* voice deviation */
+        bkTone = false;
+        if(radioStatus == TX) txLink();
+    }
     if(config->txMcu == 0)
     {
         /* Microphone gain, register 0x7D bits 4:0, half a dB per step. The
@@ -1416,15 +1573,14 @@ static void txSource(void)
          * sends its packets at +-330 counts with the stock microphone gain:
          * that is level 5 (0 dB) here, the "Level" setting moves it by 3 dB
          * a step, up to what the bottom quarter of the DAC range holds.
+         * Since the APRS frames go by Tone1 (2026-12-17, their deviation
+         * fixed by AFSK_DEV), the APRS level is not used on this radio: the
+         * DAC (1750 key, SSTV) stays at level 5, the nicAI950 value, as the
+         * 1750 key always was.
          */
-        static const uint8_t q8[15] = { 11, 16, 23, 32, 45, 64, 69, 69,
-                                        69, 69, 69, 69, 69, 69, 69 };
         void rd55dac_setLevel(uint16_t q8);
-        uint8_t l = config->aprsLevel;
-        if((l < 1) || (l > 15)) l = 5;
-        if(config->txMcu == 2)  l = 5;
         writeReg(0x7D, 0xE93F);
-        rd55dac_setLevel(q8[l - 1]);
+        rd55dac_setLevel(45);
         gpio_setPin(AUDIO_MIC_SEL);
         gpio_setPin(AUDIO_DAC_SEL);
     }
@@ -1507,8 +1663,9 @@ void radio_enableTx()
     else writeReg(0x51, 0x0000);
 
     setFrequency(freq);
+    bkTone = false;                         /* txSetup cleared 0x70 */
     txSource();
-    writeReg(0x30, 0xC1FE);
+    writeReg(0x30, bkTone ? 0xC3FA : 0xC1FE);
     delayMs(2);
 
     /* power, last */
@@ -1531,13 +1688,18 @@ void radio_disableRtx()
     if(ready) amFixReset();
     DAC->DHR12R2 = 0;                       /* PA power: none, first */
     txApcNow     = 0;
+    radio_rt950AfskStop();                  /* Tone1 AFSK: no more bits */
     gpio_setPin(AUDIO_MIC_SEL);
     gpio_clearPin(AUDIO_DAC_SEL);
     if(ready)
     {
         writeReg(0x47, 0x6042);             /* audio output muted */
         writeReg(0x30, 0x0000);
-        if(radioStatus == TX) writeReg(0x36, 0x007F);
+        if(radioStatus == TX)
+        {
+            writeReg(0x36, 0x007F);
+            writeReg(0x70, 0x0000);         /* Tone1 of the APRS tones */
+        }
         if(secOn)
         {
             uint8_t other = (cur == CHIP_A) ? CHIP_B : CHIP_A;

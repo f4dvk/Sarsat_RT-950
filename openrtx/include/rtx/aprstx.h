@@ -72,6 +72,14 @@ void    aprstx_carrier(uint32_t mW);
 bool    aprstx_calOn(void);
 
 /*
+ * DTMF of the keypad: the digit held down ('0'..'9', '*', '#'), '\0' when
+ * no key is. The transmission under way plays its tone pair in place of the
+ * microphone for as long as the key is held, as the stock firmware does;
+ * nothing goes out when the radio is not transmitting.
+ */
+void    aprstx_dtmfKey(char digit);
+
+/*
  * The frame the digipeater has just repeated, for the pop-up: true, with
  * what is left of its path ("WIDE2-1"), when one was repeated in the last
  * two seconds. The record is taken: it is reported once only.
@@ -83,8 +91,9 @@ void    aprstx_digiStats(uint32_t *repeated, uint32_t *dupes);
 
 /*
  * Time left before the next beacon, in seconds (0: due now, or waiting for a
- * free channel). false when the beacon is off, or follows the speed and the
- * turns (smart beaconing) instead of a timer.
+ * free channel); false when the beacon is off. In SmartBeaconing it is the
+ * time the rule gives for the speed in use, brought down at once by a turn
+ * (corner pegging), and the slow rate without a GPS fix.
  */
 bool    aprstx_nextIn(uint32_t *secs);
 

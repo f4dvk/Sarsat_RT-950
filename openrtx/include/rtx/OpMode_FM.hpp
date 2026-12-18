@@ -116,6 +116,10 @@ private:
     bool startAprsCal(rtxStatus_t *const status, bool key);
     bool startPttTone(rtxStatus_t *const status);
     void endPttTone(rtxStatus_t *const status, bool backToMic);
+    /* DTMF of a keypad key held in transmission (rtx/aprstx.h) */
+    bool startDtmf(rtxStatus_t *const status, char digit);
+    void stepDtmf(rtxStatus_t *const status);
+    bool dtmfPoll(rtxStatus_t *const status);
 #ifdef PLATFORM_RD55
     // SSTV picture (rtx/sstvsend.h), on the audio path of the beacon
     bool startSstvTx(rtxStatus_t *const status);
@@ -135,6 +139,15 @@ private:
     bool             sideTone;   ///< The transmission is the 1750 Hz of the key function
     bool             toneLatch;  ///< 1750 Hz stopped with the key still held: wait for its release
     bool             pttTone;    ///< 1750 Hz key during a PTT transmission: tone in place of the microphone
+    bool             dtmfOn;     ///< A DTMF digit is on the air, in place of the microphone
+    bool             dtmfBlock;  ///< Its safety stop was hit: wait for another key
+    char             dtmfCur;    ///< The digit on the air, or the last one played
+    uint16_t         dtmfLo;     ///< Its two tones, Hz
+    uint16_t         dtmfHi;
+    uint32_t         dtmfPh1;    ///< Their phases
+    uint32_t         dtmfPh2;
+    long long        dtmfT0;     ///< Start of the digit
+    long long        dtmfGap;    ///< Not before: silence between two digits
     bool             aprsCal;    ///< The transmission is the calibration tone
     uint8_t          aprsCalLvl; ///< Level the tone was keyed with
     uint32_t         aprsCalPh;  ///< Tone phase

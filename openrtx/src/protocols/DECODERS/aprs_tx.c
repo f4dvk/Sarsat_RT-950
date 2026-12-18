@@ -230,6 +230,14 @@ static bool nextBit(afsk_tx_t *t, uint8_t *bit)
     return true;
 }
 
+int afsk_nextTone(afsk_tx_t *t)
+{
+    uint8_t bit;
+    if(!nextBit(t, &bit)) { t->stage = 4; return -1; }
+    if(bit == 0) t->tone = !t->tone;                       /* NRZI: 0 = change */
+    return t->tone ? 1 : 0;
+}
+
 int afsk_fill(afsk_tx_t *t, int16_t *buf, int n)
 {
     int i = 0;
@@ -271,4 +279,64 @@ void afsk_tone(uint32_t *phase, uint32_t freq, uint32_t rate, int16_t amp,
         ph += inc;
     }
     *phase = ph;
+}
+
+/*
+ * DTMF: the two tones of a digit summed, n samples. The high group is sent
+ * about 2 dB above the low one ("twist", as every telephone does), and the
+ * sum is kept under the peak amplitude asked for: low at 0.46 amp, high at
+ * 0.58 amp. The two phases keep the pair continuous from one block to the
+ * next.
+ */
+void afsk_tone2(uint32_t *ph1, uint32_t *ph2, uint32_t f1, uint32_t f2,
+                uint32_t rate, int16_t amp, int16_t *buf, int n)
+{
+    uint32_t i1 = (uint32_t) ((((uint64_t) f1) << 32) / rate);
+    uint32_t i2 = (uint32_t) ((((uint64_t) f2) << 32) / rate);
+    uint32_t p1 = *ph1, p2 = *ph2;
+    int32_t  a1 = ((int32_t) amp * 15073) >> 15;        /* 0.46 */
+    int32_t  a2 = ((int32_t) amp * 19005) >> 15;        /* 0.58 */
+    for(int i = 0; i < n; i++)
+    {
+        uint32_t x = p1 >> 26;
+        int32_t  u = sine64[x], v = sine64[(x + 1) & 63];
+        int32_t  s1 = u + (((v - u) * (int32_t) ((p1 >> 18) & 0xFF)) >> 8);
+        x = p2 >> 26;
+        u = sine64[x]; v = sine64[(x + 1) & 63];
+        int32_t  s2 = u + (((v - u) * (int32_t) ((p2 >> 18) & 0xFF)) >> 8);
+        int32_t  s  = ((s1 * a1) >> 15) + ((s2 * a2) >> 15);
+        if(s >  32767) s =  32767;
+        if(s < -32768) s = -32768;
+        buf[i] = (int16_t) s;
+        p1 += i1;
+        p2 += i2;
+    }
+    *ph1 = p1;
+    *ph2 = p2;
+}
+
+/*
+ * The tone pair of a DTMF digit ('0'..'9', '*', '#', 'A'..'D'): false when
+ * the character is not one of them.
+ */
+bool dtmf_pair(char c, uint16_t *low, uint16_t *high)
+{
+    static const uint16_t lo[4] = { 697, 770, 852, 941 };
+    static const uint16_t hi[4] = { 1209, 1336, 1477, 1633 };
+    static const char     map[4][4] =
+    {
+        { '1', '2', '3', 'A' },
+        { '4', '5', '6', 'B' },
+        { '7', '8', '9', 'C' },
+        { '*', '0', '#', 'D' },
+    };
+    for(int r = 0; r < 4; r++)
+        for(int k = 0; k < 4; k++)
+            if(map[r][k] == c)
+            {
+                *low  = lo[r];
+                *high = hi[k];
+                return true;
+            }
+    return false;
 }

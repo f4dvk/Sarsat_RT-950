@@ -2461,6 +2461,46 @@ void ui_updateFSM(bool *sync_rtx)
         // unless is the MONI key for the MACRO functions
         if (_ui_exitStandby(now) && !(msg.keys & KEY_MONI))
             return;
+#ifdef PLATFORM_RT950
+        // While the PTT transmits, the keypad does nothing but DTMF (user,
+        // 2026-12-18): a digit, * or # held sends its two tones in place of
+        // the microphone, as the stock firmware and the RM-08 do, the four
+        // arrows send A, B, C and D (the fourth column of the standard, at
+        // 1633 Hz, which this keypad has not got), and every other key of
+        // the keypad is left without effect -- no frequency change, no menu
+        // opened while on the air. ABC and V/M (KEY_F1, KEY_F2) are on this
+        // keypad, so they are held back too (user, 2026-12-18); the three
+        // side keys are not touched, the 1750 Hz tone and the monitor being
+        // meant to be used while transmitting.
+        if(platform_getPttStatus())
+        {
+            extern volatile uint8_t rt950_knobLast;
+            static const uint32_t dk[16] = { KEY_0, KEY_1, KEY_2, KEY_3, KEY_4, KEY_5,
+                                             KEY_6, KEY_7, KEY_8, KEY_9, KEY_STAR, KEY_HASH,
+                                             KEY_UP, KEY_DOWN, KEY_LEFT, KEY_RIGHT };
+            static const char     dc[16] = { '0', '1', '2', '3', '4', '5',
+                                             '6', '7', '8', '9', '*', '#',
+                                             'A', 'B', 'C', 'D' };
+            char k = '\0';
+            if(!ui_state.input_locked && (state.channel.mode == OPMODE_FM))
+            {
+                for(uint8_t i = 0; i < 16; i++)
+                    if(msg.keys & dk[i]) { k = dc[i]; break; }
+                // the knob sends KEY_UP / KEY_DOWN like the arrows: turning
+                // it is not a DTMF key
+                if(((k == 'A') || (k == 'B')) && rt950_knobLast) k = '\0';
+                aprstx_dtmfKey(k);
+            }
+            else aprstx_dtmfKey('\0');
+
+            keyboard_t pad = KEY_0 | KEY_1 | KEY_2 | KEY_3 | KEY_4 | KEY_5 | KEY_6 |
+                             KEY_7 | KEY_8 | KEY_9 | KEY_STAR | KEY_HASH |
+                             KEY_ENTER | KEY_ESC | KEY_F1 | KEY_F2 |
+                             KEY_UP | KEY_DOWN | KEY_LEFT | KEY_RIGHT;
+            if((msg.keys & pad) != 0) return;
+        }
+        else aprstx_dtmfKey('\0');
+#endif
         // APRS popup: a key closes it, MENU opens the APRS list
         if((ui_state.aprs_pop_until != 0) &&
            ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))

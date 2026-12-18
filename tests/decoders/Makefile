@@ -23,10 +23,14 @@ test_dec: $(CSRC) $(CXXSRC) stub/interfaces/delays.h
 	rm -f *.o
 
 clean:
-	rm -f test_dec test_aprstx test_aprsdigi *.o sstv_out.ppm
+	rm -f test_dec test_aprstx test_aprsdigi test_dtmf *.o sstv_out.ppm
 
 # APRS transmitter against the APRS receiver (see test_aprstx.c)
 test_aprstx: test_aprstx.c $(DEC)/aprs_tx.c $(DEC)/aprs_rx.c $(DEC)/aprs_parse.c
+	$(CC) $(CFLAGS) -o $@ $^ -lm
+
+# DTMF generator of the keypad in transmission (see test_dtmf.c)
+test_dtmf: test_dtmf.c $(DEC)/aprs_tx.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
 # APRS digipeater rule and KISS framing (see test_aprsdigi.c)

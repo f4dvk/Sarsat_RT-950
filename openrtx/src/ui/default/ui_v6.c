@@ -492,7 +492,13 @@ static const v6item_t catService[] =
 #ifndef CONFIG_NO_DMR
     {"DmrCal", V_DMRCAL},
 #endif
+#ifndef PLATFORM_RT950
+    /* RT-950 / RM-08: the APRS tones made by Tone1 of the BK4829, their
+     * deviation fixed inside the chip by the firmware (AFSK_DEV,
+     * radio_RT950.c): 2.94 kHz on the RT-950 and 3.0 kHz on the RM-08
+     * (LibreSDR and the user's meter, 2026-12-17), nothing to calibrate */
     {"AprCal", V_APCAL},
+#endif
     {"PwrL", V_PWRL}, {"PwrM", V_PWRM}, {"PwrH", V_PWRH}, {"Tone", V_TONEHZ},
 #ifdef PLATFORM_RT950
     {"DbmCal", V_DBMV},               /* the band of the frequency in use */

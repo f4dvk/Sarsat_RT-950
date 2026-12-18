@@ -100,3 +100,6 @@ release/sarsat_rd55_build*.dat
 # image personnelle avec le patch SSB de Silicon Labs (tools/rt950_ssb.py) : jamais dans le depot
 release/*ssb*
 *_ssb.BTF
+tests/decoders/test_dtmf
+tests/decoders/test_aprsdigi
+tools/dmr_rptsim/__pycache__/

@@ -85,6 +85,13 @@ typedef struct
 void afsk_begin(afsk_tx_t *t, const uint8_t *frame, int len, uint32_t rate,
                 int16_t amp, bool preemph, uint16_t preMs);
 
+/* For a modulator outside the MCU, a tone generator retuned at each bit
+ * (RT-950, RM-08: Tone1 of the BK4829, as the UV-K5 ports): after afsk_begin(),
+ * the tone of the next bit, HDLC framing, stuffing and NRZI done -- 0 mark
+ * (1200 Hz), 1 space (2200 Hz) --, -1 once the frame is over. Plain integer
+ * work on *t: callable from an interrupt. */
+int afsk_nextTone(afsk_tx_t *t);
+
 /* Write the next n samples. Returns how many belong to the frame: fewer than
  * n means the frame is over (the rest of the block is silence). */
 int afsk_fill(afsk_tx_t *t, int16_t *buf, int n);
@@ -93,6 +100,16 @@ int afsk_fill(afsk_tx_t *t, int16_t *buf, int n);
  * the tone continuous from one block to the next. */
 void afsk_tone(uint32_t *phase, uint32_t freq, uint32_t rate, int16_t amp,
                int16_t *buf, int n);
+
+/* The two tones of a DTMF digit summed (high group 2 dB above the low one),
+ * n samples at peak amp; the phases keep the pair continuous between
+ * blocks. */
+void afsk_tone2(uint32_t *ph1, uint32_t *ph2, uint32_t f1, uint32_t f2,
+                uint32_t rate, int16_t amp, int16_t *buf, int n);
+
+/* Tone pair of a DTMF digit ('0'..'9', '*', '#', 'A'..'D'); false when the
+ * character is not one of them. */
+bool dtmf_pair(char c, uint16_t *low, uint16_t *high);
 
 #ifdef __cplusplus
 }

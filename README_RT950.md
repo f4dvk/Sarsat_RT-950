@@ -44,8 +44,11 @@ fait, grise pendant la recherche, rien quand le GPS est éteint), le symbole
 **Bluetooth** (cyan quand l'appli dialogue, gris quand le module est seulement
 allumé) et, quand la balise APRS est réglée sur un intervalle, une flèche et
 le **décompte avant la prochaine trame** (`m:ss`, ambre, magenta dans les dix
-dernières secondes ; rien en SmartBeaconing, qui suit la vitesse et les
-virages). Le décompte est aussi en bas de l'écran 160 × 128 (`BCN m:ss`).
+dernières secondes). En SmartBeaconing, le décompte suit la règle : cadence
+de la vitesse mesurée, recalculée à chaque passage, et il tombe d'un coup
+dès que le cap a assez tourné (corner pegging, au plus tard à la fin du
+temps minimum entre deux balises de virage) ; sans point GPS, c'est la
+cadence lente. Le décompte est aussi en bas de l'écran 160 × 128 (`BCN m:ss`).
 
 Le bus de l'écran est lent (8080 piloté bit à bit) : depuis le 6 décembre, les
 tracés d'un écran sont d'abord notés puis composés par bandes de 16 lignes, et
@@ -498,6 +501,34 @@ tuile à la suivante. La molette compte un pas par cran (2 changements des
 contacts par cran sur ce poste). Tournée vers la droite, elle monte la
 fréquence du VFO, passe au canal mémoire suivant, à la tuile suivante, et
 monte la valeur réglée dans un menu.
+
+### DTMF du clavier en émission
+
+Pendant que le PTT émet en FM, le clavier n'envoie plus que du DTMF : une
+touche 0‑9, * ou # tenue sort sa paire de tonalités à la place du
+microphone, tant qu'elle est tenue, comme le fait le firmware d'origine et
+comme le RM‑08. Les quatre flèches envoient A, B, C et D — la quatrième
+colonne de la norme, à 1633 Hz, que ce clavier n'a pas : ↑ = A (ligne du
+1‑2‑3), ↓ = B (4‑5‑6), ← = C (7‑8‑9), → = D (*‑0‑#). La molette, qui envoie
+les mêmes codes que ↑ et ↓, n'en fait pas partie (`rt950_knobLast`).
+
+Toutes les autres touches du clavier (ENTER, ESC, ABC et V/M) restent sans
+effet tant que le PTT est enfoncé : plus de changement de fréquence ni de menu ouvert
+pendant l'émission. Les trois touches latérales ne sont pas touchées, le
+1750 Hz et le monitor servant justement pendant l'émission : une fonction
+posée sur ABC ou V/M, elle, ne part plus sous PTT. Clavier verrouillé :
+pas de DTMF non plus.
+
+Les tonalités sont fabriquées par le microcontrôleur (`afsk_tone2`,
+`aprs_tx.c`) et passent par le chemin audio du 1750 Hz
+(`SOURCE_MCU → SINK_RTX`), les générateurs du BK4829 n'étant pas utilisés
+ici. Durée : au moins 70 ms même sur un appui bref, 60 ms de microphone
+entre deux chiffres pour que deux appuis sur la même touche s'entendent
+séparés, arrêt de sûreté au bout de 4 s si l'événement de relâchement se
+perdait. Niveau : 19000 de crête, soit environ 1,0 et 1,3 kHz d'excursion
+pour les deux tonalités (écart de 2 dB entre les groupes, comme en
+téléphonie), volontairement sous le limiteur vers 3 kHz où le niveau n'est
+plus proportionnel — le 1750 Hz, lui, est à 24200 pour 2,85 kHz.
 
 ## Mémoire : mode 224 Ko
 
