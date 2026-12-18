@@ -1574,7 +1574,7 @@ static void rt950Panel(void)
         for(uint8_t i = 0; (i < 3) && (h != 0); i++)
             if((i != sel) && (p.vfo[i].rxHz == h)) { p.vfo[i].heard = 1; p.rxRow = (int8_t) i; }
     }
-    p.stepHz = freq_steps[(last_state.step_index < n_freq_steps) ? last_state.step_index : 4];
+    p.stepHz = freq_steps[v6_stepIdx(&last_state)];   /* 26-30 MHz: their own */
     p.sql    = last_state.settings.sqlLevel;
 
     /* left of the status bar, where the "VFO A" tab used to be (user,
@@ -3077,28 +3077,20 @@ void ui_updateFSM(bool *sync_rtx)
                             }
                         }
                     }
-                    else if(msg.keys & KEY_UP || msg.keys & KNOB_RIGHT)
+                    else if((msg.keys & (KEY_UP | KNOB_RIGHT | KEY_DOWN | KNOB_LEFT)) != 0)
                     {
-                        // Increment TX and RX frequency of 12.5KHz
-                        if(_ui_freq_check_limits(state.channel.rx_frequency + freq_steps[state.step_index]) &&
-                           _ui_freq_check_limits(state.channel.tx_frequency + freq_steps[state.step_index]))
+                        /* one step onto the step's grid, up or down: a typed
+                         * frequency off the grid goes to the next grid value
+                         * first (ui_v6.c v6_stepMove); TX follows RX */
+                        int    dir = (msg.keys & (KEY_UP | KNOB_RIGHT)) ? 1 : -1;
+                        freq_t rx  = state.channel.rx_frequency;
+                        freq_t nrx = v6_stepMove(rx, dir);
+                        freq_t ntx = (freq_t) ((int64_t) state.channel.tx_frequency +
+                                               ((int64_t) nrx - (int64_t) rx));
+                        if((nrx != rx) && _ui_freq_check_limits(nrx) && _ui_freq_check_limits(ntx))
                         {
-                            state.channel.rx_frequency += freq_steps[state.step_index];
-                            state.channel.tx_frequency += freq_steps[state.step_index];
-                            *sync_rtx = true;
-                            vp_announceFrequencies(state.channel.rx_frequency,
-                                                   state.channel.tx_frequency,
-                                                   queueFlags);
-                        }
-                    }
-                    else if(msg.keys & KEY_DOWN || msg.keys & KNOB_LEFT)
-                    {
-                        // Decrement TX and RX frequency of 12.5KHz
-                        if(_ui_freq_check_limits(state.channel.rx_frequency - freq_steps[state.step_index]) &&
-                           _ui_freq_check_limits(state.channel.tx_frequency - freq_steps[state.step_index]))
-                        {
-                            state.channel.rx_frequency -= freq_steps[state.step_index];
-                            state.channel.tx_frequency -= freq_steps[state.step_index];
+                            state.channel.rx_frequency = nrx;
+                            state.channel.tx_frequency = ntx;
                             *sync_rtx = true;
                             vp_announceFrequencies(state.channel.rx_frequency,
                                                    state.channel.tx_frequency,

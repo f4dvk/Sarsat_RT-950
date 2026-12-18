@@ -381,6 +381,11 @@ void v6_menuOpen(ui_state_t *ui);
 void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
 void v6_menuDraw(ui_state_t *ui);
 bool v6_sstvViewOn(void);
+/* The step in use: the arrows and the knob only, a typed frequency stays as
+ * typed; 26-30 MHz have their own step (settings.h rt950_cbStep) */
+uint8_t v6_stepIdx(const state_t *s);
+/* One step up (dir > 0) or down from f, onto the step's grid */
+freq_t  v6_stepMove(freq_t f, int dir);
 void v6_updateVfoTx(void);
 void v6_drawSqlMes(ui_state_t *ui);
 void v6_drawAmbe(ui_state_t *ui);

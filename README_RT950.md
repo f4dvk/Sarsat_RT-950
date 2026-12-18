@@ -502,6 +502,24 @@ contacts par cran sur ce poste). Tournée vers la droite, elle monte la
 fréquence du VFO, passe au canal mémoire suivant, à la tuile suivante, et
 monte la valeur réglée dans un menu.
 
+### Pas de fréquence : 26‑30 MHz à part, saisie sans arrondi
+
+Le **pas des 26‑30 MHz est enregistré à part** (comme sur le RM‑08) :
+MENU → **Step** règle le pas de la bande CB tant que le VFO est dans
+26‑30 MHz, et celui du VFO partout ailleurs — plus besoin de le changer à
+chaque passage de la CB vers la VHF/UHF. Il est rangé dans l'octet
+`dmr_rxts` des réglages, que ce poste n'utilise pas (`CONFIG_NO_DMR`), donc
+la structure enregistrée ne bouge pas ; défaut 10 kHz.
+
+La **saisie de fréquence n'arrondit plus au pas** : la fréquence tapée reste
+telle quelle, seules les limites de bande s'appliquent. Le pas ne sert plus
+qu'aux **flèches et au rotateur**, qui **recalent sur la grille** : un pas
+vers le haut ou vers le bas, une fréquence hors grille rejoignant d'abord la
+valeur normalisée suivante dans ce sens (`v6_stepMove`, `ui_v6.c`). Sur
+26‑28 MHz avec un pas de 10 kHz, la grille est celle de la CB — 26,965 /
+26,975 / 26,985… — décalée de 5 kHz par rapport aux multiples. Le TX suit le
+RX du même écart, et le déplacement est refusé s'il sortait des bandes.
+
 ### DTMF du clavier en émission
 
 Pendant que le PTT émet en FM, le clavier n'envoie plus que du DTMF : une

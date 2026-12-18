@@ -573,7 +573,7 @@ static void drawData(void)
     }
 #endif
 
-    uint32_t step = freq_steps[last_state.step_index];
+    uint32_t step = freq_steps[v6_stepIdx(&last_state)];   /* 26-30 MHz: their own */
     uint32_t c = (step % 1000) / 10;
     if(c == 0)           snprintf(s, sizeof(s), "%luK", (unsigned long) (step / 1000));
     else if(c % 10 == 0) snprintf(s, sizeof(s), "%lu.%luK", (unsigned long) (step / 1000), (unsigned long) (c / 10));

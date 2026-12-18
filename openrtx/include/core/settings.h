@@ -358,6 +358,24 @@ static inline void rt950_decGainSet(settings_t *s, bool raw, uint8_t g)
  */
 #define RT950_RSSI_BANDS 7
 
+/*
+ * RT-950: frequency step of 26-30 MHz, its own one (user, 2026-12-18, as on
+ * the RM-08: "eviter de changer entre les passages de 26 a 30 et VHF/UHF").
+ * Index in freq_steps[] + 1, 0 = 10 kHz. Kept in dmr_rxts, a DMR byte this
+ * radio never uses (CONFIG_NO_DMR), so the stored settings do not move.
+ */
+#define RT950_CB_STEP_DEF 3          /* 10 kHz */
+static inline uint8_t rt950_cbStep(const settings_t *s)
+{
+    uint8_t v = s->dmr_rxts;
+    return ((v == 0) || (v > 10)) ? (uint8_t) RT950_CB_STEP_DEF : (uint8_t) (v - 1);
+}
+
+static inline void rt950_cbStepSet(settings_t *s, uint8_t idx)
+{
+    s->dmr_rxts = (uint8_t) (((idx < 10) ? idx : RT950_CB_STEP_DEF) + 1);
+}
+
 static inline uint8_t rt950_rssiBand(uint32_t hz)
 {
     if(hz < 108000000u) return 0;

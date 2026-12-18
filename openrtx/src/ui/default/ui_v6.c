@@ -88,14 +88,45 @@ static freq_t clampToBands(freq_t f)
     return f;
 }
 
-static freq_t roundToStep(freq_t f)
+/*
+ * The step, for the arrows and the knob only (user, 2026-12-18, as on the
+ * RM-08: a typed frequency stays as typed, the step serves the knob). The
+ * 26-30 MHz keep a step of their own (settings.h rt950_cbStep), so going
+ * from the CB band to VHF or UHF no longer means setting it again.
+ */
+#ifdef PLATFORM_RT950
+static inline bool cbBand(freq_t f)
 {
-    uint32_t st = freq_steps[state.step_index];
+    return (f >= 26000000u) && (f <= 30000000u);
+}
+#endif
+
+uint8_t v6_stepIdx(const state_t *s)
+{
+#ifdef PLATFORM_RT950
+    if(cbBand(s->channel.rx_frequency)) return rt950_cbStep(&s->settings);
+#endif
+    return (s->step_index < n_freq_steps) ? s->step_index : 4;
+}
+
+/*
+ * One step up (dir > 0) or down from f, onto the step's grid: a frequency
+ * off the grid (a typed one, no longer rounded) goes first to the nearest
+ * grid value that way. The grid is the multiples of the step, but 10 kHz on
+ * 26-28 MHz is the CB one, 26.965, 26.975 ... (5 kHz over the multiples).
+ */
+freq_t v6_stepMove(freq_t f, int dir)
+{
+    uint32_t st  = freq_steps[v6_stepIdx(&state)];
+    uint32_t off = 0;
     if(st == 0) return f;
-    freq_t r = ((f + st / 2) / st) * st;
-    /* rounding up may cross a band edge: step back inside */
-    if(!_ui_freqValid(r) && _ui_freqValid(r - st)) r -= st;
-    return r;
+    if((st == 10000u) && (f >= 26000000u) && (f < 28000000u)) off = 5000u;
+    if(f < off) return f;
+    uint32_t q = (f - off) / st;
+    uint32_t r = (f - off) % st;
+    if(dir > 0) return (freq_t) ((q + 1u) * st + off);
+    if(r != 0)  return (freq_t) (q * st + off);
+    return (q > 0) ? (freq_t) ((q - 1u) * st + off) : f;
 }
 
 /* The menu edits the VFO (offset kept in the settings, v6 style) unless it
@@ -185,8 +216,8 @@ static void inputApply(ui_state_t *ui, bool *sync_rtx)
     for(uint8_t i = 0; i < V6_DIGITS; i++)
         khz = khz * 10 + ((i < ui->v6_ndigits) ? ui->v6_digits[i] : 0);
 
+    /* kept as typed: the step is for the arrows and the knob (v6_stepMove) */
     freq_t f = clampToBands((freq_t) khz * 1000u);
-    f = clampToBands(roundToStep(f));
     state.channel.rx_frequency = f;
     v6_updateVfoTx();
     *sync_rtx = true;
@@ -812,7 +843,7 @@ static int32_t itemGet(uint8_t id)
         case V_KMOL: case V_KF2S: case V_KF2L:
         case V_KP1S: case V_KP1L: case V_KP2S: case V_KP2L:
             return ui_keyFn((uint8_t) (id - V_KF1S));
-        case V_STEP:   return state.step_index;
+        case V_STEP:   return v6_stepIdx(&state);   /* 26-30 MHz: their own */
         case V_POWER:  return (state.channel.power >= 4000) ? 2 :
                               (state.channel.power >= 2000) ? 1 : 0;
         case V_RXCTCS: return (fm->rxToneEn && !fm->rxDcs) ? fm->rxTone + 1 : 0;
@@ -937,6 +968,14 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             ui_setKeyFn((uint8_t) (id - V_KF1S), (uint8_t) v);
             break;
         case V_STEP:
+#ifdef PLATFORM_RT950
+            /* 26-30 MHz: their own step, the VFO one left as it is */
+            if(cbBand(state.channel.rx_frequency))
+            {
+                rt950_cbStepSet(&state.settings, (uint8_t) v);
+                break;
+            }
+#endif
             state.step_index        = (uint8_t) v;
             state.settings.vfo_step = (uint8_t) v;
             break;
