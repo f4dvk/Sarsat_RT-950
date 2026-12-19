@@ -227,12 +227,14 @@ void *ui_threadFunc(void *arg)
                     {
                         if((i == sel) || (i == (uint8_t) (a - 1))) continue;
                         uint8_t d = (uint8_t) ((i + 3 - sel) % 3);
-                        const vfoMem_t *v = (d == 1) ? &state.vfo_other : &state.vfo_third;
-                        if(v->ch.mode == OPMODE_FM)
+                        /* its memory channel when it was left in MR, else its
+                         * VFO frequency (state.h rt950_vfoCh) */
+                        const channel_t *c = rt950_vfoCh(&state, d);
+                        if(c->mode == OPMODE_FM)
                         {
-                            yt[n] = v->ch.fm.rxToneEn ? ctcss_tone[v->ch.fm.rxTone] : 0;
-                            yd[n] = v->ch.fm.rxDcs;
-                            y[n++] = v->ch.rx_frequency;
+                            yt[n] = c->fm.rxToneEn ? ctcss_tone[c->fm.rxTone] : 0;
+                            yd[n] = c->fm.rxDcs;
+                            y[n++] = c->rx_frequency;
                         }
                     }
                 }

@@ -11,6 +11,7 @@
 #include "core/event.h"
 #include "core/state.h"
 #include "core/battery.h"
+#include "interfaces/cps_io.h"
 #include "rtx/rtx.h"
 #include "core/dcs.h"
 #include "hwconfig.h"
@@ -92,6 +93,29 @@ static void vfoOtherCheck(void)
     if(o->cur_mr > 1)             o->cur_mr = 0;
     if(o->step >= n_freq_steps)   o->step  = 4;
 }
+
+#ifdef PLATFORM_RT950
+/*
+ * The channels the two VFOs that are not shown are really on. One left on a
+ * memory channel keeps its VFO frequency in vfo_*.ch (what it comes back to
+ * when leaving MR), so its channel has to be read from the memory: without
+ * it the screen showed its VFO frequency under its memory number, and the
+ * watch listened on that frequency instead of the channel (user,
+ * 2026-12-19). A channel that cannot be read falls back on the VFO.
+ */
+void rt950_vfoChSync(void)
+{
+    const vfoMem_t *v[2] = { &state.vfo_other, &state.vfo_third };
+    channel_t      *c[2] = { &state.vfo_otherCh, &state.vfo_thirdCh };
+    for(uint8_t i = 0; i < 2; i++)
+    {
+        *c[i] = v[i]->ch;
+        if(v[i]->mr != 1) continue;
+        channel_t ch;
+        if(cps_readChannel(&ch, v[i]->chan) == 0) *c[i] = ch;
+    }
+}
+#endif
 
 // Commonly used frequency steps, expressed in Hz
 const uint32_t freq_steps[] = { 1000,  5000,  6250,  10000, 12500,
@@ -193,6 +217,11 @@ void state_init()
     if(otherRead) vfoOtherCheck();
     else          vfoOtherFromShown();
     state.vfo_channel = state.channel;
+    #ifdef PLATFORM_RT950
+    /* the memory channels those VFOs were left on: tried here, done again by
+     * the user interface once the memory is up (ui.c, power-on restore) */
+    rt950_vfoChSync();
+    #endif
 
     // Force brightness field to be in range 0 - 100
     if (state.settings.brightness > 100) {

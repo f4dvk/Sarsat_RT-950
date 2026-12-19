@@ -1557,9 +1557,11 @@ static void rt950Panel(void)
         snprintf(p.vfo[sel].input, sizeof(p.vfo[sel].input), "%c%c%c.%c%c%c",
                  d[0], d[1], d[2], d[3], d[4], d[5]);
     }
-    rt950Vfo(&p.vfo[(sel + 1) % 3], &last_state.vfo_other.ch,
+    /* a VFO left in MR shows its memory channel, name and frequency, not the
+     * VFO frequency it would come back to (user, 2026-12-19) */
+    rt950Vfo(&p.vfo[(sel + 1) % 3], rt950_vfoCh(&last_state, 1),
              last_state.vfo_other.mr == 1, last_state.vfo_other.chan);
-    rt950Vfo(&p.vfo[(sel + 2) % 3], &last_state.vfo_third.ch,
+    rt950Vfo(&p.vfo[(sel + 2) % 3], rt950_vfoCh(&last_state, 2),
              last_state.vfo_third.mr == 1, last_state.vfo_third.chan);
     {
         extern bool   radio_rt950WatchOn(void);
@@ -2315,6 +2317,9 @@ void ui_updateFSM(bool *sync_rtx)
                         (void) cps_readChannel(&ch, chPos);     /* what the link does not carry */
                         btlink_chanFromWire(chWire, &ch);
                         ok = (cps_writeChannel(ch, chPos) == 0);
+                        #ifdef PLATFORM_RT950
+                        if(ok) rt950_vfoChSync();   /* a VFO may sit on it */
+                        #endif
                         if(ok && mem && (state.channel_index == chPos))
                         {
                             (void) ui_loadChannel((int16_t) chPos, sync_rtx);
@@ -2398,6 +2403,10 @@ void ui_updateFSM(bool *sync_rtx)
     if(!mrRestored && (state.ui_screen == MAIN_VFO))
     {
         mrRestored = true;
+        #ifdef PLATFORM_RT950
+        /* the memory is up now: the channels the other VFOs sit on */
+        rt950_vfoChSync();
+        #endif
         if(state.vfo_other.cur_mr == 1)
         {
             state.vfo_channel = state.channel;

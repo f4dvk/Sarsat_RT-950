@@ -179,9 +179,14 @@ void v6_vfoSwap(bool *sync_rtx)
 
     vfoMem_t o = state.vfo_other;
     #ifdef PLATFORM_RT950
-    /* three VFOs: the next one comes in, the one shown goes last */
-    state.vfo_other = state.vfo_third;
-    state.vfo_third = shown;
+    /* three VFOs: the next one comes in, the one shown goes last. Its channel
+     * in use goes with it: a VFO left in MR listens to its memory channel,
+     * not to the VFO frequency kept in .ch (state.h rt950_vfoCh) */
+    channel_t shownCh = state.channel;
+    state.vfo_other   = state.vfo_third;
+    state.vfo_third   = shown;
+    state.vfo_otherCh = state.vfo_thirdCh;
+    state.vfo_thirdCh = shownCh;
     #else
     state.vfo_other = shown;
     #endif
@@ -1800,7 +1805,13 @@ static void chanSave(ui_state_t *ui)
 
     if(ui->last_main_state == MAIN_MEM)
     {
-        if(cps_writeChannel(ch, state.channel_index) == 0) state.channel = ch;
+        if(cps_writeChannel(ch, state.channel_index) == 0)
+        {
+            state.channel = ch;
+            #ifdef PLATFORM_RT950
+            rt950_vfoChSync();      /* another VFO may sit on this channel */
+            #endif
+        }
     }
     else
     {

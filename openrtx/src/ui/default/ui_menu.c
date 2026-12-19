@@ -1405,12 +1405,17 @@ bool ui_chEditKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
         }
         else if(ceRow == CE_SAVE)
         {
-            if(ceDirty && (cps_writeChannel(ceCh, cePos) == 0) &&
-               (ui->last_main_state == MAIN_MEM) && (state.channel_index == cePos))
+            if(ceDirty && (cps_writeChannel(ceCh, cePos) == 0))
             {
-                /* the radio is on this channel: it follows */
-                (void) ui_loadChannel((int16_t) cePos, sync_rtx);
-                *sync_rtx = true;
+                #ifdef PLATFORM_RT950
+                rt950_vfoChSync();      /* a VFO left on it follows too */
+                #endif
+                if((ui->last_main_state == MAIN_MEM) && (state.channel_index == cePos))
+                {
+                    /* the radio is on this channel: it follows */
+                    (void) ui_loadChannel((int16_t) cePos, sync_rtx);
+                    *sync_rtx = true;
+                }
             }
             /* the locator may have moved it in the list: the cursor follows */
             ui_chOrderReset();

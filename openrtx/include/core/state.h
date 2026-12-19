@@ -56,6 +56,10 @@ typedef struct {
 #ifdef PLATFORM_RT950
     vfoMem_t  vfo_third;          // RT-950, VFO A / B / C: the one after vfo_other
                                   // (shown = vfo_sel, other = vfo_sel + 1, third = + 2)
+    channel_t vfo_otherCh;        // what these two VFOs are really on: their memory
+    channel_t vfo_thirdCh;        // channel when left in MR (vfo_*.ch then holds the
+                                  // VFO frequency they come back to). Not saved:
+                                  // read from the memory (rt950_vfoChSync)
     bool      sat_on;             // a satellite is followed (ui_sat.c): the channel
     channel_t sat_prev;           // follows its Doppler, this one is what gets saved
 #endif
@@ -94,6 +98,20 @@ static inline uint8_t dmr_chanMode(const channel_t *ch)
  * (settings.aprs_vfo) when it is not the VFO in use, 0 otherwise. *isActive:
  * the VFO in use is the APRS one. Call with the state mutex held or on a
  * copy of the state. */
+/* RT-950: the channel a VFO that is not shown is really on. A VFO left on a
+ * memory channel keeps its VFO frequency in vfo_*.ch, the one it comes back
+ * to when leaving MR; what it listens to is its memory channel (vfo_*Ch).
+ * d = 1 the next VFO, 2 the one after. */
+static inline const channel_t *rt950_vfoCh(const state_t *s, uint8_t d)
+{
+    if(d == 1) return (s->vfo_other.mr == 1) ? &s->vfo_otherCh : &s->vfo_other.ch;
+    return (s->vfo_third.mr == 1) ? &s->vfo_thirdCh : &s->vfo_third.ch;
+}
+
+/* Fills vfo_otherCh and vfo_thirdCh from the memory channels those VFOs were
+ * left on (state.c): at power-on, and whenever those VFOs change. */
+void rt950_vfoChSync(void);
+
 static inline freq_t rt950_aprsVfoFreq(const state_t *s, bool *isActive)
 {
     if(isActive) *isActive = false;
@@ -102,8 +120,8 @@ static inline freq_t rt950_aprsVfoFreq(const state_t *s, bool *isActive)
     uint8_t sel = (s->settings.vfo_sel <= 2) ? s->settings.vfo_sel : 0;
     uint8_t d   = (uint8_t) (((a - 1) + 3 - sel) % 3);
     if(d == 0) { if(isActive) *isActive = true; return 0; }
-    const vfoMem_t *v = (d == 1) ? &s->vfo_other : &s->vfo_third;
-    return (v->ch.mode == OPMODE_FM) ? v->ch.rx_frequency : 0;
+    const channel_t *c = rt950_vfoCh(s, d);
+    return (c->mode == OPMODE_FM) ? c->rx_frequency : 0;
 }
 #endif
 

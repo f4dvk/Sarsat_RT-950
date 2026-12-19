@@ -383,7 +383,15 @@ fréquence surveillée l'est par la puce de sa bande (A en VHF, B en UHF) :
   chemin audio, et une puce qui changeait de fréquence à côté de celle
   entendue faisait claquer le haut-parleur (sorties additionnées) ;
 - pas de veille pendant 4,2 s après une émission ; on émet toujours sur le
-  VFO en service.
+  VFO en service ;
+- un VFO laissé sur un canal mémoire (MR) est surveillé **sur ce canal**, avec
+  son CTCSS / DCS (19 décembre 2026). Les VFO qui ne sont pas affichés gardent
+  dans leur enregistrement la fréquence VFO qu'ils retrouvent en quittant MR ;
+  ce qu'ils écoutent vraiment, leur canal mémoire, est relu de la mémoire
+  (`state.c` `rt950_vfoChSync`, `state.h` `rt950_vfoCh`) et sert aussi bien à
+  la veille qu'à l'écran. Avant, l'écran montrait la fréquence VFO sous le
+  numéro de canal et la veille écoutait cette fréquence, avec les codes du
+  VFO et non ceux du canal.
 
 Pendant la veille, chaque VFO garde **son propre CTCSS / DCS** (16 décembre
 2026) : le code du VFO regardé est programmé sur la puce pendant qu'elle
@@ -426,7 +434,8 @@ depuis l'allumage.
 
 Le module est un pont série transparent (service FFE0, données FFE1) : l'appli
 Android du RD-55 s'y connecte telle quelle. Il démarre à 9600 bauds ; l'appli
-de ce dépôt (`android/`, « MultiRX Link », pour le RD-55 et le RT-950) le
+« MultiRX Link », commune à tous les postes de la famille et tenue dans son
+propre dépôt ([f4dvk/MultiRX_Link](https://github.com/f4dvk/MultiRX_Link)), le
 fait passer à 115200 (trame SPEED, puis 20 octets sur la caractéristique FF31
 du module), affiche le nom du poste connecté et offre un onglet « Écran » : la
 copie de l'écran à trois VFO, avec choix du VFO, de la fréquence et du mode.
