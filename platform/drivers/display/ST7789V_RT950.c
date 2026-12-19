@@ -1062,15 +1062,38 @@ static void drawVfo(uint8_t i)
         s[0] = v->pwr; s[1] = '\0';
         labelValue(x, (uint16_t) (y + 46), "PWR", s, C_AMBER, bg);
 
+        /*
+         * Second line of the VFO in use: the mode and the shift, then the
+         * memory channel. The level in dBm sits right of 152, so the room is
+         * short: the channel name was cut after a few letters (user,
+         * 19/12/2026). The mode is therefore written only when it is not the
+         * plain FM the radio is in nearly all the time, and the name is given
+         * everything that is left -- on a memory channel the name is what the
+         * user reads first.
+         */
         x = 16;
-        snprintf(s, sizeof(s), "%s %s", m, sh);
-        w = textW(&UbuntuRegular9pt7b, s);
-        drawText(x, (uint16_t) (y + 62), w, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, bg);
-        x = (uint16_t) (x + w + 8);
         uint16_t lim = 152;                 /* the level in dBm sits right of it */
+        bool fm = (v->mode == 0);
+        if(fm) snprintf(s, sizeof(s), "%s", sh);
+        else   snprintf(s, sizeof(s), "%s %s", m, sh);
+        if(s[0] != '\0')
+        {
+            w = textW(&UbuntuRegular9pt7b, s);
+            if((uint16_t) (x + w) > lim) w = (uint16_t) (lim - x);
+            drawText(x, (uint16_t) (y + 62), w, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, bg);
+            x = (uint16_t) (x + w + 8);
+        }
         if(x < lim)
+        {
+            /* still too long: the number of the channel is dropped, the name
+             * matters more */
+            const char *txt = mem;
+            if((v->mr != 0) && (v->name[0] != '\0') &&
+               (textW(&UbuntuRegular9pt7b, mem) > (uint16_t) (lim - x)))
+                txt = v->name;
             drawText(x, (uint16_t) (y + 62), (uint16_t) (lim - x), 16, &UbuntuRegular9pt7b, 13,
-                     mem, C_CYAN, bg);
+                     txt, C_CYAN, bg);
+        }
     }
     else
     {
@@ -2680,7 +2703,11 @@ static uint32_t      shownSatBar, shownSatRead;
 static uint8_t       shownSatView = 0xFF;
 /* the satellite screen runs from the RAM overlay of the satellites
  * (overlay_RT950.h), loaded while it is open; not in the fast flash */
-#define OV_SAT __attribute__((noinline, section(".ov_sat")))
+/* the satellite screen runs from the flash since 19/12/2026 (the decoders
+ * keep the whole RAM area: a decoder may run under a satellite followed).
+ * Its own section, placed in the slow half of the flash by the linker
+ * script: it is drawn once a second, and the fast half is full. */
+#define OV_SAT __attribute__((noinline, section(".sattext")))
 
 static uint8_t      *satMask = NULL;        /* the pass, a bit a pixel of the plot */
 static int16_t       satHx[RT950_SAT_HEARD], satHy[RT950_SAT_HEARD];
@@ -3164,8 +3191,8 @@ void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
     }
     if(kind == 9)
     {
-        /* its code is in the RAM area only while the screen holds it */
-        if(rt950_ovIs(RT950_OV_SAT)) drawSat(full);
+        /* its code is in the flash: drawn whatever runs in the RAM area */
+        drawSat(full);
         lcdDeselect();
         return;
     }

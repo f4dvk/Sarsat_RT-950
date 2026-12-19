@@ -7,10 +7,10 @@
  *
  *  - a decoder (OpMode_Decoder, rtx thread): its group is loaded when it
  *    starts, and may not be replaced while it runs;
- *  - the satellites screen (ui_sat.c, user interface thread): SGP4 and the
- *    sky plot. The screen puts the radio in FM; it waits, without blocking,
- *    for the decoder of the area to stop, and no decoder of the area starts
- *    while it is open.
+ *  - the satellites screen (ui_sat.c) is no longer one of them: its code runs
+ *    from the flash, so a decoder may run while a satellite is tracked (the
+ *    Doppler correction has to go on during a decoding). rt950_ovSatTry()
+ *    always succeeds and holds nothing.
  */
 #ifndef OVERLAY_RT950_H
 #define OVERLAY_RT950_H
@@ -25,7 +25,8 @@ extern "C" {
 enum
 {
     RT950_OV_NONE = 0,
-    RT950_OV_SAT,       /* Modes -> Satellites: SGP4 (satorbit.c), sky plot  */
+    RT950_OV_SAT,       /* kept for the numbering: the satellites run from   */
+                        /* the flash since 19/12/2026 (no group any more)    */
     RT950_OV_HF,        /* HF screen decoders: FT8, CW, RTTY, their spectrum */
     RT950_OV_SSTV,
     RT950_OV_POCSAG,    /* POCSAG, FLEX                                      */

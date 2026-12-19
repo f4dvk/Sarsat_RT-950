@@ -61,6 +61,16 @@
  *               images(2) mode[14]       (the SSTV picture being received)
  *   1A IMGREAD  row(1)       -> row(1) pix[w]  one picture row (RGB332);
  *               reply of length 1 = no picture to read
+ *   26 SHOTINFO -            -> state(1: 0 none, 1 being written, 2 ready)
+ *               w(2) h(2) fmt(1: 0 = RGB565 little endian) srcW(2) srcH(2)
+ *               rows(2) utc(4) mode[14]   (the last picture received in
+ *               SSTV, kept in the flash at the size it came in: the row by
+ *               row transfer of IMGINFO / IMGREAD showed a picture full of
+ *               holes, so the application takes this one once it is whole,
+ *               in full quality -- user, 19/12/2026)
+ *   28 SHOTREAD off(4)       -> off(4) pix[n]  n = 184 bytes of the picture
+ *               from `off` (fewer at its end); reply of length 4 = nothing
+ *               there. Rows of w points, RGB565, from the top.
  *   1B SSTVTX   mode(1: enum sstvMode, FF = stop) -> status(1)  transmit the
  *               stored picture now (the radio must sit in FM); progress and
  *               outcome travel in the POLL status (sstvState / sstvPct)
@@ -135,7 +145,11 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     BTL_DECRX, BTL_IMGINFO, BTL_IMGREAD, BTL_SSTVTX,
                     BTL_MODESET, BTL_SPEED, BTL_PANEL, BTL_VFOSEL,
                     BTL_CHLIST, BTL_CHREAD, BTL_CHWRITE, BTL_CHDEL,
-                    BTL_TIMESET, BTL_HFREAD };
+                    BTL_TIMESET, BTL_HFREAD,
+                    /* 0x27 and 0x29 belong to the RM-08 (PTT, audio): the
+                     * picture commands take the numbers left free, the same
+                     * on every radio */
+                    BTL_SHOTINFO = 0x26, BTL_SHOTREAD = 0x28 };
 /*
  * Memory channels (the list of the radio: positions 0..count-1, and 199, the
  * APRS channel, always there). A channel on the link, 34 bytes:

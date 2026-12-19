@@ -564,13 +564,12 @@ uint16_t rd55_adc1(uint8_t channel)
 #include <interfaces/delays.h>
 
 #define OV_SPAN(n) extern uint8_t __load_start_##n[], __load_stop_##n[];
-OV_SPAN(ov_sat) OV_SPAN(ov_hf) OV_SPAN(ov_sstv) OV_SPAN(ov_pocsag)
+OV_SPAN(ov_hf) OV_SPAN(ov_sstv) OV_SPAN(ov_pocsag)
 OV_SPAN(ov_sonde) OV_SPAN(ov_ism) OV_SPAN(ov_marine) OV_SPAN(ov_acars)
 extern uint8_t _ov_vma[];
 
 static const struct { const uint8_t *from, *to; } ovSpan[RT950_OV_COUNT] =
 {
-    [RT950_OV_SAT]    = { __load_start_ov_sat,    __load_stop_ov_sat    },
     [RT950_OV_HF]     = { __load_start_ov_hf,     __load_stop_ov_hf     },
     [RT950_OV_SSTV]   = { __load_start_ov_sstv,   __load_stop_ov_sstv   },
     [RT950_OV_POCSAG] = { __load_start_ov_pocsag, __load_stop_ov_pocsag },
@@ -634,19 +633,20 @@ void rt950_ovDecoderEnd(void)
     ovDec = false;
 }
 
+/*
+ * The satellites screen does not take the area any more: its code (SGP4, sky
+ * plot) runs from the flash since 19/12/2026, so that a decoder may run while
+ * a satellite is tracked -- what the Doppler correction needs. The area is
+ * sized by the ISM group, so nothing was lost: only 14 KB of flash spent, and
+ * the pass search is a little slower.
+ */
 bool rt950_ovSatTry(void)
 {
-    pthread_mutex_lock(&ovMtx);
-    ovSat = true;                           /* no decoder of the area starts */
-    bool ok = !ovDec;
-    if(ok) ovCopy(RT950_OV_SAT);
-    pthread_mutex_unlock(&ovMtx);
-    return ok;
+    return true;
 }
 
 void rt950_ovSatRelease(void)
 {
-    ovSat = false;
 }
 
 bool rt950_ovIs(uint8_t id)
