@@ -279,6 +279,7 @@ static int8_t  pathFor(freq_t f)
 #define W_VFO      1
 #define W_APRS     2
 #define W_SLOT     100          /* a look, ms                           */
+#define W_SARGAP   3000         /* SARSAT on the VFO in use: on it between two looks */
 #define W_SETTLE   60           /* from the tuning to the first reading */
 #define W_HOLD     1000         /* a VFO after the end of its signal    */
 #define W_AHOLD    300          /* P after the end of its carrier       */
@@ -423,8 +424,11 @@ uint8_t radio_rt950AudioSrc(void)
 {
     if(afOpen) return (src == 0) ? 0 : 2;
     int8_t ma = mAt, oa = oAt;
-    if(ma >= 0) return (wMain[ma].role == W_APRS) ? 1 : 2;
+    if((ma >= 0) && (wMain[ma].role == W_APRS)) return 1;
+    /* (before the look of the main chip: the input carries the frame of
+     * the other chip then, see applyAf) */
     if((oa >= 0) && (wOth[oa].role == W_APRS) && oHold) return 1;
+    if(ma >= 0) return 2;
     return 0;
 }
 
@@ -726,7 +730,17 @@ static void mainStep(long long now)
         if(busy) { mQ = now; return; }
         if((now - mQ) < W_HOLD) return;             /* X heard a moment ago */
         if(wVoice(now)) return;                     /* a VFO heard on the other chip */
-        if((now - mT) < W_SLOT) return;
+        /* SARSAT kept on the VFO in use: a burst lasts 0.5 s every 50 s,
+         * the chip leaves it for a look every 3 s only (the other chip
+         * watches its own band without touching this one) */
+        /* a decoder kept on the VFO in use, an APRS frame on the other
+         * chip: no look meanwhile (its blocks were dropped, and the two
+         * outputs are summed) */
+        if((opMode == OPMODE_DECODER) && (config->decVfo != 0) && (oAt >= 0) && oHold &&
+           (wOth[oAt].role == W_APRS)) return;
+        bool sar = (opMode == OPMODE_DECODER) && (config->decVfo != 0) &&
+                   (config->decoder == DEC_SARSAT);
+        if((now - mT) < (sar ? W_SARGAP : W_SLOT)) return;
         mAt   = (int8_t) mNext;
         mNext = (uint8_t) ((mNext + 1u) % wMainN);
         mHold = false;

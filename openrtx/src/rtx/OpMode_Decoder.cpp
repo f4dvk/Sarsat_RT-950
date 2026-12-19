@@ -445,20 +445,22 @@ static void bgFeed(const stream_sample_t *d, size_t n, uint32_t rate)
         if(!rsRun) { rsL1 = rsL2 = rsPrev = x; rsPh = 0; rsRun = true; }
         rsL1 += ((x - rsL1) * k) >> 8;
         rsL2 += ((rsL1 - rsL2) * k) >> 8;
+        /* (a loop: SARSAT captures at 12 kHz, below the rate of the APRS
+         * decoder -- some inputs give two outputs) */
         uint32_t p = rsPh + a->rate;
-        if(p >= rate)
+        uint32_t at = rate;
+        for(; p >= at; at += rate)
         {
             /* the output instant lies between the last two inputs */
-            int32_t f = (int32_t) (((rate - rsPh) << 8) / a->rate);    /* Q8, 0..256 */
+            int32_t f = (int32_t) (((at - rsPh) << 8) / a->rate);      /* Q8, 0..256 */
             int32_t y = rsPrev + (((rsL2 - rsPrev) * f) >> 8);
-            p -= rate;
             y >>= 4;
             if(y < 0)    y = 0;
             if(y > 4095) y = 4095;
             rsOut[no++] = (int16_t) y;
             if(no == (sizeof(rsOut) / sizeof(rsOut[0]))) { a->feed(rsOut, no); no = 0; }
         }
-        rsPh   = p;
+        rsPh   = p - (at - rate);
         rsPrev = rsL2;
     }
     if(no != 0) a->feed(rsOut, no);

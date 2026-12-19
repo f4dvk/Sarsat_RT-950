@@ -1513,9 +1513,16 @@ static void rt950Vfo(rt950Vfo_t *v, const channel_t *ch, bool mr, uint16_t chan)
  * last frame under the frequency. Anything else (the other VFO, a menu, a
  * mode) and the VFO is back in FM; nothing of it is saved.
  */
-static const uint8_t vfoDecKinds[6] = { DEC_APRS, DEC_POCSAG, DEC_SONDE, DEC_ISM,
-                                        DEC_MARINE, DEC_ACARS };
-static const char *const vfoDecNames[6] = { "APRS", "POCSAG", "SONDE", "ISM", "MARINE", "ACARS" };
+static const uint8_t vfoDecKinds[7] = { DEC_APRS, DEC_POCSAG, DEC_SONDE, DEC_ISM,
+                                        DEC_MARINE, DEC_ACARS, DEC_SARSAT };
+static const char *const vfoDecNames[7] = { "APRS", "POCSAG", "SONDE", "ISM", "MARINE", "ACARS",
+                                            "SARSAT" };
+/* settings.vfo_dec: 1..6 on A, 7..12 on B, then SARSAT, added later: 13 on
+ * A, 14 on B (the values already stored keep their meaning) */
+#define VFODEC_MAX 14
+static uint8_t vdVfo(uint8_t vd) { return (vd <= 12) ? (uint8_t) ((vd - 1) / 6) : (uint8_t) (vd - 13); }
+static uint8_t vdIdx(uint8_t vd) { return (vd <= 12) ? (uint8_t) ((vd - 1) % 6) : 6; }
+static uint32_t vfoDecSar0 = 0;         /* SARSAT: beacons counted when it started */
 
 void ui_vfoDecOff(bool *sync_rtx)
 {
@@ -1534,14 +1541,14 @@ static void vfoDecSync(bool *sync_rtx)
     uint8_t vd = state.settings.vfo_dec;
     uint8_t sc = state.ui_screen;
     bool want = ((sc == MAIN_VFO) || (sc == MAIN_MEM) || (sc == MAIN_VFO_INPUT)) &&
-                (state.settings.vfo2 != 0) && (vd >= 1) && (vd <= 12) && !state.sat_on &&
-                (state.settings.vfo_sel == (uint8_t) ((vd - 1) / 6));
+                (state.settings.vfo2 != 0) && (vd >= 1) && (vd <= VFODEC_MAX) && !state.sat_on &&
+                (state.settings.vfo_sel == vdVfo(vd));
     if(!want)
     {
         ui_vfoDecOff(sync_rtx);
         return;
     }
-    uint8_t kind = vfoDecKinds[(vd - 1) % 6];
+    uint8_t kind = vfoDecKinds[vdIdx(vd)];
     bool dec = (state.channel.mode == OPMODE_DECODER);
     if((state.channel.mode == OPMODE_FM) || (state.vfo_dec_on && dec && (state.decoder != kind)))
     {
@@ -1550,6 +1557,7 @@ static void vfoDecSync(bool *sync_rtx)
         state.ism_scan     = false;
         state.txDisable    = true;
         state.vfo_dec_on           = true;
+        vfoDecSar0         = sarsat_getCount();
         *sync_rtx = true;
     }
 }
@@ -1633,7 +1641,52 @@ static void rt950Panel(void)
         static declog_entry_t top;      /* 250 bytes: not on the stack */
         uint32_t total = 0;
         uint8_t  vd = last_state.settings.vfo_dec;
-        snprintf(p.decName, sizeof(p.decName), "%s", vfoDecNames[(vd - 1) % 6]);
+        snprintf(p.decName, sizeof(p.decName), "%s", vfoDecNames[vdIdx(vd)]);
+        /* SARSAT keeps its own report: the beacon is read in the history,
+         * once one came in since the decoder started on this VFO */
+        if(last_state.decoder == DEC_SARSAT)
+        {
+            static declog_histItem_t sar;
+            static uint32_t sarSeq = 0;
+            static bool     sarOk  = false;
+            static uint16_t sarN   = 0;         /* times this beacon came in */
+            static char     sarId[DECLOG_CHARS];
+            uint32_t sq = sarsat_getCount();
+            if(sq == vfoDecSar0) { sarOk = false; sarN = 0; sarId[0] = '\0'; }
+            else if(sq != sarSeq)
+            {
+                sarOk = false;
+                uint8_t n = declog_histCount();
+                for(uint8_t k = 0; (k < n) && !sarOk; k++)
+                    sarOk = declog_histAt(k, &sar) && (sar.kind == DEC_SARSAT);
+                /* (not in the history yet: asked again at the next frame) */
+                if(sarOk)
+                {
+                    bool same = (strncmp(sarId, sar.e.line[0], sizeof(sarId)) == 0);
+                    sarN = same ? (uint16_t) (sarN + (sq - sarSeq)) : 1;
+                    snprintf(sarId, sizeof(sarId), "%s", sar.e.line[0]);
+                    sarSeq = sq;
+                }
+            }
+            p.decCount = (uint16_t) (sq - vfoDecSar0);
+            if(sarOk)
+            {
+                /* the ID with the times it came in, the position next (user,
+                 * 19/12/2026), then what is left of the report */
+                snprintf(p.decLine[0], sizeof(p.decLine[0]), "%.19s x%u", sar.e.line[0], (unsigned) sarN);
+                p.decCol[0] = sar.e.color[0];
+                p.decN = 1;
+                for(uint8_t pass = 0; pass < 2; pass++)
+                    for(uint8_t k = 1; (k < sar.e.nlines) && (k < DECLOG_LINES) && (p.decN < 4); k++)
+                    {
+                        if(sar.e.line[k][0] == '\0') continue;
+                        if((sar.e.color[k] == DL_POS) != (pass == 0)) continue;
+                        snprintf(p.decLine[p.decN], sizeof(p.decLine[0]), "%s", sar.e.line[k]);
+                        p.decCol[p.decN++] = sar.e.color[k];
+                    }
+            }
+        }
+        else
         if((declog_kind() == last_state.decoder) && declog_getTop(&top, &total))
         {
             p.decCount = (uint16_t) total;
@@ -1976,15 +2029,15 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx)
  * frequency of the mode, as when the mode is opened (user, 19/12/2026) */
 void ui_vfoDecTune(uint8_t vd, bool *sync_rtx)
 {
-    if((vd < 1) || (vd > 12)) return;
-    uint8_t kind = vfoDecKinds[(vd - 1) % 6];
+    if((vd < 1) || (vd > VFODEC_MAX)) return;
+    uint8_t kind = vfoDecKinds[vdIdx(vd)];
     freq_t  def  = _ui_modeDef(kind)->def;
     /* POCSAG has no frequency of its own as a mode (it keeps the VFO): here
      * 173.700 MHz (user, 19/12/2026) */
     if(kind == DEC_POCSAG) def = 173700000;
     if((def == 0) || !_ui_freq_check_limits(def)) return;
     uint8_t sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
-    uint8_t d   = (uint8_t) ((((vd - 1) / 6) + 3 - sel) % 3);
+    uint8_t d   = (uint8_t) ((vdVfo(vd) + 3 - sel) % 3);
     if(d == 0)
     {
         if(ui_state.last_main_state == MAIN_MEM)

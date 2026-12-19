@@ -231,7 +231,7 @@ void *ui_threadFunc(void *arg)
                 bool two = (state.settings.vfo2 != 0);
                 /* a decoder kept on the VFO in use (Display -> VfoDec): the
                  * other VFO is still watched, the decoder reads under the squelch */
-                if((fm || (rtx_cfg.decVfo != 0)) && !sat && (state.settings.dw_off == 0))
+                if((fm || vdec) && !sat && (state.settings.dw_off == 0))
                 {
                     /* the VFOs that are neither in use nor the APRS one
                      * (all the others when no VFO is on APRS); none with

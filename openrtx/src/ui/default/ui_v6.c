@@ -958,7 +958,15 @@ static int32_t itemGet(uint8_t id)
         case V_APRSVFO: return (state.settings.aprs_vfo <= 3) ? state.settings.aprs_vfo : 0;
         case V_DUALW:   return state.settings.dw_off ? 0 : 1;
         case V_VFO2:    return state.settings.vfo2 ? 1 : 0;
-        case V_VFODEC:  return (state.settings.vfo_dec <= 12) ? state.settings.vfo_dec : 0;
+        case V_VFODEC:
+        {
+            /* the list reads OFF, A x 7, B x 7; the stored value keeps SARSAT
+             * (added later) at 13 on A, 14 on B */
+            uint8_t d = state.settings.vfo_dec;
+            if((d < 1) || (d > 14)) return 0;
+            if(d >= 13) return (d == 13) ? 7 : 14;
+            return (d <= 6) ? d : d + 1;
+        }
 #endif
         case V_SSTVBAND: return state.settings.sstv_noband ? 0 : 1;
         case V_BTPROBE:
@@ -1297,7 +1305,10 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             *sync_rtx = true;
             break;
         case V_VFODEC:
-            state.settings.vfo_dec = ((v >= 0) && (v <= 12)) ? (uint8_t) v : 0;
+            if((v < 1) || (v > 14)) state.settings.vfo_dec = 0;
+            else if(v == 7)         state.settings.vfo_dec = 13;
+            else if(v == 14)        state.settings.vfo_dec = 14;
+            else                    state.settings.vfo_dec = (uint8_t) ((v <= 6) ? v : v - 1);
             *sync_rtx = true;
             break;
 #endif
@@ -1419,7 +1430,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_APRSVFO: *hi = 3; break;
         case V_DUALW:   *hi = 1; break;
         case V_VFO2:    *hi = 1; break;
-        case V_VFODEC:  *hi = 12; break;
+        case V_VFODEC:  *hi = 14; break;     /* OFF, A x 7, B x 7 */
 #endif
         case V_SSTVBAND: *hi = 1; break;
 #endif
@@ -1723,9 +1734,10 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         }
         case V_VFODEC:
         {
-            static const char *const dn[6] = {"APRS", "POCSAG", "SONDE", "ISM", "MARINE", "ACARS"};
-            if((v < 1) || (v > 12)) snprintf(buf, len, "OFF");
-            else snprintf(buf, len, "%c %s", (v <= 6) ? 'A' : 'B', dn[(v - 1) % 6]);
+            static const char *const dn[7] = {"APRS", "POCSAG", "SONDE", "ISM", "MARINE", "ACARS",
+                                              "SARSAT"};
+            if((v < 1) || (v > 14)) snprintf(buf, len, "OFF");
+            else snprintf(buf, len, "%c %s", (v <= 7) ? 'A' : 'B', dn[(v - 1) % 7]);
             break;
         }
         case V_DUALW:
@@ -2155,7 +2167,8 @@ static void editEnd(ui_state_t *ui, bool apply, bool *sync_rtx)
     if(apply && (id == V_VFODEC))
     {
         extern void ui_vfoDecTune(uint8_t vd, bool *sync_rtx);
-        ui_vfoDecTune((uint8_t) ui->v6_val, sync_rtx);
+        /* (the stored value: the list is not in that order) */
+        ui_vfoDecTune(state.settings.vfo_dec, sync_rtx);
     }
 #endif
     if((id == V_APCAL) || isPwrItem(id)) aprstx_cal(false);     /* tone / carrier off */

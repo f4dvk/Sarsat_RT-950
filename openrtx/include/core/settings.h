@@ -104,7 +104,7 @@ typedef struct
 #ifdef PLATFORM_RT950
     uint8_t  aprs_vfo : 2,        // RT-950: VFO kept on APRS by the second receiver, 0 none, 1..3 = A, B, C
              vfo2     : 1,        // RT-950: 1 = two VFOs on the screen, A and B (Display -> 2 VFO); C only keeps APRS
-             vfo_dec  : 4,        // RT-950, two VFOs: a decoder kept on VFO A (1..6) or B (7..12), 0 none (Display -> VfoDec)
+             vfo_dec  : 4,        // RT-950, two VFOs: a decoder kept on VFO A (1..6, 13) or B (7..12, 14), 0 none (Display -> VfoDec)
              _rsv950  : 1;
 #endif
 }
