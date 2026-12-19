@@ -1822,7 +1822,15 @@ static bool _ui_modeActivity(void)
     if(s != sar)  { sar = s;  act = true; }
     s = sstv_getView()->lines;
     if(s != sstv) { sstv = s; act = true; }
-    return act && (state.channel.mode == OPMODE_DECODER);
+#ifdef PLATFORM_RT950
+    /* APRS decoded beside the decoder kept on a VFO */
+    static uint32_t side = 0;
+    s = declog_sideSeq();
+    if(s != side) { side = s; act = true; }
+#endif
+    /* whatever the mode: a frame of the background APRS in FM lights the
+     * screen like one of a decoder mode (user, 19/12/2026) */
+    return act;
 }
 
 static void _ui_aprsTick(long long now)
