@@ -37,6 +37,8 @@
 #include "hwconfig.h"
 #include "at32f403a.h"
 #include "bt_RD55.h"
+#include <sys/types.h>
+ssize_t usart1_writeBlock(void *buffer, size_t size, off_t where);   /* drivers/USART1.h: the cable */
 #include "btlink_RD55.h"
 #include "core/state.h"
 #include "interfaces/delays.h"
@@ -222,8 +224,73 @@ static bool consoleCommand(char c)
 }
 #endif
 
+/*
+ * The link on the programming cable (UART4, 115200 bauds): the frames of
+ * btlink_RD55.h, the same as by Bluetooth, for a program on a computer
+ * (channels, picture, satellites, SSB patch). The interrupt takes the bytes
+ * of a frame -- from its A5 to its CRC, counted from its length -- and leaves
+ * the rest to the console; the task below hands them to btlink.
+ */
+#define CAB_RING 1024u
+static volatile uint8_t  cabRing[CAB_RING];
+static volatile uint16_t cabIn = 0, cabOut = 0;
+static volatile uint8_t  cabHdr = 0;        /* header bytes of the frame taken */
+static volatile uint16_t cabLeft = 0;       /* bytes of it still to come       */
+static volatile uint16_t cabSeen = 0;       /* counts the bytes taken          */
+
+static bool cableTap(char c)
+{
+    uint8_t b = (uint8_t) c;
+    if((cabHdr == 0) && (b != BTLINK_SOF)) return false;
+    uint16_t next = (uint16_t) ((cabIn + 1u) & (CAB_RING - 1u));
+    if(next != cabOut) { cabRing[cabIn] = b; cabIn = next; }
+    cabSeen++;
+    if(cabHdr < 4)
+    {
+        cabHdr++;
+        if(cabHdr == 4)
+        {
+            if(b > BTLINK_MAX_DATA + 4) cabHdr = 0;     /* not a frame */
+            else cabLeft = (uint16_t) (b + 2u);
+        }
+        return true;
+    }
+    if(--cabLeft == 0) cabHdr = 0;
+    return true;
+}
+
+void btcable_write(const uint8_t *data, size_t len)
+{
+    usart1_writeBlock((void *) data, len, 0);
+}
+
+static void cableTask(uint32_t now)
+{
+    static uint16_t seen = 0;
+    static uint32_t seenMs = 0;
+    /* a frame cut short would hold the console bytes that follow: forgotten
+     * after half a second of silence, as btlink forgets it */
+    if(cabSeen != seen) { seen = cabSeen; seenMs = now; }
+    else if((cabHdr != 0) && ((uint32_t) (now - seenMs) > 500u)) { cabHdr = 0; cabLeft = 0; }
+
+    for(int pass = 0; pass < 6; pass++)
+    {
+        uint8_t  buf[64];
+        uint16_t k  = 0;
+        uint16_t in = cabIn;
+        while((cabOut != in) && (k < sizeof(buf)))
+        {
+            buf[k++] = cabRing[cabOut];
+            cabOut   = (uint16_t) ((cabOut + 1u) & (CAB_RING - 1u));
+        }
+        if(k == 0) break;
+        btlink_rxPort(1, buf, k, now);
+    }
+}
+
 bool usart1_rxTap(char c)
 {
+    if(cableTap(c)) return true;
     #ifdef RT950_BOOTLOG
     if(consoleCommand(c)) return true;
     #endif
@@ -541,6 +608,9 @@ void rd55bt_task(void)
                   (unsigned long) (sum / 2000u), mn, mx, (unsigned long) (dif / 1999u));
     }
     #endif
+
+    // the link on the cable works whatever the Bluetooth setting
+    if(probeBaud == 0) cableTask((uint32_t) getTick());
 
     // the probe has the port to itself
     bool want = (state.settings.bt_enabled != 0) && (probeBaud == 0);

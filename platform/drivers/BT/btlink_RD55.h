@@ -208,6 +208,11 @@ enum btlinkStatus { BTL_OK = 0, BTL_REFUSED, BTL_FLASH, BTL_CHECKSUM, BTL_BADREQ
  * half a second is forgotten). Answers go out through rd55bt_write(). */
 void btlink_rx(const uint8_t *data, size_t len, uint32_t nowMs);
 
+/* The same, by port: 0 the module, 1 the programming cable (RT-950), whose
+ * answers go out through btcable_write(). */
+void btlink_rxPort(uint8_t port, const uint8_t *data, size_t len, uint32_t nowMs);
+void btcable_write(const uint8_t *data, size_t len);
+
 /* Transfer in progress: bytes received and expected; false when none. */
 bool btlink_progress(uint32_t *done, uint32_t *total);
 

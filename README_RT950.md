@@ -430,6 +430,18 @@ reste du chemin (`RPT WIDE2-1`, `RPT WIDE1` quand le dernier saut vient d'être
 consommé). Le menu Digi compte les trames répétées et les doublons écartés
 depuis l'allumage.
 
+### Liaison par le câble
+
+Le câble de programmation porte aussi la liaison des réglages : les trames de
+l'appli (`btlink_RD55.h`), les mêmes que par Bluetooth, à 115200 bauds, poste
+allumé normalement et quel que soit le réglage Bluetooth. Une réponse repart
+par où la demande est venue. La page
+[MultiRX Web](https://f4dvk.github.io/MultiRX_Web/) s'en sert (bouton
+« Câble ») pour les canaux, la photo SSTV, la table des satellites et le patch
+SSB. Seule la trame de vitesse du module (SPEED) n'a pas de sens sur le câble
+et reste sans réponse. Le journal de la console partage la ligne : le
+programme côté ordinateur saute ce qui n'est pas une trame.
+
 ### Bluetooth
 
 Le module est un pont série transparent (service FFE0, données FFE1) : l'appli
@@ -619,8 +631,9 @@ Appli Android : `cd android && ANDROID_HOME=~/Android/Sdk ./gradlew assembleDebu
 
 ## Flasher
 
-Par le câble de programmation, avec `firmware_upload.py` du dépôt
-Hertzz58/Radtel-RT950-Pro-Firmware :
+Par le câble de programmation, depuis un navigateur avec la page
+[MultiRX Web](https://f4dvk.github.io/MultiRX_Web/), ou avec
+`firmware_upload.py` du dépôt Hertzz58/Radtel-RT950-Pro-Firmware :
 
 ```
 python3 firmware_upload.py upload /dev/ttyUSB0 release/sarsat_rt950.BTF

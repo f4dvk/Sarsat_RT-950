@@ -34,9 +34,22 @@ extern bool hf_linkState(uint8_t *dec, uint8_t *md, uint32_t *hz);     /* ui_hf.
 #define FRAME_GAP   500         /* ms: an unfinished frame is dropped       */
 #define IMG_HEADER  16          /* header of the picture area (sstv_image)  */
 
-static uint8_t  frame[FRAME_MAX];
-static uint16_t have    = 0;
-static uint32_t lastMs  = 0;
+/*
+ * The frames come from the Bluetooth module (port 0) and, on the RT-950, from
+ * the programming cable too (port 1): each has its own reassembly, and an
+ * answer leaves by the port its request came from.
+ */
+#ifdef PLATFORM_RT950
+#define PORTS 2
+#else
+#define PORTS 1
+#endif
+static uint8_t  frameBuf[PORTS][FRAME_MAX];
+static uint16_t haveOf[PORTS];
+static uint32_t lastOf[PORTS];
+static uint8_t *frame   = frameBuf[0];  /* the frame being handled, and the
+                                         * room for its answer              */
+static uint8_t  txPort  = 0;
 
 static bool     active  = false;        /* between BEGIN and END            */
 static bool     toSsb   = false;        /* RT-950: the transfer is the SSB patch */
@@ -70,7 +83,14 @@ static void sendFrame(uint8_t type, uint8_t seq, const uint8_t *payload, uint8_t
     uint16_t crc = crc_ccitt(out + 1, (size_t) len + 3);
     out[4 + len] = (uint8_t) (crc >> 8);
     out[5 + len] = (uint8_t) crc;
-    rd55bt_write(out, (size_t) len + 6);
+    if(txPort != 0) btcable_write(out, (size_t) len + 6);
+    else            rd55bt_write(out, (size_t) len + 6);
+}
+
+/* The cable of the radios that have the link on it (RT-950: bt_RT950.c) */
+__attribute__((weak)) void btcable_write(const uint8_t *data, size_t len)
+{
+    (void) data; (void) len;
 }
 
 /* Serial speed of the module: false where it is fixed (RD-55); the RT-950
@@ -825,6 +845,7 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
         case BTL_SPEED:
         {
             uint8_t cur = 0;
+            if(txPort != 0) break;      /* the speed of the module: not by the cable */
             if(!rd55bt_speed((len >= 1) ? p[0] : 0xFF, &cur)) break;    /* fixed speed: no answer */
             r[0] = ((len >= 1) && ((p[0] == 0) || (p[0] == 2) || (p[0] == 0xFF))) ? BTL_OK : BTL_BADREQ;
             r[1] = cur;
@@ -919,8 +940,16 @@ void btlink_pushAprs(void)
 
 void btlink_rx(const uint8_t *data, size_t len, uint32_t nowMs)
 {
-    if((have != 0) && ((uint32_t) (nowMs - lastMs) > FRAME_GAP)) have = 0;
-    if(len != 0) lastMs = nowMs;
+    btlink_rxPort(0, data, len, nowMs);
+}
+
+void btlink_rxPort(uint8_t port, const uint8_t *data, size_t len, uint32_t nowMs)
+{
+    if(port >= PORTS) return;
+    uint16_t have = haveOf[port];
+    frame = frameBuf[port];
+    if((have != 0) && ((uint32_t) (nowMs - lastOf[port]) > FRAME_GAP)) have = 0;
+    if(len != 0) lastOf[port] = nowMs;
 
     for(size_t i = 0; i < len; i++)
     {
@@ -941,11 +970,16 @@ void btlink_rx(const uint8_t *data, size_t len, uint32_t nowMs)
         uint16_t crc = crc_ccitt(frame + 1, (size_t) n + 3);
         if((frame[4 + n] == (uint8_t) (crc >> 8)) && (frame[5 + n] == (uint8_t) crc))
         {
-            frameMs = (nowMs != 0) ? nowMs : 1;
+            /* the time of the last frame tells that an application is on
+             * the Bluetooth link: the cable does not count */
+            if(port == 0) frameMs = (nowMs != 0) ? nowMs : 1;
+            txPort = port;
             handle(frame[1], frame[2], frame + 4, n);
+            txPort = 0;
         }
         have = 0;
     }
+    haveOf[port] = have;
 }
 
 bool btlink_progress(uint32_t *got, uint32_t *all)
