@@ -526,6 +526,7 @@ static void gridRow(uint8_t y, const uint8_t *fb, uint8_t mode)
 #define BAR_H       24
 #define VFO_Y0      26
 #define VFO_ROW_H   98
+#define VFO_ROW_H2  147                 /* two VFOs on the screen: 3 x 98 = 2 x 147 */
 
 static rt950Panel_t panel;
 static volatile bool panelDirty = true;
@@ -563,11 +564,46 @@ static uint32_t fnv(uint32_t h, const void *d, size_t n)
 /* what a VFO block shows, the level left out: it has its own drawing */
 static uint8_t meterRow(void);
 
+/*
+ * Two VFOs on the screen (Display -> 2 VFO, user 19/12/2026): A and B share
+ * the room of the three blocks. Both keep the same layout, the rows gained
+ * go to the spectrum, as tall on B as on A when the watch plays it (the
+ * blocks looked uneven otherwise, user 19/12/2026).
+ */
+static uint8_t  rowsN(void) { return panel.two ? 2 : 3; }
+static uint16_t rowH(void)  { return panel.two ? VFO_ROW_H2 : VFO_ROW_H; }
+static uint16_t rowTop(uint8_t i) { return (uint16_t) (VFO_Y0 + i * rowH()); }
+static uint16_t rowY(uint8_t i)
+{
+    return rowTop(i);
+}
+/* a decoder kept on the VFO in use: no STEP / SQL / BW line, what is under
+ * it moves up by its 16 rows and the frame gets a fourth line (user,
+ * 19/12/2026) */
+#define VDEC_UP 16
+static bool vdecRow(uint8_t i)
+{
+    return panel.two && (panel.decName[0] != '\0') && (i == panel.active);
+}
+static uint16_t rowYm(void)
+{
+    uint8_t r = meterRow();
+    return (uint16_t) (rowY(r) - (vdecRow(r) ? VDEC_UP : 0));
+}
+
 static uint32_t rowSig(uint8_t i)
 {
     uint32_t h = fnv(2166136261u, &panel.vfo[i], sizeof(rt950Vfo_t));
-    uint32_t x = panel.dual ? 0x200u : 0u;
+    uint32_t x = (panel.dual ? 0x200u : 0u) | (panel.two ? 0x800u : 0u);
     if(i == meterRow()) x |= 0x400u | ((uint32_t) panel.status << 28);
+    if(i == panel.active)
+    {
+        h = fnv(h, panel.decName, sizeof(panel.decName));
+        h = fnv(h, &panel.decN, sizeof(panel.decN));
+        h = fnv(h, &panel.decCount, sizeof(panel.decCount));
+        h = fnv(h, panel.decCol, sizeof(panel.decCol));
+        h = fnv(h, panel.decLine, sizeof(panel.decLine));
+    }
     if(i == panel.active)
         x |= 0x100u | ((panel.status == 2) ? 1u : 0u) | (panel.spectrum ? 2u : 0u)
            | ((uint32_t) panel.sql << 12) | (panel.stepHz << 16);
@@ -578,7 +614,7 @@ static uint32_t rowSig(uint8_t i)
  * in use; and its background */
 static uint8_t meterRow(void)
 {
-    return ((panel.rxRow >= 0) && (panel.rxRow < 3)) ? (uint8_t) panel.rxRow : panel.active;
+    return ((panel.rxRow >= 0) && (panel.rxRow < rowsN())) ? (uint8_t) panel.rxRow : panel.active;
 }
 
 static uint16_t meterBg(void)
@@ -835,19 +871,19 @@ COLD static void drawBar(void)
  * Block of a VFO, 97 rows and a separator:
  *   rows  4..41  letter plate and frequency: MHz.kHz in 24 pt, the last two
  *                digits (10 Hz) in 12 pt
- *   row  43      a graduated rule under the frequency (VFO in use)
  *   rows 46..61  VFO in use: STEP, SQL, BW; others: mode, bandwidth, shift
  *   rows 62..77  VFO in use: mode, shift, power, memory; others: memory;
  *                on the right "APRS" for the VFO of the second receiver
  *   rows 79..85  VFO in use: S-meter, 22 slanted segments
- *   rows 87..96  VFO in use: audio spectrum when it is on
+ *   rows 87..94  VFO in use: audio spectrum when it is on
+ *   rows 95..96  its fixed scale, a mark every 500 Hz
  */
 #define METER_X   16
 #define METER_Y   79
 #define METER_H   7
 #define SPEC_X    18
 #define SPEC_Y    87                    /* from the top of the block */
-#define SPEC_H    10
+#define SPEC_H    8                     /* then 2 rows of frequency scale */
 #define SPEC_P    4                     /* bar pitch: 3 lit, 1 gap */
 
 static uint16_t meterColor(uint8_t i)
@@ -862,7 +898,7 @@ static uint16_t meterColor(uint8_t i)
 /* S-meter of the VFO in use; from..to: only the segments that changed */
 static void drawMeter(uint8_t lit, uint8_t from, uint8_t to)
 {
-    uint16_t y = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + METER_Y);
+    uint16_t y = (uint16_t) (rowYm() + METER_Y);
     for(uint8_t i = from; i < to; i++)
     {
         uint16_t c = meterColor(i);
@@ -881,7 +917,7 @@ static uint8_t   dbmApc   = 0;              /* the drive when last drawn */
 
 static void drawDbm(void)
 {
-    uint16_t y = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + 62);
+    uint16_t y = (uint16_t) (rowYm() + 62);
     uint16_t bg = meterBg();
     char t[12];
     dbmOn    = (panel.status != 0);
@@ -917,30 +953,53 @@ static void drawSpectrum(void)
     uint16_t hz;
     bool     live = afspec_get(bars, peaks, &hz);
     bool     clip = live && afspec_clipping();     /* the capture saturates */
-    uint16_t y0   = (uint16_t) (VFO_Y0 + meterRow() * VFO_ROW_H + SPEC_Y);
+    uint16_t y0   = (uint16_t) (rowYm() + SPEC_Y);
+    /* two VFOs: a block has 49 rows more, all for the spectrum */
+    /* ... but for a decoder kept on the VFO in use: the small spectrum, the
+     * frame under it */
+    bool small = !panel.two || ((panel.decName[0] != '\0') && (meterRow() == panel.active));
+    const uint16_t H = (uint16_t) (SPEC_H + (small ? 0 : (VFO_ROW_H2 - VFO_ROW_H)));
     uint16_t bg   = meterBg();
 
     window(SPEC_X, y0, (uint16_t) (SPEC_X + AFSPEC_BARS * SPEC_P - 1),
-           (uint16_t) (y0 + SPEC_H - 1));
-    for(uint16_t r = 0; r < SPEC_H; r++)
+           (uint16_t) (y0 + H - 1));
+    for(uint16_t r = 0; r < H; r++)
     {
-        uint16_t lvl = (uint16_t) (SPEC_H - r);
+        uint16_t lvl = (uint16_t) (H - r);
+        uint16_t q   = (uint16_t) ((lvl * SPEC_H + H - 1) / H);     /* on the scale of 8 rows */
         for(uint8_t b = 0; b < AFSPEC_BARS; b++)
         {
-            uint16_t h  = live ? (uint16_t) ((bars[b]  * SPEC_H + 127) / 255) : 0;
-            uint16_t pk = live ? (uint16_t) ((peaks[b] * SPEC_H + 127) / 255) : 0;
+            uint16_t h  = live ? (uint16_t) ((bars[b]  * H + 127) / 255) : 0;
+            uint16_t pk = live ? (uint16_t) ((peaks[b] * H + 127) / 255) : 0;
             uint16_t c  = bg;
             /* saturating: red on the bars at 3/4 of the height or more, the
              * weaker ones keep their colours (user, 2026-12-12) */
-            bool     hot = clip && ((h * 4) >= (SPEC_H * 3));
+            bool     hot = clip && ((h * 4) >= (H * 3));
             /* top rows yellow, not magenta: on this screen magenta passed
              * for the red of saturation (user, 2026-12-12) */
-            if(lvl <= h)                 c = hot ? C_TX : ((lvl > 7) ? 0xFFE0 : ((lvl > 4) ? C_CYAN : 0x041F));
+            if(lvl <= h)                 c = hot ? C_TX : ((q > 5) ? 0xFFE0 : ((q > 3) ? C_CYAN : 0x041F));
             else if((lvl == pk) && pk)   c = C_TEXT;
             else if(lvl == 1)            c = C_LINE;
             pixel(c); pixel(c); pixel(c);
             pixel(bg);
         }
+    }
+
+    /*
+     * Fixed scale of the spectrum, right under it: a mark every 500 Hz, a
+     * taller cyan one every kHz (a bar is 77.3 Hz and 4 pixels). It was a rule under the frequency before, where nothing
+     * told it belonged to the spectrum (user, 19/12/2026).
+     */
+    uint16_t ys = (uint16_t) (y0 + H);
+    uint16_t sw = (uint16_t) (AFSPEC_BARS * SPEC_P);
+    uint32_t bh = (live && hz) ? hz : 77u;             /* width of a bar, Hz */
+    fill(SPEC_X, ys, sw, 2, bg);
+    for(uint32_t f = 0; ; f += 500)
+    {
+        uint32_t x = SPEC_X + (f * SPEC_P + bh / 2u) / bh;
+        if(x >= (uint32_t) (SPEC_X + sw - 1)) break;
+        if(f % 1000u) fill((uint16_t) x, ys, 1, 1, C_LINE);
+        else          fill((uint16_t) x, ys, 2, 2, C_CYAN);
     }
 }
 
@@ -965,19 +1024,22 @@ static void drawVfo(uint8_t i)
     bool     act = (i == panel.active);
     bool     tx  = act && (panel.status == 2);
     uint16_t bg  = act ? C_ROW : C_BG;
-    uint16_t y   = (uint16_t) (VFO_Y0 + i * VFO_ROW_H);
+    uint16_t y   = rowTop(i);
+    uint16_t rh  = rowH();
     uint16_t ac  = tx ? C_TX : C_CYAN;
     char     s[32];
 
-    fill(0, y, PANEL_W, VFO_ROW_H, bg);
+    if(i >= rowsN()) return;
+    fill(0, y, PANEL_W, rh, bg);
+    if(!act) fill(0, (uint16_t) (y + rh - 1), PANEL_W, 1, C_LINE);
+    if(act) cutFrame(y, (uint16_t) (rh - 1), ac);
+    y = rowY(i);
     if(act)
     {
-        cutFrame(y, VFO_ROW_H - 1, ac);
         fill(0, (uint16_t) (y + 12), 3, 30, C_MAGENTA);              /* side accent */
     }
     else
     {
-        fill(0, (uint16_t) (y + VFO_ROW_H - 1), PANEL_W, 1, C_LINE);
         fill(0, (uint16_t) (y + 12), 2, 30, C_LINE);
     }
 
@@ -1025,17 +1087,14 @@ static void drawVfo(uint8_t i)
                  act ? C_FREQ2 : C_DIM, bg);
     }
 
-    /* graduated rule under the frequency */
-    if(act)
-    {
-        fill(34, (uint16_t) (y + 43), 200, 1, C_LINE);
-        for(uint16_t t = 0; t <= 200; t += 10)
-            fill((uint16_t) (34 + t), (uint16_t) (y + 43 - ((t % 50) ? 1 : 3)), 1,
-                 (uint16_t) ((t % 50) ? 2 : 4), (t % 50) ? C_LINE : ac);
-    }
-
     static const char *modes[] = { "FM", "AM", "DISC", "DEC" };
     const char *m = (v->mode < 4) ? modes[v->mode] : "FM";
+    bool vdec = vdecRow(i);
+    if(vdec)
+    {
+        m = panel.decName;
+        y = (uint16_t) (y - VDEC_UP);
+    }
     char sh[12] = "";
     if(v->txOffHz != 0)
     {
@@ -1050,6 +1109,8 @@ static void drawVfo(uint8_t i)
     if(act)
     {
         uint16_t x = 16;
+        if(!vdec)
+        {
         if(panel.stepHz % 1000u)
             snprintf(s, sizeof(s), "%lu.%luK", (unsigned long) (panel.stepHz / 1000u),
                      (unsigned long) ((panel.stepHz % 1000u) / 100u));
@@ -1061,6 +1122,7 @@ static void drawVfo(uint8_t i)
         x = labelValue(x, (uint16_t) (y + 46), "BW", v->wide ? "25K" : "12.5K", C_VIOLET, bg);
         s[0] = v->pwr; s[1] = '\0';
         labelValue(x, (uint16_t) (y + 46), "PWR", s, C_AMBER, bg);
+        }
 
         /*
          * Second line of the VFO in use: the mode and the shift, then the
@@ -1113,8 +1175,21 @@ static void drawVfo(uint8_t i)
         drawText(190, (uint16_t) (y + 63), 44, 13, &UbuntuRegular9pt7b, 11, "APRS",
                  on ? C_TEXT : C_DIM, pc);
     }
+    /* the decoder kept on this VFO: its last frame, four lines under the
+     * meter (no spectrum beside a decoder: the memory is theirs) */
+    if(vdec)
+    {
+        static const uint16_t dc[10] = { C_TEXT, C_CYAN, C_GREEN, C_LABEL, C_AMBER, C_DIM,
+                                         C_VIOLET, C_AMBER, C_GREEN, C_LABEL };
+        if(panel.decN == 0)
+            drawText(16, (uint16_t) (y + SPEC_Y + 4), 220, 16, &UbuntuRegular9pt7b, 13,
+                     "en ecoute...", C_DIM, bg);
+        for(uint8_t k = 0; (k < panel.decN) && (k < 4); k++)
+            drawText(16, (uint16_t) (y + SPEC_Y + 4 + k * 16), 220, 16, &UbuntuRegular9pt7b, 13,
+                     panel.decLine[k], dc[(panel.decCol[k] < 10) ? panel.decCol[k] : 0], bg);
+    }
     if(v->aprs && act)
-        drawText(208, (uint16_t) (y + 4), 29, 12, &UbuntuRegular6pt7b, 9, "APRS", C_MAGENTA, bg);
+        drawText(208, (uint16_t) (rowTop(i) + 4), 29, 12, &UbuntuRegular6pt7b, 9, "APRS", C_MAGENTA, bg);
 
     /* the reception: on the VFO in use, or on the one the watch plays */
     if(i != meterRow()) return;
@@ -1851,7 +1926,10 @@ static uint16_t decCard(uint16_t y0, uint16_t maxH, uint16_t pitch, bool shade, 
 static void decRssi(void)
 {
     char s[12];
-    snprintf(s, sizeof(s), "%d dBm", (int) dec.live.rssi);
+    /* no level to show (a picture looked at again from the history): blank,
+     * not "0 dBm" over the end of the status (user, 19/12/2026) */
+    if(dec.live.rssi == 0) s[0] = '\0';
+    else snprintf(s, sizeof(s), "%d dBm", (int) dec.live.rssi);
     uint16_t w = textW(decFont, s);
     if(w > 82) w = 82;
     fill(152, DEC_HDR_Y + 4, (uint16_t) (82 - w), DEC_LH, C_BG);
@@ -3016,7 +3094,7 @@ static void drawNative(bool full)
         drawBar();
         shownBar = sig;
     }
-    for(uint8_t i = 0; i < 3; i++)
+    for(uint8_t i = 0; i < rowsN(); i++)
     {
         sig = rowSig(i);
         if(full || (sig != shownRow[i]))

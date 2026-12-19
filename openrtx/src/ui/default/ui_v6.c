@@ -167,6 +167,11 @@ void v6_vfoSwap(bool *sync_rtx)
 {
     bool mr = (state.ui_screen == MAIN_MEM);
     if(!mr && (state.ui_screen != MAIN_VFO)) return;
+    #ifdef PLATFORM_RT950
+    /* a decoder kept on this VFO (Display -> VfoDec): it is put aside in FM */
+    extern void ui_vfoDecOff(bool *sync_rtx);
+    ui_vfoDecOff(sync_rtx);
+    #endif
 
     vfoMem_t shown;
     memset(&shown, 0, sizeof(shown));
@@ -209,6 +214,10 @@ void v6_vfoSwap(bool *sync_rtx)
     /* this VFO was left on a memory channel: back on it */
     if((o.mr == 1) && (ui_loadChannel((int16_t) o.chan, sync_rtx) != -1))
         state.ui_screen = MAIN_MEM;
+    #ifdef PLATFORM_RT950
+    /* two VFOs on the screen: C is skipped, B goes to A */
+    if(state.settings.vfo2 && (state.settings.vfo_sel == 2)) v6_vfoSwap(sync_rtx);
+    #endif
 }
 
 /* ------------------------------------------------------------------------
@@ -344,6 +353,8 @@ enum v6Item
     V_AMGAIN,                                     /* AM audio level, channels and ACARS (Service) */
     V_M_HF,                                       /* RT-950: HF receiver, the SI4732 (ui_hf.c) */
     V_M_SAT,                                      /* RT-950: the satellites (ui_sat.c) */
+    V_VFODEC,                                     /* RT-950, two VFOs: a decoder kept on A or B */
+    V_VFO2,                                       /* RT-950: two VFOs on the screen, A and B */
     V_DUALW,                                      /* RT-950: the other VFOs watched or not */
 };
 
@@ -477,6 +488,10 @@ static const v6item_t catDisplay[] =
     {"BLTime", V_BLTIME}, {"BatTxt", V_BATTXT},
     {"Spectre", V_AFSPEC}, {"BootNm", V_BOOTNM},
     {"Fuseau", V_UTCOFS},
+#ifdef PLATFORM_RT950
+    {"2 VFO", V_VFO2},            /* A and B only, taller blocks */
+    {"VfoDec", V_VFODEC},         /* a decoder on VFO A or B */
+#endif
 };
 static const v6item_t catModes[]   =
 {
@@ -603,6 +618,8 @@ static color_t itemColor(uint8_t id)
         case V_BATTXT:   return th_rgb(170, 255,  60);
         case V_UTCOFS:   return th_rgb(205, 215, 230);
         case V_AFSPEC:   return th_rgb(255,  90, 200);
+        case V_VFO2:     return th_rgb(  0, 224, 255);
+        case V_VFODEC:   return th_rgb(170, 255,  60);
         case V_BOOTNM:   return th_rgb(240, 250, 255);
         case V_HISTO:    return th_rgb(120, 180, 255);
         case V_M_SARSAT: return th_modeColor(DEC_SARSAT);
@@ -682,6 +699,17 @@ static const v6cat_t cats[] =
 #endif
 };
 #define NALL     NITEMS(cats)
+
+/* items of a category that are shown: "VfoDec", the last of Display, only
+ * with two VFOs on the screen -- it has no meaning with three (user,
+ * 19/12/2026) */
+static uint8_t catCount(const v6cat_t *cat)
+{
+#ifdef PLATFORM_RT950
+    if((cat->items == catDisplay) && (state.settings.vfo2 == 0)) return (uint8_t) (cat->n - 1);
+#endif
+    return cat->n;
+}
 #define NCATS    6                 /* categories of the grid */
 #define CAT_MODES 4
 #define CAT_APRS  6
@@ -929,6 +957,8 @@ static int32_t itemGet(uint8_t id)
 #ifdef PLATFORM_RT950
         case V_APRSVFO: return (state.settings.aprs_vfo <= 3) ? state.settings.aprs_vfo : 0;
         case V_DUALW:   return state.settings.dw_off ? 0 : 1;
+        case V_VFO2:    return state.settings.vfo2 ? 1 : 0;
+        case V_VFODEC:  return (state.settings.vfo_dec <= 12) ? state.settings.vfo_dec : 0;
 #endif
         case V_SSTVBAND: return state.settings.sstv_noband ? 0 : 1;
         case V_BTPROBE:
@@ -1262,6 +1292,14 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.dw_off = v ? 0 : 1;
             *sync_rtx = true;
             break;
+        case V_VFO2:
+            state.settings.vfo2 = v ? 1 : 0;
+            *sync_rtx = true;
+            break;
+        case V_VFODEC:
+            state.settings.vfo_dec = ((v >= 0) && (v <= 12)) ? (uint8_t) v : 0;
+            *sync_rtx = true;
+            break;
 #endif
         case V_SSTVBAND:
             state.settings.sstv_noband = (v != 0) ? 0 : 1;
@@ -1380,6 +1418,8 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
 #ifdef PLATFORM_RT950
         case V_APRSVFO: *hi = 3; break;
         case V_DUALW:   *hi = 1; break;
+        case V_VFO2:    *hi = 1; break;
+        case V_VFODEC:  *hi = 12; break;
 #endif
         case V_SSTVBAND: *hi = 1; break;
 #endif
@@ -1681,7 +1721,15 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             snprintf(buf, len, "%s", an[(v >= 0 && v <= 3) ? v : 0]);
             break;
         }
+        case V_VFODEC:
+        {
+            static const char *const dn[6] = {"APRS", "POCSAG", "SONDE", "ISM", "MARINE", "ACARS"};
+            if((v < 1) || (v > 12)) snprintf(buf, len, "OFF");
+            else snprintf(buf, len, "%c %s", (v <= 6) ? 'A' : 'B', dn[(v - 1) % 6]);
+            break;
+        }
         case V_DUALW:
+        case V_VFO2:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
 #endif
@@ -2095,6 +2143,21 @@ static void editEnd(ui_state_t *ui, bool apply, bool *sync_rtx)
         itemSet(id, ui->v6_val, sync_rtx);
     else if(isLive(id))
         itemSet(id, ui->v6_orig, sync_rtx);
+#ifdef PLATFORM_RT950
+    /* two VFOs just chosen: the cursor on "VfoDec", which appears with it
+     * on the next page -- it was found only after leaving the menu */
+    if(apply && (id == V_VFO2) && (ui->v6_val != 0))
+    {
+        const v6cat_t *c = &cats[ui->v6_cat];
+        for(uint8_t k = 0; k < c->n; k++)
+            if(c->items[k].id == V_VFODEC) ui->v6_item = k;
+    }
+    if(apply && (id == V_VFODEC))
+    {
+        extern void ui_vfoDecTune(uint8_t vd, bool *sync_rtx);
+        ui_vfoDecTune((uint8_t) ui->v6_val, sync_rtx);
+    }
+#endif
     if((id == V_APCAL) || isPwrItem(id)) aprstx_cal(false);     /* tone / carrier off */
     ui->v6_edit   = false;
     ui->v6_numlen = 0;
@@ -2112,7 +2175,14 @@ static uint8_t gridRow(uint8_t i, uint8_t n, bool down)
 {
     uint8_t col = (uint8_t) (i % 3);
     if(down)
-        return ((uint16_t) i + 3 < n) ? (uint8_t) (i + 3) : ((col < n) ? col : 0);
+    {
+        if((uint16_t) i + 3 < n) return (uint8_t) (i + 3);
+        /* a last row with fewer tiles: its last one, not back to the top
+         * over it ("VfoDec" alone on its row could not be reached with the
+         * arrows, user 19/12/2026) */
+        if((n > 0) && ((i / 3) < ((n - 1) / 3))) return (uint8_t) (n - 1);
+        return (col < n) ? col : 0;
+    }
     if(i >= 3) return (uint8_t) (i - 3);
     uint8_t last = (uint8_t) (n - 1);
     return (last >= col) ? (uint8_t) (col + 3 * ((last - col) / 3)) : last;
@@ -2178,7 +2248,7 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
         return;
     }
 
-    if(ui->v6_item >= cat->n) ui->v6_item = 0;
+    if(ui->v6_item >= catCount(cat)) ui->v6_item = 0;
     uint8_t id = cat->items[ui->v6_item].id;
 
     if(ui->v6_edit)
@@ -2278,12 +2348,12 @@ void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
     #ifdef PLATFORM_RT950
     if(rowKey)
     {
-        ui->v6_item = gridRow(ui->v6_item, cat->n, (msg.keys & KEY_DOWN) != 0);
+        ui->v6_item = gridRow(ui->v6_item, catCount(cat), (msg.keys & KEY_DOWN) != 0);
         return;
     }
     #endif
-    if(up)   ui->v6_item = (ui->v6_item == 0) ? cat->n - 1 : ui->v6_item - 1;
-    if(down) ui->v6_item = (ui->v6_item + 1 >= cat->n) ? 0 : ui->v6_item + 1;
+    if(up)   ui->v6_item = (ui->v6_item == 0) ? catCount(cat) - 1 : ui->v6_item - 1;
+    if(down) ui->v6_item = (ui->v6_item + 1 >= catCount(cat)) ? 0 : ui->v6_item + 1;
     if(msg.long_press) return;
 
     if(msg.keys & KEY_ENTER)
@@ -2515,7 +2585,7 @@ void v6_menuDraw(ui_state_t *ui)
         th_statusBar("MENU", false);
         for(uint8_t c = 0; c < NCATS; c++)
             th_iconCellC(c, c == ui->v6_cat, ia[c], ib[c], cats[c].name, th_catColor(c));
-        snprintf(pos, sizeof(pos), "%u items", cats[ui->v6_cat].n);
+        snprintf(pos, sizeof(pos), "%u items", catCount(&cats[ui->v6_cat]));
         th_hint(pos, "^v 1-6  MENU");
         return;
     }
@@ -2529,13 +2599,13 @@ void v6_menuDraw(ui_state_t *ui)
     th_statusBar(title, false);
 
     /* tiles: six per page, icon + name + short value */
-    if(ui->v6_item >= cat->n) ui->v6_item = 0;
+    if(ui->v6_item >= catCount(cat)) ui->v6_item = 0;
     uint8_t page  = ui->v6_item / 6;
-    uint8_t pages = (cat->n + 5) / 6;
+    uint8_t pages = (catCount(cat) + 5) / 6;
     for(uint8_t t = 0; t < 6; t++)
     {
         uint8_t k = page * 6 + t;
-        if(k >= cat->n) break;
+        if(k >= catCount(cat)) break;
         uint8_t id = cat->items[k].id;
         bool sel  = (k == ui->v6_item);
         bool edit = sel && ui->v6_edit;
@@ -2670,6 +2740,10 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), "heure trames");
     else if(sid == V_AFSPEC)
         snprintf(pos, sizeof(pos), cur ? "audio spectrum on VFO" : "S-meter bar on VFO");
+    else if(sid == V_VFODEC)
+        snprintf(pos, sizeof(pos), "decoder on a VFO (2 VFO)");
+    else if(sid == V_VFO2)
+        snprintf(pos, sizeof(pos), cur ? "VFO A and B, C hidden" : "three VFOs");
     else if(sid == V_DUALW)
         snprintf(pos, sizeof(pos), cur ? "other VFOs watched" : "VFO in use only");
     else if(sid == V_APRSBL)
@@ -2840,7 +2914,7 @@ void v6_menuDraw(ui_state_t *ui)
     /* the calibration items need the whole line for their explanation */
     bool longHint = (sid == V_FRCALI) || (sid == V_DMRCAL) || (sid == V_DBMV) || (sid == V_DBMU) ||
                     (sid == V_BATCAL) || (sid == V_SQLMES) || (sid == V_FLOCK) ||
-                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) ||
+                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) || (sid == V_VFO2) || (sid == V_VFODEC) ||
                     (sid == V_BATTXT) || ((sid >= V_KF1S) && (sid <= V_KP2L)) ||
                     (sid == V_MICG) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||

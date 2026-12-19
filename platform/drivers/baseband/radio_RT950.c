@@ -48,6 +48,13 @@ static bool               chipOk[2]   = { false, false };
 static uint8_t            cur         = CHIP_A;     /* chip in use */
 static int8_t             pathOn      = -1;         /* 0 VHF, 1 UHF, 2 HF, -1 none */
 static enum opmode        opMode      = OPMODE_FM;
+/* A decoder kept on the VFO in use (Display -> VfoDec) and the main chip
+ * looking at another VFO: that one is received as in FM -- speech filters,
+ * FM demodulator even when the decoder is in AM (ACARS), its own CTCSS. The
+ * profile is some twenty register writes, about 2 ms, at the start of the
+ * look and again on the way back (user, 19/12/2026). */
+static bool               lookFm      = false;
+static enum opmode rxMode(void) { return lookFm ? OPMODE_FM : opMode; }
 static uint16_t           gainIdle    = 0x03BE;
 static uint16_t           fmReg3D     = 0;
 static uint16_t           fmReg73     = 0;
@@ -410,6 +417,17 @@ bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz,
     return wOk(aprs) && wOk(mainHz) && (aprs != mainHz);
 }
 
+/* What the MCU input carries now, for a decoder kept on the VFO in use:
+ * 0 the VFO in use, 1 the APRS frequency, 2 another VFO or nothing */
+uint8_t radio_rt950AudioSrc(void)
+{
+    if(afOpen) return (src == 0) ? 0 : 2;
+    int8_t ma = mAt, oa = oAt;
+    if(ma >= 0) return (wMain[ma].role == W_APRS) ? 1 : 2;
+    if((oa >= 0) && (wOth[oa].role == W_APRS) && oHold) return 1;
+    return 0;
+}
+
 /* the APRS frequency is watched (on either chip) */
 bool radio_rt950SecondRxOn(void)
 {
@@ -510,7 +528,10 @@ static void applyAf(void)
     if(afOpen && ((sh == 0) || (sh == 1))) m = afSelect();
     else if(afOpen && (sh == 2))           o = 0x6142;
     else if((mAt >= 0) && (wMain[mAt].role == W_APRS)) m = afSelect();
-    else if((oAt >= 0) && (wOth[oAt].role == W_APRS))  o = 0x6142;
+    /* (a decoder kept on the VFO in use reads X: the other chip on P only
+     * while a frame is there) */
+    else if((oAt >= 0) && (wOth[oAt].role == W_APRS) &&
+            (oHold || !((opMode == OPMODE_DECODER) && (config->decVfo != 0)))) o = 0x6142;
     else if(mAt < 0) m = afSelect();
     writeReg(0x47, m);
     if(secOn) bkWrite(otherChip(), 0x47, o);
@@ -522,14 +543,20 @@ static void setFrequency(freq_t freq);
 static void mainTuneSub(freq_t hz, uint16_t tone, uint8_t dcs)
 {
     setFrequency(hz);
-    setSubAudio((opMode == OPMODE_FM) ? tone : 0, (opMode == OPMODE_FM) ? dcs : 0);
+    setSubAudio((rxMode() == OPMODE_FM) ? tone : 0, (rxMode() == OPMODE_FM) ? dcs : 0);
     writeReg(0x30, 0x0000);
     writeReg(0x30, 0xBFF1);
 }
 
 /* back on the VFO in use: its own CTCSS / DCS again */
+static void setBandwidth(void);
 static void mainTune(freq_t hz)
 {
+    if(lookFm)
+    {
+        lookFm = false;             /* the profile of the decoder again */
+        setBandwidth();
+    }
     mainTuneSub(hz, (config->rxToneEn != 0) ? (uint16_t) config->rxTone : 0, config->rxDcs);
 }
 
@@ -631,7 +658,13 @@ static void wReset(freq_t mainHz)
     wSeq   = wWantSeq;
     wMainN = 0;
     wOthN  = 0;
-    bool ok = (opMode == OPMODE_FM) && !hfHold && wOk(mainHz) && !amRx();
+    /* also with a decoder kept on the VFO in use (Display -> VfoDec). That
+     * decoder in AM (ACARS): the VFOs are watched all the same, the other
+     * chip is set up in FM and the main one takes the FM profile for each
+     * look (lookFm) */
+    bool vdec   = (opMode == OPMODE_DECODER) && (config->decVfo != 0);
+    bool amMain = amRx();
+    bool ok = ((opMode == OPMODE_FM) || vdec) && !hfHold && wOk(mainHz) && (!amMain || vdec);
     for(uint8_t i = 0; ok && (i < 3); i++)
     {
         freq_t hz = wWant[i];
@@ -642,7 +675,7 @@ static void wReset(freq_t mainHz)
         if(dup) continue;
         wMem_t mb = { hz, (uint8_t) ((i == 0) ? W_APRS : W_VFO),
                       wWantTone[i], wWantDcs[i] };
-        if(chipFor(hz) == cur) { if(wMainN < 2) wMain[wMainN++] = mb; }
+        if(chipFor(hz) == cur) { if((!amMain || vdec) && (wMainN < 2)) wMain[wMainN++] = mb; }
         else                   { if(wOthN < 2)  wOth[wOthN++]   = mb; }
     }
     mAt   = -1;
@@ -699,6 +732,11 @@ static void mainStep(long long now)
         mHold = false;
         mT    = now;
         applyAf();
+        if((opMode == OPMODE_DECODER) && (config->decVfo != 0))
+        {
+            lookFm = true;
+            setBandwidth();
+        }
         mainTuneSub(wMain[mAt].hz, wMain[mAt].tone, wMain[mAt].dcs);
         return;
     }
@@ -1027,22 +1065,22 @@ static void amFixStep(void)
 
 static bool decoderRawDiscri(void)
 {
-    return (opMode == OPMODE_DECODER) &&
+    return (rxMode() == OPMODE_DECODER) &&
            ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
             (config->decoder == DEC_MARINE) || (config->decoder == DEC_POCSAG));
 }
 
 static bool amRx(void)
 {
-    return ((opMode == OPMODE_FM) && (config->fmAm != 0)) ||
-           ((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS));
+    return ((rxMode() == OPMODE_FM) && (config->fmAm != 0)) ||
+           ((rxMode() == OPMODE_DECODER) && (config->decoder == DEC_ACARS));
 }
 
 static bool ismRx(void);
 
 static bool pocsagRx(void)
 {
-    return (opMode == OPMODE_DECODER) && (config->decoder == DEC_POCSAG);
+    return (rxMode() == OPMODE_DECODER) && (config->decoder == DEC_POCSAG);
 }
 
 static uint16_t afSelect(void)
@@ -1058,7 +1096,7 @@ static uint16_t afSelect(void)
      * the widest filter (bench, 2026-12-06) */
     if(pocsagRx()) return 0x6142;
     if(decoderRawDiscri()) return 0x6942;
-    if((opMode == OPMODE_DECODER) && (config->decoder == DEC_ACARS)) return 0x6742;
+    if((rxMode() == OPMODE_DECODER) && (config->decoder == DEC_ACARS)) return 0x6742;
     return 0x6142;
 }
 
@@ -1098,12 +1136,12 @@ static uint16_t afSelect(void)
  */
 static bool ismRx(void)
 {
-    return (opMode == OPMODE_DECODER) && (config->decoder == DEC_ISM);
+    return (rxMode() == OPMODE_DECODER) && (config->decoder == DEC_ISM);
 }
 
 static void setBandwidth()
 {
-    bool narrow = (opMode == OPMODE_FM) && (config->bandwidth == BW_12_5);
+    bool narrow = (rxMode() == OPMODE_FM) && (config->bandwidth == BW_12_5);
     bool am = amRx();
     /* Raw discriminator (sondes, ISM, Marine, POCSAG): the values proven on
      * the BK4829 of the UV-K1 (Sarsat UV-K1 RP2040, f4hwn-v6 sonde.c and
@@ -1137,7 +1175,7 @@ static void setBandwidth()
     }
     /* AFC off (bit 4) in AM and in every decoder mode: the decoders want
      * the signal where it is, not pulled by the chip (user, 2026-12-05) */
-    bool dec = (opMode == OPMODE_DECODER);
+    bool dec = (rxMode() == OPMODE_DECODER);
     writeReg(0x73, (am || dec) ? (uint16_t) (fmReg73 | (1u << 4)) : fmReg73);
 
     /* RX audio filters, register 0x2B (bit 10: 300 Hz high-pass off, bit 9:
@@ -1148,12 +1186,12 @@ static void setBandwidth()
      * filter. (A first try without the low-pass decoded worse, but the
      * decoder then ran from the slow part of the flash, 2026-12-05.) */
     uint16_t r2b = 0x0000;
-    if(opMode == OPMODE_DECODER)
+    if(rxMode() == OPMODE_DECODER)
         r2b = ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
                (config->decoder == DEC_MARINE) || (config->decoder == DEC_SARSAT) ||
                (config->decoder == DEC_POCSAG)) ? 0x0700 :
               (config->decoder == DEC_ACARS) ? 0x0300 : 0x0500;
-    else if((opMode == OPMODE_FM) && (config->fmDiscri != 0))
+    else if((rxMode() == OPMODE_FM) && (config->fmDiscri != 0))
         r2b = 0x0500;
     else if(am)
         r2b = 0x0500;               /* f4hwn "STOCK" AM profile (was 0x0100) */
@@ -1195,7 +1233,7 @@ static void setBandwidth()
      * the low side from 4 (at 3: 137..2277). FM listening at 5: 8 dB more
      * on the speaker than the 2 used up to now (user: as much gain as the
      * input takes). AM and the decoders keep their own levels. */
-    uint16_t g = (opMode == OPMODE_DECODER) ? (config->sarsatGain & 0x0F)
+    uint16_t g = (rxMode() == OPMODE_DECODER) ? (config->sarsatGain & 0x0F)
                                             : (am ? 0x02 : FM_AF_DAC);
     if(am)
     {
@@ -1210,7 +1248,7 @@ static void setBandwidth()
         writeReg(0x48, (uint16_t) (0xB000u | ((31u + (g & 0x0Fu)) << 4) | 1u));
     }
     else
-        writeReg(0x48, ((opMode == OPMODE_DECODER) ? DEC_AF_BASE : 0xB3B0) | g);
+        writeReg(0x48, ((rxMode() == OPMODE_DECODER) ? DEC_AF_BASE : 0xB3B0) | g);
 }
 
 void radio_setOpmode(const enum opmode mode)
@@ -1300,6 +1338,7 @@ void radio_rt950SatFine(bool on)
 
 static void startRx(freq_t freq)
 {
+    lookFm = false;
     rxOnHz = freq;
     rxCfgSnap(rxOnCfg);
     selectRx(freq);

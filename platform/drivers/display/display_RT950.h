@@ -39,6 +39,8 @@ typedef struct
                              * at the panel resolution; else the 160 x 128
                              * framebuffer of the user interface, enlarged */
     uint8_t    active;      /* VFO in use, 0..2                           */
+    bool       two;         /* two VFOs on the screen, A and B: taller
+                             * blocks, C not shown (Display -> 2 VFO)     */
     uint8_t    status;      /* 0 standby, 1 receiving, 2 transmitting     */
     bool       spectrum;    /* audio spectrum on: in the VFO in use       */
     int16_t    rssi;        /* dBm                                        */
@@ -60,6 +62,13 @@ typedef struct
     uint8_t    bcn;         /* 1: APRS beacon on the timer                */
     uint16_t   bcnSec;      /* seconds before the next beacon             */
     rt950Vfo_t vfo[3];      /* A, B, C                                    */
+    /* two VFOs, a decoder kept on the VFO in use (Display -> VfoDec): its
+     * name in place of the mode, the last frame where the spectrum was */
+    char       decName[8];  /* "" none                                    */
+    uint8_t    decN;        /* lines below, 0: nothing decoded yet        */
+    uint16_t   decCount;    /* frames decoded                             */
+    uint8_t    decCol[4];   /* colour hints (declog.h DL_*)               */
+    char       decLine[4][26];
 }
 rt950Panel_t;
 

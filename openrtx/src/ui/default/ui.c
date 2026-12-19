@@ -1505,6 +1505,55 @@ static void rt950Vfo(rt950Vfo_t *v, const channel_t *ch, bool mr, uint16_t chan)
  * (the one shown is vfo_sel, vfo_other the next one, vfo_third the one after,
  * ui_v6.c v6_vfoSwap). The framebuffer screen comes back for everything
  * else, pop-ups of the main screen included. */
+/*
+ * Two VFOs on the screen: a decoder kept on VFO A or B (Display -> VfoDec,
+ * user 19/12/2026). While that VFO is the one in use on the main screen the
+ * receiver runs the decoder there, with its filters and its audio tap, as
+ * the decoder screen does -- but the screen stays the one of the VFOs, the
+ * last frame under the frequency. Anything else (the other VFO, a menu, a
+ * mode) and the VFO is back in FM; nothing of it is saved.
+ */
+static const uint8_t vfoDecKinds[6] = { DEC_APRS, DEC_POCSAG, DEC_SONDE, DEC_ISM,
+                                        DEC_MARINE, DEC_ACARS };
+static const char *const vfoDecNames[6] = { "APRS", "POCSAG", "SONDE", "ISM", "MARINE", "ACARS" };
+
+void ui_vfoDecOff(bool *sync_rtx)
+{
+    if(!state.vfo_dec_on) return;
+    state.vfo_dec_on = false;
+    if(state.channel.mode == OPMODE_DECODER)
+    {
+        state.channel.mode = OPMODE_FM;
+        state.txDisable    = false;
+        *sync_rtx = true;
+    }
+}
+
+static void vfoDecSync(bool *sync_rtx)
+{
+    uint8_t vd = state.settings.vfo_dec;
+    uint8_t sc = state.ui_screen;
+    bool want = ((sc == MAIN_VFO) || (sc == MAIN_MEM) || (sc == MAIN_VFO_INPUT)) &&
+                (state.settings.vfo2 != 0) && (vd >= 1) && (vd <= 12) && !state.sat_on &&
+                (state.settings.vfo_sel == (uint8_t) ((vd - 1) / 6));
+    if(!want)
+    {
+        ui_vfoDecOff(sync_rtx);
+        return;
+    }
+    uint8_t kind = vfoDecKinds[(vd - 1) % 6];
+    bool dec = (state.channel.mode == OPMODE_DECODER);
+    if((state.channel.mode == OPMODE_FM) || (state.vfo_dec_on && dec && (state.decoder != kind)))
+    {
+        state.channel.mode = OPMODE_DECODER;
+        state.decoder      = kind;
+        state.ism_scan     = false;
+        state.txDisable    = true;
+        state.vfo_dec_on           = true;
+        *sync_rtx = true;
+    }
+}
+
 static void rt950Panel(void)
 {
     rt950Panel_t p;
@@ -1537,6 +1586,7 @@ static void rt950Panel(void)
     p.native   = main && !tone;
     p.locked   = ui_state.input_locked;
     p.active   = sel;
+    p.two      = (last_state.settings.vfo2 != 0) && (sel < 2);
     /* receiving = the squelch is open, as on the RD-55 screen */
     p.status   = tx ? 2 : (rtx_rxSquelchOpen() ? 1 : 0);
     p.spectrum = (last_state.settings.afspec_off == 0) &&
@@ -1574,10 +1624,27 @@ static void rt950Panel(void)
          * while transmitting: the meter shows the power of the VFO in use) */
         freq_t h = tx ? 0 : radio_rt950Heard();
         p.rxRow = -1;
-        for(uint8_t i = 0; (i < 3) && (h != 0); i++)
+        for(uint8_t i = 0; (i < (p.two ? 2 : 3)) && (h != 0); i++)
             if((i != sel) && (p.vfo[i].rxHz == h)) { p.vfo[i].heard = 1; p.rxRow = (int8_t) i; }
     }
     p.stepHz = freq_steps[v6_stepIdx(&last_state)];   /* 26-30 MHz: their own */
+    if(last_state.vfo_dec_on && p.two && (last_state.channel.mode == OPMODE_DECODER))
+    {
+        static declog_entry_t top;      /* 250 bytes: not on the stack */
+        uint32_t total = 0;
+        uint8_t  vd = last_state.settings.vfo_dec;
+        snprintf(p.decName, sizeof(p.decName), "%s", vfoDecNames[(vd - 1) % 6]);
+        if((declog_kind() == last_state.decoder) && declog_getTop(&top, &total))
+        {
+            p.decCount = (uint16_t) total;
+            for(uint8_t k = 0; (k < top.nlines) && (k < DECLOG_LINES) && (p.decN < 4); k++)
+            {
+                if(top.line[k][0] == '\0') continue;
+                snprintf(p.decLine[p.decN], sizeof(p.decLine[0]), "%s", top.line[k]);
+                p.decCol[p.decN++] = top.color[k];
+            }
+        }
+    }
     p.sql    = last_state.settings.sqlLevel;
 
     /* left of the status bar, where the "VFO A" tab used to be (user,
@@ -1788,6 +1855,25 @@ static void _ui_aprsTick(long long now)
      * left (declog_attach), which used to arm a pop-up with nothing to show
      * -- on the RT-950 the RD-55 VFO screen for the pop-up time (user,
      * 2026-12-06, between decoder tests) */
+#ifdef PLATFORM_RT950
+    /* an APRS frame decoded beside the decoder kept on a VFO (Display ->
+     * VfoDec): its station sheet, as in FM */
+    {
+        static uint32_t sideSeen = 0;
+        uint32_t ss = declog_sideSeq();
+        if(ss != sideSeen)
+        {
+            sideSeen = ss;
+            uint8_t pi = (state.settings.aprs_popup < APRS_POP_N) ? state.settings.aprs_popup : 0;
+            if(state.vfo_dec_on && (aprsPopTimes[pi] != 0) &&
+               ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+            {
+                ui_state.aprs_pop_until = now + 1000LL * aprsPopTimes[pi];
+                _ui_exitStandby(now);
+            }
+        }
+    }
+#endif
     uint32_t seq = declog_seq();
     if(seq == ui_state.aprs_seq) return;
     bool fresh = (seq > ui_state.aprs_seq);
@@ -1821,6 +1907,9 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx)
     #ifdef PLATFORM_RD55
     btlink_dropModeRequest();       /* this choice wins over an older one of the app */
     #endif
+#ifdef PLATFORM_RT950
+    ui_vfoDecOff(sync_rtx);         /* the decoder kept on the VFO: the mode takes over */
+#endif
     const modeDef_t *m = _ui_modeDef(kind);
     modeFromMenu = (state.ui_screen == MENU_TOP);
 
@@ -1873,6 +1962,42 @@ void _ui_openMode(uint8_t kind, bool *sync_rtx)
     ui_state.menu_selected      = 0;
     state.ui_screen = (kind == DEC_SARSAT) ? MAIN_SARSAT : MAIN_DECODER;
 }
+
+#ifdef PLATFORM_RT950
+/* A decoder is given to VFO A or B (Display -> VfoDec): that VFO goes on the
+ * frequency of the mode, as when the mode is opened (user, 19/12/2026) */
+void ui_vfoDecTune(uint8_t vd, bool *sync_rtx)
+{
+    if((vd < 1) || (vd > 12)) return;
+    uint8_t kind = vfoDecKinds[(vd - 1) % 6];
+    freq_t  def  = _ui_modeDef(kind)->def;
+    /* POCSAG has no frequency of its own as a mode (it keeps the VFO): here
+     * 173.700 MHz (user, 19/12/2026) */
+    if(kind == DEC_POCSAG) def = 173700000;
+    if((def == 0) || !_ui_freq_check_limits(def)) return;
+    uint8_t sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
+    uint8_t d   = (uint8_t) ((((vd - 1) / 6) + 3 - sel) % 3);
+    if(d == 0)
+    {
+        if(ui_state.last_main_state == MAIN_MEM)
+        {
+            state.channel = state.vfo_channel;
+            ui_state.last_main_state = MAIN_VFO;
+        }
+        state.channel.rx_frequency = def;
+        state.channel.tx_frequency = def;
+    }
+    else
+    {
+        vfoMem_t *v = (d == 1) ? &state.vfo_other : &state.vfo_third;
+        v->mr = 0;
+        v->ch.rx_frequency = def;
+        v->ch.tx_frequency = def;
+        rt950_vfoChSync();
+    }
+    *sync_rtx = true;
+}
+#endif
 
 void _ui_closeMode(bool *sync_rtx)
 {
@@ -2229,6 +2354,50 @@ static void _ui_syncMem(bool *sync_rtx)
     }
 }
 
+#ifdef PLATFORM_RT950
+/*
+ * The VFO given to APRS (Channels -> AprsVFO) is locked on the APRS channel
+ * (memory 200) for as long as it is: put there at power-on and whenever it
+ * is found elsewhere, so the knob, the keypad, the frequency entry and
+ * VFO / MR cannot move it (user, 19/12/2026: it had to be validated again
+ * after each power-on to be on the APRS frequency). Free again with AprsVFO
+ * on another choice.
+ */
+static void aprsVfoLock(bool *sync_rtx)
+{
+    uint8_t a = state.settings.aprs_vfo;
+    if((a < 1) || (a > 3)) return;
+    uint8_t sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
+    uint8_t d   = (uint8_t) (((a - 1) + 3 - sel) % 3);
+    if(d != 0)
+    {
+        vfoMem_t *v = (d == 1) ? &state.vfo_other : &state.vfo_third;
+        if((v->mr == 1) && (v->chan == RD55_APRS_POS)) return;
+        v->mr   = 1;
+        v->chan = RD55_APRS_POS;
+        rt950_vfoChSync();
+        *sync_rtx = true;
+        return;
+    }
+    uint8_t sc = state.ui_screen;
+    if((sc != MAIN_VFO) && (sc != MAIN_MEM) && (sc != MAIN_VFO_INPUT)) return;
+    if((sc == MAIN_MEM) && !state.bank_enabled && (state.channel_index == RD55_APRS_POS)) return;
+    /* the channel could not be read: not at every pass */
+    static long long failAt = -10000;
+    long long now = getTick();
+    if((now - failAt) < 2000) return;
+    if(sc != MAIN_MEM) state.vfo_channel = state.channel;
+    state.bank_enabled = false;
+    if((_ui_fsm_loadChannel(RD55_APRS_POS, sync_rtx) != -1) &&
+       (state.channel_index == RD55_APRS_POS))
+    {
+        state.ui_screen = MAIN_MEM;
+        state.chan_mem  = true;
+    }
+    else failAt = now;
+}
+#endif
+
 void ui_updateFSM(bool *sync_rtx)
 {
     // Check for events
@@ -2249,6 +2418,11 @@ void ui_updateFSM(bool *sync_rtx)
      * while the screen is in standby */
     if(state.ui_screen == MAIN_SAT) sat_tick(sync_rtx);
     else                            sat_away();
+    /* two VFOs on the screen (Display -> 2 VFO) while C is the one in use:
+     * back on A, C is not shown */
+    if(state.settings.vfo2 && (state.settings.vfo_sel == 2) &&
+       ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+        v6_vfoSwap(sync_rtx);
 #endif
     /* the SSTV picture goes to the flash as it is received (sstv_shots.c):
      * the sectors are erased from here, a sector per pass, never from the
@@ -2425,6 +2599,10 @@ void ui_updateFSM(bool *sync_rtx)
             }
         }
     }
+#ifdef PLATFORM_RT950
+    if(mrRestored) aprsVfoLock(sync_rtx);
+    if(mrRestored) vfoDecSync(sync_rtx);
+#endif
     _ui_syncMem(sync_rtx);
 
     // Check if battery has enough charge to operate.
@@ -2837,6 +3015,14 @@ void ui_updateFSM(bool *sync_rtx)
                     ui_state.dec_cursor = ui_state.dec_kind;
                     state.ui_screen = MODES_LAUNCHER;
                 }
+                else if((msg.keys & KEY_1) && !msg.long_press)
+                {
+                    /* the speaker, cut or back: a decoder is read, the
+                     * noise it listens to need not be heard (user,
+                     * 19/12/2026) */
+                    state.dec_mute = !state.dec_mute;
+                    *sync_rtx = true;
+                }
                 else if((msg.keys & KEY_5) && !msg.long_press)
                 {
                     ui_state.dec_view = (ui_state.dec_view == 1) ? 0 : 1;
@@ -2955,6 +3141,11 @@ void ui_updateFSM(bool *sync_rtx)
                 {
                     ui_state.dec_cursor = DEC_SARSAT;
                     state.ui_screen = MODES_LAUNCHER;
+                }
+                else if((msg.keys & KEY_1) && !msg.long_press)
+                {
+                    state.dec_mute = !state.dec_mute;   /* the speaker */
+                    *sync_rtx = true;
                 }
                 else if(msg.keys & KEY_5)
                 {

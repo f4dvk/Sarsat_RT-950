@@ -102,7 +102,10 @@ typedef struct
     uint8_t  aprs_lvl;            // APRS TX: audio level 1..15, 0 = default (APRS_LVL_DEF), was spare
     int8_t   tone_trim;           // Key function 1750: tone frequency - 1750 Hz (Service -> Tone), was spare
 #ifdef PLATFORM_RT950
-    uint8_t  aprs_vfo;            // RT-950: VFO kept on APRS by the second receiver, 0 none, 1..3 = A, B, C
+    uint8_t  aprs_vfo : 2,        // RT-950: VFO kept on APRS by the second receiver, 0 none, 1..3 = A, B, C
+             vfo2     : 1,        // RT-950: 1 = two VFOs on the screen, A and B (Display -> 2 VFO); C only keeps APRS
+             vfo_dec  : 4,        // RT-950, two VFOs: a decoder kept on VFO A (1..6) or B (7..12), 0 none (Display -> VfoDec)
+             _rsv950  : 1;
 #endif
 }
 __attribute__((packed)) settings_t;

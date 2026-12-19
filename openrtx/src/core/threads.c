@@ -187,6 +187,10 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.sarsatGain  = state.settings.sarsat_gain;
 #endif
             rtx_cfg.decoder     = state.decoder;
+            rtx_cfg.afMute      = state.dec_mute ? 1 : 0;
+#ifdef PLATFORM_RT950
+            rtx_cfg.decVfo      = (state.vfo_dec_on && (state.channel.mode == OPMODE_DECODER)) ? 1 : 0;
+#endif
             rtx_cfg.ismScan     = state.ism_scan && (state.channel.mode == OPMODE_DECODER) &&
                                   (state.decoder == DEC_ISM);
             // Background APRS like the UV-K5 v6: FM reception on 144-148 MHz
@@ -210,13 +214,24 @@ void *ui_threadFunc(void *arg)
                 bool   fm  = (state.channel.mode == OPMODE_FM);
                 /* a satellite followed: no watch, the receiver stays on it */
                 bool   sat = state.sat_on;
-                freq_t sec = (fm && !sat) ? rt950_aprsVfoFreq(&state, &act) : 0;
+                /* a decoder kept on the VFO in use: the APRS VFO is still
+                 * watched, its frames go to the APRS decoder beside (rtx,
+                 * decAprs) */
+                bool   vdec = (rtx_cfg.decVfo != 0);
+                freq_t sec = ((fm || vdec) && !sat) ? rt950_aprsVfoFreq(&state, &act) : 0;
+                rtx_cfg.decAprs = (vdec && (sec != 0) && (state.settings.aprs_fm_off == 0)) ? 1 : 0;
                 freq_t   y[2]  = { 0, 0 };
                 /* each watched VFO keeps its own tone squelch */
                 uint16_t yt[2] = { 0, 0 };
                 uint8_t  yd[2] = { 0, 0 };
                 uint8_t a = state.settings.aprs_vfo;
-                if(fm && !sat && (state.settings.dw_off == 0))
+                /* two VFOs on the screen: C is not watched for voice; when it
+                 * is the APRS VFO the second receiver stays on it, hidden
+                 * (user, 19/12/2026) */
+                bool two = (state.settings.vfo2 != 0);
+                /* a decoder kept on the VFO in use (Display -> VfoDec): the
+                 * other VFO is still watched, the decoder reads under the squelch */
+                if((fm || (rtx_cfg.decVfo != 0)) && !sat && (state.settings.dw_off == 0))
                 {
                     /* the VFOs that are neither in use nor the APRS one
                      * (all the others when no VFO is on APRS); none with
@@ -226,6 +241,7 @@ void *ui_threadFunc(void *arg)
                     for(uint8_t i = 0; i < 3; i++)
                     {
                         if((i == sel) || (i == (uint8_t) (a - 1))) continue;
+                        if(two && (i == 2)) continue;
                         uint8_t d = (uint8_t) ((i + 3 - sel) % 3);
                         /* its memory channel when it was left in MR, else its
                          * VFO frequency (state.h rt950_vfoCh) */
@@ -305,6 +321,8 @@ void *ui_threadFunc(void *arg)
             // Audio spectrum of the VFO screen, squelch open or closed
             rtx_cfg.afSpectrum  = (state.settings.afspec_off == 0) &&
                                   (state.channel.mode == OPMODE_FM);
+            // (a decoder kept on the VFO in use, RT-950: no spectrum, its 6 KB
+            // are left to the decoders -- user, 19/12/2026)
 #ifdef PLATFORM_RT950
             // the HF screen: its waterfall is this spectrum (ui_hf.c)
             {

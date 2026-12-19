@@ -36,6 +36,8 @@ typedef struct {
     uint8_t decoder;              // decoder mode to run (enum decoderKind)
     bool    ism_scan;             // ISM mode: 433 MHz band scan running
     bool    monitor;              // Side key MONITOR: squelch held open
+    bool    vfo_dec_on;           // RT-950: the decoder runs for the VFO in use (Display -> VfoDec), not for a decoder screen
+    bool    dec_mute;             // Decoders: speaker cut with the 1 key
     bool    dmr_test;             // DMR RX test screen: VFO received in DMR
     bool    chan_mem;             // the channel is a codeplug one (MEM screen last)
     uint32_t dmr_dst;             // DMR in use: TX destination (TG or private ID)

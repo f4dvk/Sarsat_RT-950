@@ -36,6 +36,9 @@ typedef struct
     uint8_t  decoder;       /**< OPMODE_DECODER: decoder to run (enum decoderKind) */
     uint8_t  aprsListen;    /**< FM: decode APRS in the background (144-148 MHz, v6) */
     uint8_t  ismScan;       /**< ISM mode: scan the 433 MHz SRD band */
+    uint8_t  decVfo;        /**< RT-950: the decoder is kept on a VFO (Display -> VfoDec): speaker on the squelch, the watch goes on */
+    uint8_t  decAprs;       /**< RT-950, decVfo: the APRS VFO is watched too, its frames to the APRS decoder beside */
+    uint8_t  afMute;        /**< decoders: speaker cut (key 1) */
     uint8_t  afSpectrum;    /**< FM: audio spectrum capture for the VFO screen */
     uint8_t  aprsFreq;      /**< FM: on an APRS frequency with background APRS (RX gain at least Gain dec) */
     uint8_t  fmDiscri;      /**< FM: discriminator audio, flat RX (channel W/N "DISC") */

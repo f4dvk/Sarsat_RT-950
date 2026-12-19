@@ -998,7 +998,13 @@ static void drawAprsPopup(ui_state_t *ui)
 
     declog_entry_t e;
     uint32_t total = 0;
-    if((declog_kind() != DEC_APRS) || !declog_getTop(&e, &total)) return;
+    if(declog_kind() == DEC_APRS)
+    {
+        if(!declog_getTop(&e, &total)) return;
+    }
+    /* decoded beside another decoder: the frame put aside (the icon of the
+     * RT-950 sheet is taken from this drawing) */
+    else if(!declog_sideTop(DEC_APRS, &e, &total)) return;
 
     const int16_t x = 2, y = 25, w = SCREEN_W - 4, h = 89;
 
@@ -1108,7 +1114,12 @@ bool ui_rt950Pop(ui_state_t *ui, rt950Pop_t *o)
 
     declog_entry_t e;
     uint32_t total = 0;
-    if((declog_kind() != DEC_APRS) || !declog_getTop(&e, &total)) return false;
+    if(declog_kind() == DEC_APRS)
+    {
+        if(!declog_getTop(&e, &total)) return false;
+    }
+    /* decoded beside another decoder (kept on a VFO): the frame put aside */
+    else if(!declog_sideTop(DEC_APRS, &e, &total)) return false;
 
     memset(o, 0, sizeof(*o));
     char t[DECLOG_CHARS + 4];

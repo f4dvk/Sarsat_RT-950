@@ -190,6 +190,23 @@ void declog_attach(uint8_t kind)
     pthread_mutex_unlock(&mtx);
 }
 
+/* The stored entries of this decoder are dropped, the log stays open and
+ * keeps its kind: what was heard before does not belong to what is listened
+ * to now. The APRS frames of the ground network were shown under a
+ * satellite followed, as if it had brought them (user, 19/12/2026). */
+void declog_drop(uint8_t kind)
+{
+    pthread_mutex_lock(&mtx);
+    if(log_.kind == kind)
+    {
+        bool act = log_.active;
+        memset(&log_, 0, sizeof(log_));
+        log_.kind   = kind;
+        log_.active = act;
+    }
+    pthread_mutex_unlock(&mtx);
+}
+
 uint8_t declog_kind(void)
 {
     return log_.kind;
@@ -267,6 +284,51 @@ void declog_get(declog_t *out)
     memcpy(out, &log_, sizeof(declog_t));
     pthread_mutex_unlock(&mtx);
 }
+
+#ifdef PLATFORM_RT950
+static declog_entry_t side_;
+static uint8_t        sideKind_ = 0xFF;
+static uint32_t       sideSeq_  = 0;
+
+void declog_pushSide(uint8_t kind, const declog_entry_t *e)
+{
+    int16_t lvl = declog_rssiNow();
+    pthread_mutex_lock(&mtx);
+    side_       = *e;
+    side_.seq   = ++sideSeq_;
+    side_.tick  = (uint32_t) getTick();
+    side_.utc   = declog_utcNow();
+    side_.count = 1;
+    side_.rssi  = lvl;
+    if(e->key != 0)
+        for(int i = 0; i < histN_; i++)
+            if((hist_[i].kind == kind) && (hist_[i].e.key == e->key))
+            {
+                side_.count = (uint16_t) (hist_[i].e.count + 1);
+                break;
+            }
+    sideKind_ = kind;
+    histPush(kind, &side_);
+    pthread_mutex_unlock(&mtx);
+}
+
+uint32_t declog_sideSeq(void) { return sideSeq_; }
+
+bool declog_sideTop(uint8_t kind, declog_entry_t *out, uint32_t *total)
+{
+    pthread_mutex_lock(&mtx);
+    bool ok = (sideSeq_ != 0) && (sideKind_ == kind);
+    if(ok) *out = side_;
+    if(total != NULL) *total = sideSeq_;
+    pthread_mutex_unlock(&mtx);
+    return ok;
+}
+#else
+void declog_pushSide(uint8_t kind, const declog_entry_t *e) { (void) kind; declog_push(e); }
+uint32_t declog_sideSeq(void) { return 0; }
+bool declog_sideTop(uint8_t kind, declog_entry_t *out, uint32_t *total)
+{ (void) kind; (void) out; (void) total; return false; }
+#endif
 
 bool declog_getTop(declog_entry_t *out, uint32_t *total)
 {

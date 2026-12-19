@@ -345,6 +345,14 @@ static void directSend(int16_t row, int16_t x0, int16_t n)
     display_directRow((uint8_t) row, directLine, framebuffer);
 }
 
+/* a row drawn in full colour is no longer on the panel as it was sent (or
+ * was never sent): it has to be drawn again */
+bool gfx_rowDirectStale(int16_t y)
+{
+    if((y < 0) || (y >= gfx_scrH)) return false;
+    return display_directWanted((uint8_t) (y + offY), framebuffer, true);
+}
+
 void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n)
 {
     if((y < 0) || (y >= gfx_scrH)) return;
@@ -532,6 +540,11 @@ void gfx_drawRect(point_t start, uint16_t width, uint16_t height, color_t color,
     }
 }
 
+#ifdef PLATFORM_RT950
+/* out of the fast half of the flash (linker script, _hot_end): 2.7 KB that
+ * only the clock face and the sky plot use */
+__attribute__((section(".coldtext")))
+#endif
 void gfx_drawCircle(point_t start, uint16_t r, color_t color)
 {
     int16_t f = 1 - r;

@@ -91,6 +91,10 @@ void     declog_begin(uint8_t kind);
 /* Like declog_begin() but keeps the stored entries when the log already
  * belongs to that decoder (background APRS, then the APRS mode). */
 void     declog_attach(uint8_t kind);
+/* Drops the stored entries when the log is that decoder's, and keeps it
+ * open: what was heard before is not what is listened to now (the ground
+ * APRS network, then a satellite). */
+void     declog_drop(uint8_t kind);
 /* Kind of the stored entries (enum decoderKind) */
 uint8_t  declog_kind(void);
 void     declog_end(void);
@@ -110,6 +114,12 @@ bool     declog_active(void);
 uint8_t  declog_bleTake(uint32_t *lastStamp, uint8_t *buf, uint8_t max);
 /* Newest entry and the number of frames pushed, false when empty */
 bool     declog_getTop(declog_entry_t *out, uint32_t *total);
+/* A frame of a decoder that runs beside the one the live log belongs to
+ * (RT-950: APRS beside the decoder kept on a VFO): kept apart, the last one
+ * only, and put in the cross-mode history. */
+void     declog_pushSide(uint8_t kind, const declog_entry_t *e);
+uint32_t declog_sideSeq(void);
+bool     declog_sideTop(uint8_t kind, declog_entry_t *out, uint32_t *total);
 
 /* Cross-mode history, newest first. Read one item at a time (no full-snapshot
  * buffer: the history screen copies only the entries it draws, keeping RAM
