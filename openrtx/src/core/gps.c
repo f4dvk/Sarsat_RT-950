@@ -54,6 +54,93 @@ static void syncRtc(datetime_t timestamp)
 }
 #endif
 
+
+#ifdef PLATFORM_RT950
+/*
+ * The module follows several constellations and sends one GSV series and one
+ * GSA for each. Each series used to write the same twelve slots: the bars of
+ * the GPS screen swapped every second and the count went 12/6, 12/11 (user,
+ * 2026-12-20). The series of one second are now gathered, the twelve
+ * strongest kept, and given to the screen at the next GGA. active_sats is
+ * here one bit per slot of the table, not per satellite number: the numbers
+ * of two constellations overlap. The k-th GSA goes with the k-th series.
+ */
+#define GSV_SYS 4
+static gpssat_t gsvSat[12];
+static uint8_t  gsvSys[12];
+static uint8_t  gsvN, gsvCur, gsvGsaN, gsvSeen;
+static uint16_t gsvTotal;
+static char     gsvTalker[2];
+static uint64_t gsvAct[GSV_SYS];
+
+static void gsvAdd(const struct minmea_sentence_gsv *f, const char *sentence)
+{
+    if(f->msg_nr == 1)
+    {
+        bool same = gsvSeen && (sentence[1] == gsvTalker[0]) && (sentence[2] == gsvTalker[1]);
+        if(gsvSeen && !same && (gsvCur < GSV_SYS - 1)) gsvCur++;
+        if(!same) gsvTotal = (uint16_t) (gsvTotal + ((f->total_sats > 0) ? f->total_sats : 0));
+        gsvTalker[0] = sentence[1];
+        gsvTalker[1] = sentence[2];
+        gsvSeen = 1;
+    }
+    if(!gsvSeen) return;
+    for(int i = 0; i < 4; i++)
+    {
+        int nr = f->sats[i].nr, snr = f->sats[i].snr;
+        if((nr <= 0) || (nr > 254)) continue;
+        if(snr < 0) snr = 0;
+        if(snr > 99) snr = 99;
+        int slot = -1, weak = 0;
+        for(int k = 0; k < gsvN; k++)
+        {
+            if((gsvSat[k].id == nr) && (gsvSys[k] == gsvCur)) { slot = k; break; }
+            if(gsvSat[k].snr < gsvSat[weak].snr) weak = k;
+        }
+        if(slot >= 0) { if(snr <= gsvSat[slot].snr) continue; }
+        else if(gsvN < 12) slot = gsvN++;
+        else if(snr > gsvSat[weak].snr) slot = weak;
+        else continue;
+        gsvSat[slot].id        = (uint8_t) nr;
+        gsvSat[slot].elevation = (uint8_t) f->sats[i].elevation;
+        gsvSat[slot].azimuth   = (uint16_t) f->sats[i].azimuth;
+        gsvSat[slot].snr       = (uint8_t) snr;
+        gsvSys[slot]           = gsvCur;
+    }
+}
+
+static void gsvPublish(gps_t *g)
+{
+    if(gsvSeen)
+    {
+        /* by constellation then by number: a bar keeps its place */
+        for(int a = 1; a < gsvN; a++)
+            for(int b = a; b > 0; b--)
+            {
+                uint16_t kb = (uint16_t) ((gsvSys[b] << 8) | gsvSat[b].id);
+                uint16_t ka = (uint16_t) ((gsvSys[b - 1] << 8) | gsvSat[b - 1].id);
+                if(ka <= kb) break;
+                gpssat_t t = gsvSat[b]; gsvSat[b] = gsvSat[b - 1]; gsvSat[b - 1] = t;
+                uint8_t  u = gsvSys[b]; gsvSys[b] = gsvSys[b - 1]; gsvSys[b - 1] = u;
+            }
+        memset(g->satellites, 0, sizeof(g->satellites));
+        g->active_sats = 0;
+        for(int k = 0; k < gsvN; k++)
+        {
+            g->satellites[k] = gsvSat[k];
+            uint8_t sy = gsvSys[k];
+            if((gsvGsaN > 0) && (sy >= gsvGsaN)) sy = (uint8_t) (gsvGsaN - 1);
+            if((gsvSat[k].id < 64) && ((gsvAct[sy] >> gsvSat[k].id) & 1u))
+                g->active_sats |= 1u << k;
+        }
+        g->satellites_in_view = (gsvTotal > 255) ? 255 : (uint8_t) gsvTotal;
+    }
+    gsvN = gsvCur = gsvGsaN = gsvSeen = 0;
+    gsvTotal = 0;
+    memset(gsvAct, 0, sizeof(gsvAct));
+}
+#endif
+
 void gps_task(const struct gpsDevice *dev)
 {
     char sentence[2*MINMEA_MAX_LENGTH];
@@ -137,6 +224,9 @@ void gps_task(const struct gpsDevice *dev)
             struct minmea_sentence_gga frame;
             if (minmea_parse_gga(&frame, sentence))
             {
+                #ifdef PLATFORM_RT950
+                gsvPublish(&gps_data);
+                #endif
                 gps_data.latitude = minmea_tofixedpoint(&frame.latitude);
                 gps_data.longitude = minmea_tofixedpoint(&frame.longitude);
                 gps_data.fix_quality = frame.fix_quality;
@@ -148,8 +238,21 @@ void gps_task(const struct gpsDevice *dev)
 
         case MINMEA_SENTENCE_GSA:
         {
-            gps_data.active_sats = 0;
             struct minmea_sentence_gsa frame;
+            #ifdef PLATFORM_RT950
+            if (minmea_parse_gsa(&frame, sentence))
+            {
+                gps_data.hdop = minmea_toscaledint(&frame.hdop, 100);
+                gps_data.fix_type = frame.fix_type;
+                uint8_t k = (gsvGsaN < GSV_SYS) ? gsvGsaN : (GSV_SYS - 1);
+                for (int i = 0; i < 12; i++)
+                    if ((frame.sats[i] > 0) && (frame.sats[i] < 64))
+                        gsvAct[k] |= 1ull << frame.sats[i];
+                if (gsvGsaN < GSV_SYS) gsvGsaN++;
+            }
+            break;
+            #endif
+            gps_data.active_sats = 0;
             if (minmea_parse_gsa(&frame, sentence))
             {
                 gps_data.hdop = minmea_toscaledint(&frame.hdop, 100);
@@ -169,6 +272,10 @@ void gps_task(const struct gpsDevice *dev)
         {
             // Parse only sentences 1 - 3, maximum 12 satellites
             struct minmea_sentence_gsv frame;
+            #ifdef PLATFORM_RT950
+            if (minmea_parse_gsv(&frame, sentence)) gsvAdd(&frame, sentence);
+            break;
+            #endif
             if (minmea_parse_gsv(&frame, sentence) && (frame.msg_nr < 3))
             {
                 // When the first sentence arrives, clear all the old data

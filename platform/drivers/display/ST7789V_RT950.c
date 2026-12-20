@@ -1301,8 +1301,11 @@ static void drawGeo(uint16_t brg, uint32_t dist_m)
     drawText(8, 240, 30, 12, &UbuntuRegular6pt7b, 9, "CAP", C_LABEL, C_BG);
     snprintf(s, sizeof(s), "%03u", (unsigned) brg);
     drawText(40, 234, 60, 24, &UbuntuRegular12pt7b, 18, s, C_MAGENTA, C_BG);
-    drawText(8, 270, 30, 12, &UbuntuRegular6pt7b, 9, "DIST", C_LABEL, C_BG);
-    if(dist_m >= 100000u)
+    if(dist_m != 0xFFFFFFFFu)           /* a bearing alone: the report wizard */
+        drawText(8, 270, 30, 12, &UbuntuRegular6pt7b, 9, "DIST", C_LABEL, C_BG);
+    if(dist_m == 0xFFFFFFFFu)
+        s[0] = '\0';
+    else if(dist_m >= 100000u)
         snprintf(s, sizeof(s), "%lu km", (unsigned long) (dist_m / 1000u));
     else if(dist_m >= 1000u)
         snprintf(s, sizeof(s), "%lu.%lu km", (unsigned long) (dist_m / 1000u),
@@ -2013,6 +2016,37 @@ static void drawChList(bool part)
     if(part && (y < DEC_BOT)) fill(2, y, PANEL_W - 4, (uint16_t) (DEC_BOT - y), C_BG);
 }
 
+/*
+ * The GPS screen (view 6): the card with the fix, the position, speed,
+ * altitude and satellites, then the compass with the course when there is
+ * a fix and the level of twelve satellites, those of the fix in amber.
+ * row[0][k]: level 0-99 plus one, row[1][k]: number of the satellite plus
+ * one, row[2][k]: 2 when it is part of the fix. Slow part of the flash:
+ * drawn once a second at most.
+ */
+__attribute__((section(".restext"), noinline))
+static void drawGps(void)
+{
+    decCard(31, 150, 22, false, NULL);
+    if(dec.hasGeo) drawCompass(40, 240, 30, dec.brg);
+
+    const uint16_t x0 = 88, yb = 270, hmax = 100;
+    fill((uint16_t) (x0 - 2), (uint16_t) (yb + 1), 148, 1, C_LINE);
+    for(uint8_t k = 0; k < 12; k++)
+    {
+        uint8_t lv = (uint8_t) dec.row[0][k], id = (uint8_t) dec.row[1][k];
+        if((lv == 0) || (id == 0)) continue;
+        uint16_t c = (dec.row[2][k] == 2) ? C_AMBER : C_LABEL;
+        uint16_t h = (uint16_t) (1u + ((lv - 1u) * (hmax - 1u)) / 99u);
+        uint16_t x = (uint16_t) (x0 + k * 12u);
+        char t[4];
+        if(h > hmax) h = hmax;
+        fill(x, (uint16_t) (yb - h), 9, h, c);
+        snprintf(t, sizeof(t), "%u", (unsigned) (id - 1u));
+        drawText((uint16_t) (x - 1), (uint16_t) (yb + 6), 12, 12, &UbuntuRegular6pt7b, 9, t, c, C_BG);
+    }
+}
+
 static void drawDecoder(bool full, const uint8_t *fb)
 {
     char s[48];
@@ -2080,6 +2114,7 @@ static void drawDecoder(bool full, const uint8_t *fb)
             if(dec.hasGeo) drawGeo(dec.brg, dec.dist_m);
         }
         else if(dec.view == 5) drawChList(false);
+        else if(dec.view == 6) drawGps();
         else if(dec.view == 3)
         {
             drawText(8, top + 6,  40, DEC_LH, decFont, DEC_LB, "rms",  C_LABEL, C_BG);

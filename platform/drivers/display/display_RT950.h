@@ -151,7 +151,9 @@ typedef struct
                              * alone, 3 audio level, 4 list of the history,
                              * 5 list of the channels: line 0 name, 1
                              * frequency, 2 shift and tone, 3 locator, 4
-                             * distance; rows "name<TAB>frequency"       */
+                             * distance; rows "name<TAB>frequency",
+                             * 6 GPS: the card, the compass (hasGeo, brg)
+                             * and the satellites in row[0..2]            */
     uint8_t  flash;         /* a frame just came in                        */
     uint8_t  header;        /* frequency, level and status under the title */
     uint8_t  sweep;         /* view 0: listening, marker and input level   */

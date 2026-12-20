@@ -124,7 +124,18 @@ void *ui_threadFunc(void *arg)
     }
     #endif
 
-    // The previous run froze: show its record (photo) for 20 s or a key
+    #ifdef PLATFORM_RT950
+    {
+        // memory channels back before the first screen, not after it
+        extern void ui_restoreMem(bool *sync_rtx);
+        pthread_mutex_lock(&state_mutex);
+        ui_restoreMem(&sync_rtx);
+        ui_saveState();
+        pthread_mutex_unlock(&state_mutex);
+        ui_updateGUI();
+    }
+    #endif
+
     if(crumbs_wdtReset())
     {
         v6_drawCrumbs();

@@ -2459,6 +2459,30 @@ static void aprsVfoLock(bool *sync_rtx)
 }
 #endif
 
+// Power-on: the VFO shown comes back on its memory channel when it was
+// left on one (VFO / MR kept per VFO, like the UV-K5 v6). Also called by the
+// UI thread before the first screen: done at the first event only, the VFO
+// frequency showed for an instant, then the channel (user, 2026-12-20).
+void ui_restoreMem(bool *sync_rtx)
+{
+    if(mrRestored || (state.ui_screen != MAIN_VFO)) return;
+    mrRestored = true;
+    #ifdef PLATFORM_RT950
+    /* the memory is up now: the channels the other VFOs sit on */
+    rt950_vfoChSync();
+    #endif
+    if(state.vfo_other.cur_mr == 1)
+    {
+        state.vfo_channel = state.channel;
+        if(_ui_fsm_loadChannel((int16_t) state.vfo_other.cur_chan, sync_rtx) != -1)
+        {
+            state.ui_screen = MAIN_MEM;
+            state.chan_mem  = true;
+        }
+    }
+    redraw_needed = true;
+}
+
 void ui_updateFSM(bool *sync_rtx)
 {
     // Check for events
@@ -2641,25 +2665,7 @@ void ui_updateFSM(bool *sync_rtx)
         }
     }
 
-    // Power-on: the VFO shown comes back on its memory channel when it was
-    // left on one (VFO / MR kept per VFO, like the UV-K5 v6)
-    if(!mrRestored && (state.ui_screen == MAIN_VFO))
-    {
-        mrRestored = true;
-        #ifdef PLATFORM_RT950
-        /* the memory is up now: the channels the other VFOs sit on */
-        rt950_vfoChSync();
-        #endif
-        if(state.vfo_other.cur_mr == 1)
-        {
-            state.vfo_channel = state.channel;
-            if(_ui_fsm_loadChannel((int16_t) state.vfo_other.cur_chan, sync_rtx) != -1)
-            {
-                state.ui_screen = MAIN_MEM;
-                state.chan_mem  = true;
-            }
-        }
-    }
+    ui_restoreMem(sync_rtx);
 #ifdef PLATFORM_RT950
     if(mrRestored) aprsVfoLock(sync_rtx);
     if(mrRestored) vfoDecSync(sync_rtx);

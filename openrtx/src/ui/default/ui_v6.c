@@ -2557,6 +2557,27 @@ bool v6_sstvViewOn(void)
 extern volatile uint8_t rt950_fbMode;
 #endif
 
+#ifdef PLATFORM_RT950
+#include "drivers/display/display_RT950.h"
+
+/* a screen described for the panel (rt950_fbMode 4), in the colour of the
+ * theme: these took the middle of the panel only (user, 2026-12-20) */
+static rt950Dec_t *fullScr(uint8_t view, const char *title)
+{
+    rt950Dec_t *d = rt950_decBuf();
+    color_t ac = th_color();
+    memset(d, 0, sizeof(*d));
+    d->view   = view;
+    d->selRow = 0xFF;
+    d->accent = (uint16_t) (((ac.r >> 3) << 11) | ((ac.g >> 2) << 5) | (ac.b >> 3));
+    sniprintf(d->title, sizeof(d->title), "%s", title);
+    for(uint8_t i = 0; i < RT950_DEC_LINES; i++) d->color[i] = 0xFFFF;
+    rt950_fbMode = 4;
+    return d;
+}
+#endif
+
+
 void v6_menuDraw(ui_state_t *ui)
 {
     fmtUi = ui;
@@ -3372,6 +3393,39 @@ void v6_drawMsgDir(ui_state_t *ui)
     th_statusBar("MESSAGES", false);
 
     char s[28];
+#ifdef PLATFORM_RT950
+    {
+        /* the list view of the decoders: number and callsign, then the
+         * message on the air */
+        rt950Dec_t *d = fullScr(4, "MESSAGES");
+        uint8_t nr = 0;
+        for(uint8_t i = 0; (i < APRSMSG_DIR_N) && (nr < RT950_DEC_ROWS - 1); i++, nr++)
+        {
+            const char *c = aprsmsg_dirEntry(i);
+            sniprintf(d->tag[nr], sizeof(d->tag[nr]), "%u", (unsigned) (i + 1));
+            d->tagColor[nr] = 0x6B6D;
+            sniprintf(d->row[nr], sizeof(d->row[nr]), "%.25s", (c[0] > ' ') ? c : "---");
+            if(i == ui->dir_sel) d->selRow = nr;
+        }
+        if((aprsmsg_state() != APRSMSG_IDLE) && (aprsmsg_kind() == APRSMSG_K_FREE))
+        {
+            sniprintf(d->tag[nr], sizeof(d->tag[nr]), "#%02u", (unsigned) aprsmsg_seq());
+            d->tagColor[nr] = 0xFDA0;
+            if(aprsmsg_state() == APRSMSG_ACK)
+                sniprintf(d->row[nr], sizeof(d->row[nr]), "ACK  %.9s", aprsmsg_curTo());
+            else if(aprsmsg_state() == APRSMSG_FAIL)
+                sniprintf(d->row[nr], sizeof(d->row[nr]), "pas d'ack  %.9s", aprsmsg_curTo());
+            else
+                sniprintf(d->row[nr], sizeof(d->row[nr]), "essai %u/3  %.9s",
+                          (unsigned) aprsmsg_tries(), aprsmsg_curTo());
+            nr++;
+        }
+        d->nrows = nr;
+        sniprintf(d->hintL, sizeof(d->hintL), "MENU msg  # indicatif  * raz");
+        sniprintf(d->hintR, sizeof(d->hintR), "EXIT");
+        return;
+    }
+#endif
     int16_t y = TH_STATUS_H + 4;
     th_panel_(2, y, SCREEN_W - 4, (int16_t) (APRSMSG_DIR_N * 11 + 6),
               th_panel, th_edge, true);
@@ -3473,6 +3527,36 @@ void v6_drawReportWiz(ui_state_t *ui)
     th_statusBar("REPORT 121", false);
 
     char s[28];
+#ifdef PLATFORM_RT950
+    {
+        /* a card; at the second step the compass shows the bearing typed */
+        rt950Dec_t *d = fullScr(2, "REPORT 121");
+        if(ui->rpt_step == 1)
+        {
+            sniprintf(d->line[0], sizeof(d->line[0]), "Signal 0-9 ?");
+            sniprintf(d->line[1], sizeof(d->line[1]), "0 = pas entendue");
+            sniprintf(d->line[2], sizeof(d->line[2]), "(le report part aussitot)");
+            d->color[1] = d->color[2] = 0x94B2;
+            d->nlines = 3;
+            sniprintf(d->hintL, sizeof(d->hintL), "vers %.9s", aprsmsg_to());
+            sniprintf(d->hintR, sizeof(d->hintR), "EXIT");
+            return;
+        }
+        sniprintf(d->line[0], sizeof(d->line[0]), "S: %u   Dir ?", (unsigned) aprsmsg_sig());
+        sniprintf(d->line[1], sizeof(d->line[1]), "Direction  %03u", (unsigned) ui->rpt_dir);
+        d->color[1] = 0xFDA0;
+        d->fmt[1]   = 1;
+        sniprintf(d->line[2], sizeof(d->line[2]), "0-9   haut/bas   *: 000");
+        d->color[2] = 0x94B2;
+        d->nlines = 3;
+        d->hasGeo = 1;
+        d->brg    = ui->rpt_dir;
+        d->dist_m = 0xFFFFFFFFu;
+        sniprintf(d->hintL, sizeof(d->hintL), "MENU envoyer");
+        sniprintf(d->hintR, sizeof(d->hintR), "EXIT");
+        return;
+    }
+#endif
     int16_t y = TH_STATUS_H + 14;
     th_panel_(4, (int16_t) (y - 4), SCREEN_W - 8, 58, th_panel, th_edge, true);
 
@@ -3994,6 +4078,55 @@ void v6_drawBootName(ui_state_t *ui)
 {
     gfx_clearScreen();
     th_setColor(th_catColor(3));
+#ifdef PLATFORM_RT950
+    {
+        /* the text in a card, the character under the cursor in brackets:
+         * twenty to a line */
+        const char *title = ui->bn_dircall ? "CALLSIGN"
+                          : (ui->bn_freemsg ? "MESSAGE"
+                          : (ui->bn_msgto ? "MSG TO"
+                          : (ui->bn_text ? "TEXT"
+                          : (ui->bn_chan ? "CHANNEL" : (ui->bn_call ? "CALL" : "NAME")))));
+        rt950Dec_t *d = fullScr(2, title);
+        size_t  n  = strlen(ui->bn_buf);
+        uint8_t nl = 1;
+        sniprintf(d->line[0], sizeof(d->line[0]), "%u / %u", (unsigned) n, (unsigned) bnMax(ui));
+        for(size_t at = 0; (at <= n) && (nl < 4); at += 20)
+        {
+            if((at == n) && (ui->bn_cur != n)) break;
+            char  *o = d->line[nl];
+            for(size_t k = at; (k < at + 20) && (k <= n); k++)
+            {
+                bool cur = (k == ui->bn_cur);
+                if((k == n) && !cur) break;
+                if(cur) *o++ = '[';
+                *o++ = (k < n) ? ui->bn_buf[k] : '_';
+                if(cur) *o++ = ']';
+            }
+            *o = '\0';
+            nl++;
+        }
+        if(n == 0)
+        {
+            sniprintf(d->line[nl], sizeof(d->line[nl]), "%s",
+                 ui->bn_dircall ? "vide: case effacee"
+                 : (ui->bn_freemsg ? "vide: rien n'est envoye"
+                 : (ui->bn_msgto ? "vide: pas de reports"
+                 : (ui->bn_text ? "vide: pas de texte"
+                 : (ui->bn_chan ? "vide: la frequence" : (ui->bn_call ? "vide: pas d'APRS TX" : "vide: MULTIRX"))))));
+            d->color[nl++] = 0x6B6D;
+        }
+        nl++;                               /* a blank line */
+        sniprintf(d->line[nl], sizeof(d->line[nl]), "0-9 lettres  haut/bas car");
+        d->color[nl++] = 0x94B2;
+        sniprintf(d->line[nl], sizeof(d->line[nl]), "# suivant   * effacer");
+        d->color[nl++] = 0x94B2;
+        d->nlines = nl;
+        sniprintf(d->hintL, sizeof(d->hintL), "MENU enregistrer   EXIT annule");
+        sniprintf(d->hintR, sizeof(d->hintR), "%u/%u", (unsigned) n, (unsigned) bnMax(ui));
+        return;
+    }
+#endif
     th_statusBar(ui->bn_dircall ? "CALLSIGN"
                  : (ui->bn_freemsg ? "MESSAGE"
                  : (ui->bn_msgto ? "MSG TO"

@@ -1533,6 +1533,70 @@ void _ui_drawMenuGPS()
 {
     char *fix_buf, *type_buf;
     gfx_clearScreen();
+#ifdef PLATFORM_RT950
+    {
+        /* full screen at the panel resolution (user, 2026-12-20): the card
+         * of the decoders, the compass and the satellites under it */
+        rt950Dec_t *d = rt950_decBuf();
+        const gps_t *g = &last_state.gps_data;
+        memset(d, 0, sizeof(*d));
+        d->view   = 6;
+        d->accent = 0x3FF2;
+        d->nlines = 5;
+        sniprintf(d->title, sizeof(d->title), "GPS");
+        for(uint8_t i = 0; i < 5; i++) { d->color[i] = 0xFFFF; d->fmt[i] = 1; }
+        bool fix = false;
+        if(!last_state.gpsDetected)
+            sniprintf(d->line[0], sizeof(d->line[0]), "%s", currentLanguage->noGps);
+        else if(!last_state.settings.gps_enabled)
+            sniprintf(d->line[0], sizeof(d->line[0]), "%s", currentLanguage->gpsOff);
+        else if(g->fix_quality == FIX_QUALITY_NO_FIX)
+            sniprintf(d->line[0], sizeof(d->line[0]), "%s", currentLanguage->noFix);
+        else if(g->fix_quality == FIX_QUALITY_ESTIMATED)
+            sniprintf(d->line[0], sizeof(d->line[0]), "%s", currentLanguage->fixLost);
+        else
+        {
+            fix = true;
+            fix_buf = (g->fix_quality == FIX_QUALITY_GPS)  ? "GPS"
+                    : (g->fix_quality == FIX_QUALITY_DGPS) ? "DGPS"
+                    : (g->fix_quality == FIX_QUALITY_PPS)  ? "PPS" : "RTK";
+            type_buf = (g->fix_type == FIX_TYPE_3D) ? "3D" : ((g->fix_type == FIX_TYPE_2D) ? "2D" : "");
+            sniprintf(d->line[0], sizeof(d->line[0]), "%s %s", fix_buf, type_buf);
+            int32_t la = abs(g->latitude), lo = abs(g->longitude);
+            sniprintf(d->line[1], sizeof(d->line[1]), "Lat %ld.%06ld %c", (long) (la / 1000000),
+                      (long) (la % 1000000), (g->latitude < 0) ? 'S' : 'N');
+            sniprintf(d->line[2], sizeof(d->line[2]), "Lon %ld.%06ld %c", (long) (lo / 1000000),
+                      (long) (lo % 1000000), (g->longitude < 0) ? 'W' : 'E');
+            sniprintf(d->line[3], sizeof(d->line[3]), "Vit %u km/h  Alt %d m",
+                      (unsigned) g->speed, (int) g->altitude);
+            d->hasGeo = 1;
+            d->brg    = (uint16_t) (((g->tmg_true % 360) + 360) % 360);
+        }
+        if(last_state.gpsDetected && last_state.settings.gps_enabled)
+        {
+            if(fix)
+                sniprintf(d->line[4], sizeof(d->line[4]), "Sats %u/%u  Cap %03u",
+                          (unsigned) g->satellites_tracked, (unsigned) g->satellites_in_view,
+                          (unsigned) d->brg);
+            else
+                sniprintf(d->line[4], sizeof(d->line[4]), "Sats %u/%u",
+                          (unsigned) g->satellites_tracked, (unsigned) g->satellites_in_view);
+            for(uint8_t k = 0; k < 12; k++)
+            {
+                uint8_t id = g->satellites[k].id, snr = g->satellites[k].snr;
+                if(id == 0) continue;
+                if(snr > 99) snr = 99;
+                bool act = (g->active_sats >> k) & 1u;     /* one bit per slot here (gps.c) */
+                d->row[0][k] = (char) (snr + 1);
+                d->row[1][k] = (char) ((id > 98 ? 98 : id) + 1);
+                d->row[2][k] = act ? 2 : 1;
+            }
+        }
+        sniprintf(d->hintL, sizeof(d->hintL), "EXIT retour");
+        rt950_fbMode = 4;
+        return;
+    }
+#endif
     // Print "GPS" on top bar
     _ui_drawStatusBar(currentLanguage->gps, false);
     point_t fix_pos = {layout.line2_pos.x, SCREEN_H * 2 / 5};
