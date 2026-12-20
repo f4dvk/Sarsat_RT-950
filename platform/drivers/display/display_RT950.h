@@ -132,6 +132,8 @@ typedef struct
     char     line[RT950_POP_LINES][26];
     uint16_t color[RT950_POP_LINES];    /* RGB565                         */
     uint8_t  left;          /* time left, 0..16                           */
+    uint8_t  dec;           /* a frame of a decoder, not a station: no
+                             * symbol, its name and its place in the list */
 }
 rt950Pop_t;
 

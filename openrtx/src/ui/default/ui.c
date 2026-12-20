@@ -1753,6 +1753,14 @@ static void scanTick(bool *sync_rtx)
 }
 #endif
 
+/* The sheet of a frame of the decoder kept on a VFO (Display -> DecPop;
+ * user, 20/12/2026): until when (0 none, -1 until EXIT) and which frame of
+ * the list, 0 the newest. It goes before the sheet of an APRS station. */
+#define DECPOP_MS 10000
+static long long decPopUntil = 0;
+static uint8_t   decPopAt    = 0;
+static uint8_t   decPopSkip  = 0;       /* lines of that frame scrolled away */
+
 static void rt950Panel(void)
 {
     rt950Panel_t p;
@@ -1774,8 +1782,25 @@ static void rt950Panel(void)
     bool    popA = (ui_state.aprs_pop_until != 0) && (now < ui_state.aprs_pop_until) && !tx;
     bool    tone = last_state.tone_key && tx;
 
+    /* the sheet of a frame of the decoder kept on a VFO: before the APRS one */
+    bool popD = false;
+    if(main && (decPopUntil != 0) && !tx && !tone)
+    {
+        extern bool ui_rt950DecPop(rt950Pop_t *o, uint8_t kind, const char *name, uint8_t *at,
+                                   uint8_t *skip, uint8_t left);
+        uint8_t left = 16;
+        if(decPopUntil > 0)
+        {
+            long long l = decPopUntil - now;
+            left = (l <= 0) ? 0 : (uint8_t) ((16 * l + DECPOP_MS - 1) / DECPOP_MS);
+        }
+        popD = ui_rt950DecPop(rt950_popBuf(), last_state.decoder,
+                              vfoDecNames[vdIdx(last_state.settings.vfo_dec)], &decPopAt, &decPopSkip,
+                              left);
+        if(popD) p.popup = true;
+    }
     /* the station sheet of a received APRS frame, full screen */
-    if(main && popA && !tone)
+    if(main && popA && !tone && !popD)
     {
         extern bool ui_rt950Pop(ui_state_t *ui, rt950Pop_t *o);
         if(ui_rt950Pop(&ui_state, rt950_popBuf())) p.popup = true;
@@ -2945,8 +2970,46 @@ void ui_updateFSM(bool *sync_rtx)
         uint32_t sq = declog_seq() + sarsat_getSeq();
         bool     on = state.vfo_dec_on && (state.channel.mode == OPMODE_DECODER) &&
                       (state.decoder != DEC_APRS);
-        if(on && bipWas && (sq != bipSeq) && (state.settings.dec_beep != 0))
-            vp_beepAlways(1500, LONG_BEEP);
+        bool fresh = on && bipWas && (sq != bipSeq);
+        if(fresh && (state.settings.dec_beep != 0))
+        {
+            /* the chime takes the receiver of the chip for a third of a
+             * second: a frame that comes every second (a sonde) is not
+             * announced each time, once in 30 s; a new one always is */
+            static declog_entry_t top;
+            static long long      bipT = -100000;
+            uint32_t tot = 0;
+            long long tn = getTick();
+            bool first = (state.decoder == DEC_SARSAT) || !declog_getTop(&top, &tot) ||
+                         (top.count <= 1);
+            if(first || ((tn - bipT) >= 30000))
+            {
+                bipT = tn;
+                vp_decChime();
+            }
+        }
+        /* and its sheet, when asked (Display -> DecPop): ten seconds, or
+         * until EXIT; a frame that comes while an older one is read leaves
+         * that one on the screen */
+        bool mainScr = (state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM);
+        if(fresh && mainScr && (state.settings.dec_pop != 0))
+        {
+            long long tn = getTick();
+            if((decPopUntil != 0) && (decPopAt > 0)) decPopAt++;
+            else { decPopAt = 0; decPopSkip = 0; }
+            decPopUntil = (state.settings.dec_pop >= 2) ? -1 : (tn + DECPOP_MS);
+            ui_state.aprs_pop_until = 0;
+            _ui_exitStandby(tn);
+            redraw_needed = true;
+        }
+        if(decPopUntil != 0)
+        {
+            if(!on || ((decPopUntil > 0) && (getTick() >= decPopUntil)))
+            {
+                decPopUntil   = 0;
+                redraw_needed = true;
+            }
+        }
         bipSeq = sq;
         bipWas = on;
     }
@@ -3043,6 +3106,37 @@ void ui_updateFSM(bool *sync_rtx)
             if((msg.keys & pad) != 0) return;
         }
         else aprstx_dtmfKey('\0');
+#endif
+#ifdef PLATFORM_RT950
+        // sheet of a decoder frame: up / down or the knob through the list,
+        // EXIT closes it; held until EXIT, the other keys do nothing
+        if((decPopUntil != 0) &&
+           ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+        {
+            /* up / down: the lines of the frame; left / right or the knob:
+             * from frame to frame (user, 20/12/2026) */
+            if(msg.keys & KEY_DOWN)
+            {
+                decPopSkip++;               /* brought back at the last line */
+                if(decPopUntil > 0) decPopUntil = now + DECPOP_MS;
+            }
+            else if(msg.keys & KEY_UP)
+            {
+                if(decPopSkip > 0) decPopSkip--;
+                if(decPopUntil > 0) decPopUntil = now + DECPOP_MS;
+            }
+            else if(msg.keys & (KEY_RIGHT | KNOB_RIGHT | KEY_LEFT | KNOB_LEFT))
+            {
+                if(msg.keys & (KEY_RIGHT | KNOB_RIGHT)) decPopAt++;   /* older; brought back at the end */
+                else if(decPopAt > 0)                   decPopAt--;
+                decPopSkip = 0;
+                if(decPopUntil > 0) decPopUntil = now + DECPOP_MS;
+            }
+            else if((msg.keys & KEY_ESC) || ((msg.keys != 0) && (decPopUntil > 0)))
+                decPopUntil = 0;
+            redraw_needed = true;
+            return;
+        }
 #endif
         // APRS popup: a key closes it, MENU opens the APRS list
         if((ui_state.aprs_pop_until != 0) &&
@@ -4865,6 +4959,12 @@ void ui_updateFSM(bool *sync_rtx)
         // the APRS popup stays lit for its whole time, as on the v6
         if(ui_state.aprs_pop_until != 0)
             return;
+#ifdef PLATFORM_RT950
+        // and the sheet of a decoder frame for its ten seconds (held until
+        // EXIT, the screen goes dark as usual and the sheet stays)
+        if(decPopUntil > 0)
+            return;
+#endif
 
         if (_ui_checkStandby(now - last_event_tick))
         {

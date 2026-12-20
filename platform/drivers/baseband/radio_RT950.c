@@ -1193,9 +1193,16 @@ static void setBandwidth()
      * BK4819_EnterBypass): AF 9 (the only tap past the speech filter), wide
      * IF 0x7E2C, 0x3D = 0x2AAB, AFC off. */
     bool raw = decoderRawDiscri();
+    bool sar = (rxMode() == OPMODE_DECODER) && (config->decoder == DEC_SARSAT);
     if(am)       writeReg(0x43, narrow ? AM_IF_NARROW : AM_IF_WIDE);
     else if(ismRx()) writeReg(0x43, 0x7E28);    /* widest RF filters, as temp433 */
     else if(pocsagRx()) writeReg(0x43, 0x3028); /* FM filter, as HTMod */
+    /* SARSAT: as the UV-K1 firmware that decodes better on weak beacons
+     * (user, 20/12/2026; f4hwn-v6 sarsat.c: BK4819_SetFilterBandwidth(WIDE,
+     * true) = 0x3628). Bits 11:9 are the RF filter the chip takes on a WEAK
+     * signal: 000 with 0x3028, its narrowest, exactly when the beacon is
+     * weak; 011 here, the same as on a strong one */
+    else if(sar) writeReg(0x43, 0x3628);
     else if(raw) writeReg(0x43, 0x7E2C);
     else         writeReg(0x43, narrow ? 0x4048 : 0x3028);
     writeReg(0x3D, (raw || am) ? AM_REG3D : fmReg3D);
@@ -1214,8 +1221,11 @@ static void setBandwidth()
          * start-up table of this radio: it chops an AM audio whose level
          * follows the signal). */
         writeReg(0x2F, am ? AM_REG2F : FM_REG2F);
-        writeReg(0x54, am ? AM_REG54 : FM_REG54);
-        writeReg(0x55, am ? AM_REG55 : FM_REG55);
+        /* SARSAT: the two coefficients of the UV-K1 firmware on its SARSAT
+         * screen (its "FLAT" profile, 0x9009 / 0x3200), not the start-up
+         * table of this radio */
+        writeReg(0x54, am ? AM_REG54 : (sar ? 0x9009 : FM_REG54));
+        writeReg(0x55, am ? AM_REG55 : (sar ? 0x3200 : FM_REG55));
         writeReg(0x28, am ? (uint16_t) (fmReg28 & ~(1u << 8)) : fmReg28);
     }
     /* AFC off (bit 4) in AM and in every decoder mode: the decoders want
@@ -1529,6 +1539,55 @@ static volatile uint16_t   bkReqHz  = 0;    /* tone asked for the next key-up */
 static uint16_t toneWord(uint32_t hz)
 {
     return (uint16_t) ((hz * 1032444u + 50000u) / 100000u);
+}
+
+/*
+ * A tone on the speaker, in reception: the MCU has no path to the speaker,
+ * only the audio outputs of the chips reach it. Tone1 of the main chip sent
+ * to its audio output (REG_47 type 3, the beep of the UV-K5 firmwares:
+ * BK4819_PlayTone), the receiver of that chip off for the time of the tone.
+ * Asked by the UI thread, done here in the rtx thread (beepStep), between
+ * two steps of the watch, which waits.
+ */
+#define BEEP_GAIN 40u
+static volatile uint16_t beepReq = 0;       /* Hz, 0: none */
+static uint16_t          beepHz  = 0;       /* on the chip */
+
+void radio_rt950Beep(uint16_t hz)
+{
+    beepReq = hz;
+}
+
+TX_COLD static bool beepStep(long long now)
+{
+    uint16_t rq = beepReq;
+    if(rq == beepHz) return (beepHz != 0);
+    if(rq != 0)
+    {
+        if(beepHz == 0)
+        {
+            mainHome(now);
+            if(secOn) bkWrite(otherChip(), 0x47, 0x6042);
+            writeReg(0x47, 0x6342);
+            writeReg(0x70, (uint16_t) (0x8000u | (BEEP_GAIN << 8)));
+            writeReg(0x30, 0x0000);
+            writeReg(0x30, 0x0302);         /* AF DAC, DISC mode, TX DSP */
+            gpio_setPin(AUDIO_AMP_PWR);
+        }
+        writeReg(0x71, toneWord(rq));
+    }
+    else
+    {
+        writeReg(0x70, 0x0000);
+        writeReg(0x71, 0x0000);
+        writeReg(0x30, 0x0000);
+        writeReg(0x30, 0xBFF1);
+        if(!afOpen) gpio_clearPin(AUDIO_AMP_PWR);
+        mT = now;
+        applyAf();
+    }
+    beepHz = rq;
+    return (rq != 0);
 }
 
 void TIM5_IRQHandler(void) __asm__("_Z15TIM5_IRQHandlerv");
@@ -1926,8 +1985,12 @@ rssi_t radio_getRssi()
         if(wWantSeq != wSeq) wReset(config->rxFrequency);
         if(!hfHold)
         {
-            mainStep(now);
-            othStep(now);
+            /* a tone on the speaker: the watch waits */
+            if(!beepStep(now))
+            {
+                mainStep(now);
+                othStep(now);
+            }
         }
     }
     /* the SI4732 heard (HF screen): the BK4829 are left alone, no step of

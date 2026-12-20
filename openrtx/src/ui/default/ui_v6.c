@@ -358,6 +358,7 @@ enum v6Item
     V_DUALW,                                      /* RT-950: the other VFOs watched or not */
     V_SCAN,                                       /* RT-950: scan of the marked memory channels */
     V_DECBIP,                                     /* RT-950: beep on a frame of the decoder kept on a VFO */
+    V_DECPOP,                                     /* RT-950: sheet of a frame of that decoder: off, 10 s, until EXIT */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -497,6 +498,7 @@ static const v6item_t catDisplay[] =
 #ifdef PLATFORM_RT950
     {"2 VFO", V_VFO2},            /* A and B only, taller blocks */
     {"VfoDec", V_VFODEC},         /* a decoder on VFO A or B */
+    {"DecPop", V_DECPOP},         /* the sheet of a frame of that decoder */
 #endif
 };
 static const v6item_t catModes[]   =
@@ -965,6 +967,7 @@ static int32_t itemGet(uint8_t id)
         case V_DUALW:   return state.settings.dw_off ? 0 : 1;
         case V_SCAN:    { extern bool ui_scanOn(uint8_t *vfo); return ui_scanOn(NULL) ? 1 : 0; }
         case V_DECBIP:  return state.settings.dec_beep ? 1 : 0;
+        case V_DECPOP:  return (state.settings.dec_pop <= 2) ? state.settings.dec_pop : 0;
         case V_VFO2:    return state.settings.vfo2 ? 1 : 0;
         case V_VFODEC:
         {
@@ -1311,6 +1314,9 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
         case V_DECBIP:
             state.settings.dec_beep = v ? 1 : 0;
             break;
+        case V_DECPOP:
+            state.settings.dec_pop = (v <= 2) ? (uint8_t) v : 0;
+            break;
         case V_SCAN:
         {
             extern bool ui_scanStart(uint8_t vfo);
@@ -1450,6 +1456,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_DUALW:   *hi = 1; break;
         case V_SCAN:    *hi = 1; break;
         case V_DECBIP:  *hi = 1; break;
+        case V_DECPOP:  *hi = 2; break;
         case V_VFO2:    *hi = 1; break;
         case V_VFODEC:  *hi = 14; break;     /* OFF, A x 7, B x 7 */
 #endif
@@ -1766,6 +1773,9 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_DECBIP:
         case V_VFO2:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
+            break;
+        case V_DECPOP:
+            snprintf(buf, len, "%s", (v == 2) ? "PERSIST" : (v ? "ON" : "OFF"));
             break;
 #endif
         case V_BTPROBE:
@@ -2801,6 +2811,8 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), "decoder on a VFO (2 VFO)");
     else if(sid == V_VFO2)
         snprintf(pos, sizeof(pos), cur ? "VFO A and B, C hidden" : "three VFOs");
+    else if(sid == V_DECPOP)
+        snprintf(pos, sizeof(pos), (cur == 2) ? "frame sheet until EXIT" : (cur ? "frame sheet for 10 s" : "no sheet on a decoded frame"));
     else if(sid == V_DECBIP)
         snprintf(pos, sizeof(pos), cur ? "beep: frame on a VFO decoder" : "no beep on a decoded frame");
     else if(sid == V_SCAN)
@@ -2975,7 +2987,7 @@ void v6_menuDraw(ui_state_t *ui)
     /* the calibration items need the whole line for their explanation */
     bool longHint = (sid == V_FRCALI) || (sid == V_DMRCAL) || (sid == V_DBMV) || (sid == V_DBMU) ||
                     (sid == V_BATCAL) || (sid == V_SQLMES) || (sid == V_FLOCK) ||
-                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) || (sid == V_SCAN) || (sid == V_DECBIP) || (sid == V_VFO2) || (sid == V_VFODEC) ||
+                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) || (sid == V_SCAN) || (sid == V_DECBIP) || (sid == V_DECPOP) || (sid == V_VFO2) || (sid == V_VFODEC) ||
                     (sid == V_BATTXT) || ((sid >= V_KF1S) && (sid <= V_KP2L)) ||
                     (sid == V_MICG) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||

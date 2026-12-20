@@ -1390,9 +1390,13 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
 
         /* header: navy plate, magenta frame with cut corners */
         fill(0, POP_HDR_Y, PANEL_W, POP_HDR_H, C_NAVY);
-        cutFrame(POP_HDR_Y, POP_HDR_H, C_MAGENTA);
+        cutFrame(POP_HDR_Y, POP_HDR_H, pop.dec ? C_AMBER : C_MAGENTA);
 
-        /* symbol of the station, from the RD-55 screen, x2 */
+        /* symbol of the station, from the RD-55 screen, x2 (a frame of a
+         * decoder has none: its texts start at the left) */
+        const uint16_t x0 = pop.dec ? 10 : 58;
+        if(!pop.dec)
+        {
         uint16_t ibg = fbPalette[fb[30 * CONFIG_SCREEN_WIDTH + 4]];
         window(8, POP_HDR_Y + 7, 8 + 43, POP_HDR_Y + 7 + 43);
         for(uint16_t r = 0; r < 44; r++)
@@ -1401,6 +1405,7 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
                 uint16_t v = fbPalette[fb[(28 + r / 2) * CONFIG_SCREEN_WIDTH + 7 + c / 2]];
                 pixel((v == ibg) ? C_NAVY : v);
             }
+        }
 
         /* callsign, frame type, repeats, level: the count and the level
          * first, the callsign and the type get what is left of their line */
@@ -1421,8 +1426,8 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
             drawText(xk, POP_HDR_Y + 36, w, 16, &UbuntuRegular9pt7b, 13, s, C_GREEN, C_NAVY);
             xk = (uint16_t) (xk - 6);
         }
-        fitText(58, POP_HDR_Y + 4, (uint16_t) (xc - 58), 30, 0, pop.call, C_TEXT, C_NAVY);
-        uint16_t wk = (uint16_t) (xk - 58);
+        fitText(x0, POP_HDR_Y + 4, (uint16_t) (xc - x0), 30, 0, pop.call, C_TEXT, C_NAVY);
+        uint16_t wk = (uint16_t) (xk - x0);
         if(pop.digi[0] != '\0')
         {
             /* the digipeater repeated this frame: in green, after its type,
@@ -1432,11 +1437,11 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
             if(w < wk)
             {
                 wk = (uint16_t) (wk - w);
-                drawText((uint16_t) (58 + wk + 8), POP_HDR_Y + 36, (uint16_t) (w - 8), 16,
+                drawText((uint16_t) (x0 + wk + 8), POP_HDR_Y + 36, (uint16_t) (w - 8), 16,
                          &UbuntuRegular9pt7b, 13, s, C_GREEN, C_NAVY);
             }
         }
-        fitText(58, POP_HDR_Y + 36, wk, 16, 2, pop.kind, C_MAGENTA, C_NAVY);
+        fitText(x0, POP_HDR_Y + 36, wk, 16, 2, pop.kind, pop.dec ? C_AMBER : C_MAGENTA, C_NAVY);
 
         /* details: six lines when the bottom shows where the station is */
         fill(0, POP_HDR_Y + POP_HDR_H, PANEL_W, (uint16_t) (PANEL_H - POP_HDR_Y - POP_HDR_H), C_BG);
@@ -1452,6 +1457,18 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
         }
 
         fill(0, 296, PANEL_W, 1, C_LINE);
+        /* (the longer "EXIT <> UP/DN" ran off the screen: user, 20/12/2026) */
+        if(pop.dec)
+        {
+            const char *h = "EXIT <> U/D";
+            uint16_t hw = textW(&UbuntuRegular6pt7b, h);
+            /* the glass hides the last columns: nothing right of 230 (the
+             * text set against 238 was still cut, user) */
+            if(hw > 76) hw = 76;
+            fill(154, 302, 86, 14, C_BG);
+            drawText((uint16_t) (230 - hw), 302, hw, 14, &UbuntuRegular6pt7b, 10, h, C_LABEL, C_BG);
+        }
+        else
         drawText(160, 302, 78, 14, &UbuntuRegular6pt7b, 10, "MENU: LIST", C_LABEL, C_BG);
         popCountdown(0, 16);
         shownLeft = pop.left;
