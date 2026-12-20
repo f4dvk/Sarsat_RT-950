@@ -408,8 +408,22 @@ void *ui_threadFunc(void *arg)
                                 (state.settings.tx_lock && !ham);
             // APRS beacon and calibration tone: sent from the menus too,
             // where state.txDisable switches the PTT off
+#ifdef PLATFORM_RD55
+            // the APRS frames go out on the APRS channel (memory 200), not on
+            // the frequency in use: the lock on the amateur bands is judged
+            // there (with F Lock, a message asked from a VFO on 173.700 never
+            // left), and a VFO in receive only does not hold them
+            {
+                extern uint32_t cps_rd55_aprsTxFreq(void);
+                freq_t af  = cps_rd55_aprsTxFreq();
+                bool   ah  = ((af >= 144000000) && (af <= 146000000)) ||
+                             ((af >= 430000000) && (af <= 440000000));
+                rtx_cfg.aprsTxOk = (eMode == OPMODE_FM) && !(state.settings.tx_lock && !ah);
+            }
+#else
             rtx_cfg.aprsTxOk  = (eMode == OPMODE_FM) && !state.channel.rx_only &&
                                 !(state.settings.tx_lock && !ham);
+#endif
             // digipeater and KISS TNC: where the background APRS decoder runs
             rtx_cfg.aprsDigi  = (rtx_cfg.aprsListen && rtx_cfg.aprsTxOk)
                                 ? ((state.settings.aprs_cfg >> 6) & 0x03) : 0;

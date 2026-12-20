@@ -420,6 +420,15 @@ extern "C" void aprstx_request(void)
     aprsTxReq   = true;
 }
 
+/* the frame on the air, for its sheet on the screen: 0 none (or the
+ * calibration tone), 1 position, 2 message or report, 3 ack, 4 repeated or
+ * from the KISS client */
+static volatile uint8_t aprsAirKind = 0;
+extern "C" uint8_t aprstx_onAir(void)
+{
+    return aprsAirKind;
+}
+
 extern "C" uint8_t aprstx_state(void)
 {
     return aprsTxState;
@@ -857,6 +866,7 @@ bool OpMode_FM::startAprsTx(rtxStatus_t *const status)
     const uint8_t *frame = aprsTxFrame;
     int len;
     aprsQOnAir = (aprsQLen != 0);
+    aprsAirKind = !aprsQOnAir ? 1 : ((aprsQSrc == 2) ? 2 : ((aprsQSrc == 1) ? 3 : 4));
     if(aprsQOnAir)
     {
         frame = aprsQFrame;
@@ -1317,6 +1327,7 @@ void OpMode_FM::stepAprsTx(rtxStatus_t *const status)
 
 void OpMode_FM::endAprsTx(rtxStatus_t *const status, uint8_t result)
 {
+    aprsAirKind = 0;
 #ifdef PLATFORM_RT950
     radio_rt950AfskStop();
     radio_rt950BkTone(0);

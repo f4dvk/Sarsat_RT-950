@@ -1557,6 +1557,16 @@ static void vfoDecSync(bool *sync_rtx)
     {
         long long tn = getTick();
         if(platform_getPttStatus() || state.tone_key) vdPttT = tn;
+        /* an APRS message, its retries, an ack: sent from FM only, the
+         * decoder waits (on the VFO in use too) */
+        {
+            extern bool    aprsmsg_wantsTx(long long now_ms);
+            extern uint8_t radio_rt950TxApc(void);
+            static long long vdMsgT = -100000;
+            if(aprsmsg_wantsTx(tn) || ((vdMsgT > 0) && ((tn - vdMsgT) < 1500) && (radio_rt950TxApc() != 0)))
+                vdMsgT = tn;
+            if((tn - vdMsgT) < 1500) { want = false; vdPttT = tn - 1000; }
+        }
         bool bg = ((sc == MAIN_VFO) || (sc == MAIN_MEM) || (sc == MAIN_VFO_INPUT)) &&
                   (state.settings.vfo2 != 0) && (vd >= 1) && (vd <= VFODEC_MAX) && !state.sat_on &&
                   (state.settings.vfo_sel <= 1) && (state.settings.vfo_sel != vdVfo(vd)) &&
@@ -1868,6 +1878,72 @@ static void rt950Panel(void)
     {
         extern bool ui_rt950Pop(ui_state_t *ui, rt950Pop_t *o);
         if(ui_rt950Pop(&ui_state, rt950_popBuf())) p.popup = true;
+    }
+    /* an APRS frame of ours goes out (position, message, ack, repeated
+     * frame): its sheet, while it is on the air and 2.5 s after -- before,
+     * nothing told what the transmitter was doing (user, 20/12/2026) */
+    {
+        extern uint8_t     aprstx_onAir(void);
+        extern const char *aprsmsg_freeText(void);
+        extern uint32_t    cps_rd55_aprsTxFreq(void);
+        static long long txPopT    = 0;
+        static uint8_t   txPopKind = 0;
+        uint8_t k = aprstx_onAir();
+        if(k != 0) { txPopT = now; txPopKind = k; }
+        if(main && !tone && (txPopT != 0) && ((now - txPopT) < 2500) && (txPopKind != 0))
+        {
+            rt950Pop_t *o = rt950_popBuf();
+            memset(o, 0, sizeof(*o));
+            o->dec  = 1;
+            o->left = 16;
+            snprintf(o->call, sizeof(o->call), "APRS TX");
+            static const char *const kn[5] = { "", "POS", "MSG", "ACK", "DIGI" };
+            snprintf(o->kind, sizeof(o->kind), "%s", kn[(txPopKind < 5) ? txPopKind : 0]);
+            const uint16_t cW = 0xFFFF, cC = 0x07FF, cA = 0xFD20, cD = 0x8410;
+            uint32_t f = cps_rd55_aprsTxFreq();
+            uint8_t  n = 0;
+            if(txPopKind == 1)
+            {
+                snprintf(o->line[n], sizeof(o->line[0]), "Position");
+                o->color[n++] = cW;
+            }
+            else if(txPopKind == 2)
+            {
+                snprintf(o->line[n], sizeof(o->line[0]), "-> %.9s", aprsmsg_curTo());
+                o->color[n++] = cC;
+                if(aprsmsg_kind() == APRSMSG_K_FREE)
+                {
+                    /* the text, 25 characters a line, three lines at most */
+                    const char *t = aprsmsg_freeText();
+                    size_t len = strlen(t);
+                    for(uint8_t l = 0; (l < 3) && ((size_t) l * 25u < len); l++)
+                    {
+                        snprintf(o->line[n], sizeof(o->line[0]), "%.25s", t + (size_t) l * 25u);
+                        o->color[n++] = cW;
+                    }
+                }
+                else
+                {
+                    snprintf(o->line[n], sizeof(o->line[0]), "%s",
+                             (aprsmsg_kind() == APRSMSG_K_BEACON) ? "Report SARSAT" : "Report 121 MHz");
+                    o->color[n++] = cW;
+                }
+                snprintf(o->line[n], sizeof(o->line[0]), "n%02u  envoi %u/3",
+                         (unsigned) aprsmsg_seq(), (unsigned) aprsmsg_tries());
+                o->color[n++] = cA;
+            }
+            else
+            {
+                snprintf(o->line[n], sizeof(o->line[0]), "%s",
+                         (txPopKind == 3) ? "Accuse de reception" : "Trame repetee");
+                o->color[n++] = cW;
+            }
+            snprintf(o->line[n], sizeof(o->line[0]), "%lu.%03lu MHz",
+                     (unsigned long) (f / 1000000u), (unsigned long) ((f % 1000000u) / 1000u));
+            o->color[n++] = cD;
+            o->nlines = n;
+            p.popup = true;
+        }
     }
     /* the pop-up, when there is one, is drawn over (kind 3 of the driver):
      * no fallback to the RD-55 screen when it cannot be built */
@@ -3050,6 +3126,19 @@ void ui_updateFSM(bool *sync_rtx)
     if(mrRestored) aprsVfoLock(sync_rtx);
     if(mrRestored) vfoDecSync(sync_rtx);
     if(mrRestored) scanTick(sync_rtx);
+    {
+        /* an APRS frame goes out: the screen wakes up and shows its sheet,
+         * redrawn until it is taken away */
+        extern uint8_t aprstx_onAir(void);
+        static long long txSeen = 0;
+        long long tn = getTick();
+        if(aprstx_onAir() != 0)
+        {
+            if((txSeen == 0) || ((tn - txSeen) > 2600)) _ui_exitStandby(tn);
+            txSeen = tn;
+        }
+        if((txSeen != 0) && ((tn - txSeen) < 2700)) redraw_needed = true;
+    }
     {
         /* a frame of the decoder kept on the VFO in use (APRS excepted): a
          * beep, when asked (Audio -> DecBip; user, 20/12/2026) */

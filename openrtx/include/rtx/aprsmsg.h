@@ -137,6 +137,8 @@ uint8_t aprsmsg_tries(void);         /* transmissions done (of 3)         */
 /* rtx thread pump (OpMode_FM::update) */
 void aprsmsg_timeSlice(long long now_ms);
 bool aprsmsg_txDue(long long now_ms);
+/** A frame is due or on its way out: the decoder kept on a VFO lets FM have the receiver. */
+bool aprsmsg_wantsTx(long long now_ms);
 int  aprsmsg_frame(uint8_t *out, int cap);      /* AX.25 frame, no FCS    */
 void aprsmsg_sent(long long now_ms);            /* a transmission queued  */
 int  aprsmsg_ackFrame(long long now_ms, uint8_t *out, int cap); /* pending auto-ack, 0 = none */

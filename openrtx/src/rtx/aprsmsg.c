@@ -299,6 +299,11 @@ void aprsmsg_timeSlice(long long now_ms)
     if(s.state != APRSMSG_WAIT) return;
     if(s.deadline < 0) s.deadline = now_ms + MSG_WAIT_MS;
     if(now_ms >= s.deadline) s.state = APRSMSG_FAIL;
+    /* the last transmission done and its own wait over (MSG_RETRY_MS, as
+     * between two of them): no ack. Before, only the deadline of 5 minutes
+     * ended it, the application showed "3/3, waiting" all that time (user,
+     * 20/12/2026). */
+    if((s.tries >= MSG_TRIES) && (now_ms >= s.nextAt)) s.state = APRSMSG_FAIL;
 }
 
 bool aprsmsg_txDue(long long now_ms)
@@ -363,8 +368,26 @@ int aprsmsg_frame(uint8_t *out, int cap)
                           info, 2, out, cap);
 }
 
+/* A frame of the machine has to go out, or is going out: a decoder kept on
+ * a VFO (RT-950, Display -> VfoDec) gives the receiver back to FM for it --
+ * nothing is transmitted from the decoder mode, a message sent from the
+ * application stayed at 0/3 for ever (user, 20/12/2026). True from the
+ * moment a (re)transmission is due until 8 s after it was queued (the wait
+ * for a clear channel, then the frame), and while an ack is to be sent. */
+static long long sentAt = 0;
+bool aprsmsg_wantsTx(long long now_ms)
+{
+    /* (the end of the wait is also judged from here: in decoder mode the FM
+     * handler, which does it, is not running) */
+    aprsmsg_timeSlice(now_ms);
+    if((s.state == APRSMSG_WAIT) && (s.tries < MSG_TRIES) && (now_ms >= s.nextAt)) return true;
+    if((sentAt != 0) && ((now_ms - sentAt) < 8000)) return true;
+    return ack.pending;
+}
+
 void aprsmsg_sent(long long now_ms)
 {
+    sentAt = now_ms;
     if(s.deadline < 0) s.deadline = now_ms + MSG_WAIT_MS;
     s.tries++;
     s.nextAt = now_ms + MSG_RETRY_MS;
