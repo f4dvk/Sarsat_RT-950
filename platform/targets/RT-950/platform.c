@@ -591,6 +591,10 @@ uint8_t rt950_ovOfDecoder(uint8_t kind)
         case DEC_SSTV:   return RT950_OV_SSTV;
         case DEC_POCSAG: return RT950_OV_POCSAG;
         case DEC_SONDE:  return RT950_OV_SONDE;
+        /* the satellite telemetry uses the bit recovery of the sondes
+         * (sonde_demod_*), which lives in their group: without it in the
+         * RAM the radio restarted (user, 2026-12-20) */
+        case DEC_SATTLM: return RT950_OV_SONDE;
         case DEC_ISM:    return RT950_OV_ISM;
         case DEC_MARINE: return RT950_OV_MARINE;
         case DEC_ACARS:  return RT950_OV_ACARS;

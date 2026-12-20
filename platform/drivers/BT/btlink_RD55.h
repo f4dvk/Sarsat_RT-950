@@ -149,7 +149,8 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                     /* 0x27 and 0x29 belong to the RM-08 (PTT, audio): the
                      * picture commands take the numbers left free, the same
                      * on every radio */
-                    BTL_SHOTINFO = 0x26, BTL_SHOTREAD = 0x28 };
+                    BTL_SHOTINFO = 0x26, BTL_SHOTREAD = 0x28,
+                    BTL_SATSCR = 0x2A, BTL_VFODEC = 0x2B, BTL_CHSEL = 0x2C };
 /*
  * Memory channels (the list of the radio: positions 0..count-1, and 199, the
  * APRS channel, always there). A channel on the link, 34 bytes:
@@ -185,11 +186,25 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
  *   flags(1: b0 second receiver running, b1 audio spectrum) sql(1)
  *   vbat(2, mV) charge(1, %) rssi(2 s16 dBm) step(4, Hz), then three VFOs,
  *   A B C, 25 bytes each: rx(4 Hz) txoff(4 s32 Hz) mode(1: 0 FM, 1 AM,
- *   2 DISC, 3 decoder) flags(1: b0 memory channel, b1 25 kHz, b2 APRS VFO)
+ *   2 DISC, 3 decoder) flags(1: b0 memory channel, b1 25 kHz, b2 APRS VFO,
+ *   b3 not shown on the radio: two VFOs on its screen)
  *   chan(2) pwr(1: 'L' 'M' 'H') name[12].
  * A radio without this screen does not answer.
  * BTL_VFOSEL (0x1F) vfo(1: 0..2) -> status(1): the VFO in use, as the A/B/C
  * key of the radio (from its main screen only). */
+/* BTL_SATSCR (0x2A), RT-950: the satellites screen, for its copy in the
+ * application. page(1) -> open(1: 0 = the screen is not the satellites one,
+ * nothing follows) page(1) view(1: 0 the list of passes, 1 one satellite),
+ * then, little-endian:
+ *   page 0: accent(2) title[18] clock[10] status[40] statusColor(2) nrows(1)
+ *           sel(1) npts(1) up(1) az(2 s16) el(1 s8) rx(1) lit(1) peak(1)
+ *           sRead[8] dbm[10] lineBig(1) nheard(1)
+ *   view 1: page 1: four lines of 30 then their four colours(2);
+ *           page 2: the pass, npts x az(2) el(1);
+ *           pages 3 and 4: where it was heard, 45 then 19 x az(2) el(1) lv(1)
+ *   view 0: pages 1, 2, 3: rows 0-4, 5-9, 10: name[12] when[10] info[10]
+ *           colour(2)
+ * Colours are RGB565. */
 /* BTL_SPEED (0x1D), RT-950: serial speed between the radio and its Bluetooth
  * module. sel(1: 0 = 9600 baud, 2 = 115200, FF = ask only) -> status(1)
  * cur(1: the speed in use when the reply was sent). The radio changes its
@@ -240,6 +255,17 @@ void btlink_dropModeRequest(void);
 /* VFO asked by the app (BTL_VFOSEL), consumed by the UI thread; false when
  * nothing is asked. */
 bool btlink_takeVfoRequest(uint8_t *vfo);
+
+/* BTL_VFODEC (0x2B), RT-950: vd(1) -> status(1). The decoder kept on a VFO
+ * (settings.vfo_dec: 0 none, 1..6 and 13 on A, 7..12 and 14 on B), as
+ * Display -> VfoDec on the radio: the screen stays the one of the VFOs. */
+bool btlink_takeVfoDecRequest(uint8_t *vd);
+
+/* BTL_CHSEL (0x2C), RT-950: pos(2) -> status(1). The VFO in use goes to the
+ * memory channel at that position of the list (as BTL_CHREAD), FFFF = back
+ * to its VFO frequency, FFFE = to the memory channel it was last on (the
+ * VFO/MR key). From the main screen only. */
+bool btlink_takeChSelRequest(uint16_t *pos);
 
 /* Channel change asked by the app (BTL_CHWRITE / BTL_CHDEL), consumed by the
  * UI thread: op 1 = write (pos 0xFFFF = add), 2 = delete; wire = the channel

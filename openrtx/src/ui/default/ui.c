@@ -2535,6 +2535,14 @@ void ui_updateFSM(bool *sync_rtx)
                    (state.ui_screen == MAIN_SARSAT))
                     _ui_closeMode(sync_rtx);
             }
+            #ifdef PLATFORM_RT950
+            /* a frequency for the decoder kept on the VFO (Display -> VfoDec):
+             * the VFO is tuned, its decoder screen is not opened (user,
+             * 20/12/2026: tuning the sonde VFO in the app opened the decoder) */
+            else if(state.vfo_dec_on && (rqFreq != 0))
+            {
+            }
+            #endif
             else
             {
                 _ui_openMode(rqKind, sync_rtx);
@@ -2636,6 +2644,49 @@ void ui_updateFSM(bool *sync_rtx)
             {
                 for(uint8_t i = 0; (i < 2) && (state.settings.vfo_sel != rqVfo); i++)
                     v6_vfoSwap(sync_rtx);
+                redraw_needed = true;
+            }
+            /* memory channel / VFO asked by the app for the VFO in use: as the
+             * VFO/MR key and the list of the channels */
+            uint16_t rqCh;
+            if(btlink_takeChSelRequest(&rqCh) &&
+               ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+            {
+                bool mem = (state.ui_screen == MAIN_MEM);
+                if(rqCh == 0xFFFF)
+                {
+                    if(mem)
+                    {
+                        state.channel   = state.vfo_channel;
+                        state.ui_screen = MAIN_VFO;
+                        *sync_rtx = true;
+                    }
+                }
+                else
+                {
+                    /* (a decoder kept on the VFO is put aside first: the
+                     * frequency saved is an FM one; it comes back by itself) */
+                    ui_vfoDecOff(sync_rtx);
+                    channel_t keep = state.channel;
+                    if(rqCh < 0xFFFE) state.bank_enabled = false;   /* a position of the whole list */
+                    int res = _ui_fsm_loadChannel((rqCh == 0xFFFE) ? state.channel_index
+                                                                   : (int16_t) rqCh, sync_rtx);
+                    if((res == -1) && (rqCh == 0xFFFE))
+                        res = _ui_fsm_loadChannel(RD55_APRS_POS, sync_rtx);
+                    if((res != -1) && !mem)
+                    {
+                        state.vfo_channel = keep;
+                        state.ui_screen   = MAIN_MEM;
+                    }
+                }
+                redraw_needed = true;
+            }
+            /* decoder kept on a VFO, chosen in the app: as Display -> VfoDec */
+            uint8_t rqVd;
+            if(btlink_takeVfoDecRequest(&rqVd))
+            {
+                state.settings.vfo_dec = rqVd;
+                ui_vfoDecTune(rqVd, sync_rtx);
                 redraw_needed = true;
             }
         }

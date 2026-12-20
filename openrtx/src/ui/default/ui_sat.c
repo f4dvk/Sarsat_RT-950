@@ -506,6 +506,7 @@ static void applyTx(bool *sync_rtx)
 static void toFm(bool *sync_rtx);           /* defined below */
 
 static uint16_t decBaud = 0;        /* rate asked of the telemetry decoder */
+static uint8_t  decBack = 0xFF;     /* transmitter the decoder took the radio from */
 
 static uint8_t decKindOf(const satt_tx_t *t)
 {
@@ -542,7 +543,8 @@ static void decStart(bool *sync_rtx)
             uint8_t j = (uint8_t) ((trSel + k) % trNtx);
             if(!rxBand(trTx[j].downHz))       continue;
             if(decKindOf(&trTx[j]) == 0xFF)   continue;
-            trSel  = j;
+            decBack = trSel;
+            trSel   = j;
             corrHz = 0;
             heardClear();
             applyTx(sync_rtx);
@@ -568,6 +570,15 @@ static void decStop(bool *sync_rtx)
     _ui_closeMode(sync_rtx);
     state.ui_screen = MAIN_SAT;
     toFm(sync_rtx);
+    /* back on the transmitter the decoder was asked from (the transponder):
+     * the radio stayed on the telemetry beacon (user, 2026-12-20) */
+    if((decBack != 0xFF) && (decBack < trNtx))
+    {
+        trSel  = decBack;
+        corrHz = 0;
+        heardClear();
+    }
+    decBack = 0xFF;
     if(tracking) applyTx(sync_rtx);
 }
 
@@ -577,6 +588,7 @@ static void trackStart(uint8_t idx, bool *sync_rtx)
     trInit = (int8_t) sat_init(&trS, &items[idx].h.el);
     trNtx  = satt_txs(idx, trTx);
     trSel  = 0;
+    decBack = 0xFF;
     /* the first one the radio receives, FM first */
     int8_t pick = -1;
     for(uint8_t i = 0; i < trNtx; i++)
@@ -821,6 +833,7 @@ void sat_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
             if(decOn)
             {
                 /* the decoder of the new transmitter, or none */
+                decBack = 0xFF;             /* the transmitter was chosen by hand */
                 decStop(sync_rtx);
                 applyTx(sync_rtx);
                 decStart(sync_rtx);

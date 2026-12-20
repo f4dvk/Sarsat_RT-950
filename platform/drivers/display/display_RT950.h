@@ -302,6 +302,7 @@ typedef struct
 rt950SatScr_t;
 
 void rt950_satScrSet(const rt950SatScr_t *s);
+const rt950SatScr_t *rt950_satScrPeek(void);
 
 /* Called by the user interface with its copy of the state (ui_saveState);
  * drawn at the next display_render(). */

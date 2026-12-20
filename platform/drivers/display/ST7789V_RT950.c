@@ -2825,6 +2825,12 @@ static uint8_t       shownSatView = 0xFF;
 static uint8_t      *satMask = NULL;        /* the pass, a bit a pixel of the plot */
 static int16_t       satHx[RT950_SAT_HEARD], satHy[RT950_SAT_HEARD];
 
+/* the description as it is on the panel, for its copy in the application */
+const rt950SatScr_t *rt950_satScrPeek(void)
+{
+    return &satScr;
+}
+
 void rt950_satScrSet(const rt950SatScr_t *s)
 {
     satScr = *s;

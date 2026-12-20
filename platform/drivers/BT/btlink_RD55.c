@@ -190,6 +190,9 @@ static uint32_t          modeReqFreq = 0;
 static uint8_t           modeReqRx   = 0xFF;     /* 0xFF = keep */
 static uint32_t          modeReqMs   = 0;        /* when it was asked */
 static volatile uint8_t  vfoReq      = 0xFF;     /* VFO asked (BTL_VFOSEL), 0xFF = none */
+static volatile uint8_t  chSelArmed  = 0;        /* channel asked (BTL_CHSEL) */
+static uint16_t          chSelPos    = 0;
+static volatile uint8_t  vfoDecReq   = 0xFF;     /* VfoDec asked (BTL_VFODEC), 0xFF = none */
 
 /* Channel change asked (BTL_CHWRITE / BTL_CHDEL), applied by the UI thread */
 static volatile uint8_t  chOp        = 0;        /* 0 none, 1 write, 2 delete */
@@ -339,7 +342,11 @@ static uint8_t statusPayload(uint8_t *r)
         uint32_t hz;
         r[18] = hf_linkState(&hd, &hm, &hz) ? (uint8_t) (0x80u | (hd & 7u)) : 0;
     }
-    return 19;
+    /* the decoder kept on a VFO (Display -> VfoDec): its setting, b6 while it
+     * runs (the radio is on its VFOs, not on a decoder screen), b7 two VFOs */
+    r[19] = (uint8_t) ((state.settings.vfo_dec & 0x0Fu) | (state.vfo_dec_on ? 0x40u : 0u) |
+                       (state.settings.vfo2 ? 0x80u : 0u));
+    return 20;
     #else
     r[11] = 1;                              /* RD-55 Pro */
     return 12;
@@ -776,7 +783,9 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
                 wr32(o + k, v->rxHz); k += 4;
                 wr32(o + k, (uint32_t) v->txOffHz); k += 4;
                 o[k++] = v->mode;
-                o[k++] = (uint8_t) ((v->mr ? 1 : 0) | (v->wide ? 2 : 0) | (v->aprs ? 4 : 0));
+                /* b3: not on the screen of the radio (two VFOs shown, C kept for APRS) */
+                o[k++] = (uint8_t) ((v->mr ? 1 : 0) | (v->wide ? 2 : 0) | (v->aprs ? 4 : 0) |
+                                    ((pn.two && (i == 2)) ? 8 : 0));
                 o[k++] = (uint8_t) v->chan; o[k++] = (uint8_t) (v->chan >> 8);
                 o[k++] = (uint8_t) v->pwr;
                 memcpy(o + k, v->name, 12); k += 12;
@@ -785,9 +794,97 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             break;
         }
 
+        case BTL_SATSCR:
+        {
+            extern bool sat_isOpen(void);
+            const rt950SatScr_t *s = rt950_satScrPeek();
+            uint8_t *o    = frame + 4;
+            uint8_t  page = (len >= 1) ? p[0] : 0;
+            uint16_t k    = 0;
+            bool     open = sat_isOpen();
+            o[k++] = open ? 1 : 0;
+            o[k++] = page;
+            if(!open) { reply(type, seq, o, 2); break; }
+            o[k++] = s->view;
+            if(page == 0)
+            {
+                o[k++] = (uint8_t) s->accent; o[k++] = (uint8_t) (s->accent >> 8);
+                memcpy(o + k, s->title, 18);  k += 18;
+                memcpy(o + k, s->clock, 10);  k += 10;
+                memcpy(o + k, s->status, 40); k += 40;
+                o[k++] = (uint8_t) s->statusColor; o[k++] = (uint8_t) (s->statusColor >> 8);
+                o[k++] = s->nrows; o[k++] = s->sel; o[k++] = s->npts; o[k++] = s->up;
+                o[k++] = (uint8_t) s->az; o[k++] = (uint8_t) ((uint16_t) s->az >> 8);
+                o[k++] = (uint8_t) s->el;
+                o[k++] = s->rx; o[k++] = s->lit; o[k++] = s->peak;
+                memcpy(o + k, s->sRead, 8); k += 8;
+                memcpy(o + k, s->dbm, 10);  k += 10;
+                o[k++] = s->lineBig; o[k++] = s->nheard;
+            }
+            else if(s->view == 1)
+            {
+                if(page == 1)
+                {
+                    memcpy(o + k, s->line, RT950_SAT_LINES * 30); k += RT950_SAT_LINES * 30;
+                    for(uint8_t i = 0; i < RT950_SAT_LINES; i++)
+                    { o[k++] = (uint8_t) s->lineColor[i]; o[k++] = (uint8_t) (s->lineColor[i] >> 8); }
+                }
+                else if(page == 2)
+                {
+                    uint8_t n = (s->npts <= RT950_SAT_PTS) ? s->npts : RT950_SAT_PTS;
+                    for(uint8_t i = 0; i < n; i++)
+                    {
+                        o[k++] = (uint8_t) s->ptAz[i]; o[k++] = (uint8_t) ((uint16_t) s->ptAz[i] >> 8);
+                        o[k++] = (uint8_t) s->ptEl[i];
+                    }
+                }
+                else if((page == 3) || (page == 4))
+                {
+                    uint8_t n  = (s->nheard <= RT950_SAT_HEARD) ? s->nheard : RT950_SAT_HEARD;
+                    uint8_t i0 = (page == 3) ? 0 : 45, i1 = (page == 3) ? 45 : RT950_SAT_HEARD;
+                    for(uint8_t i = i0; (i < i1) && (i < n); i++)
+                    {
+                        o[k++] = (uint8_t) s->hAz[i]; o[k++] = (uint8_t) ((uint16_t) s->hAz[i] >> 8);
+                        o[k++] = (uint8_t) s->hEl[i];
+                        o[k++] = s->hLv[i];
+                    }
+                }
+            }
+            else if((page >= 1) && (page <= 3))
+            {
+                uint8_t n = (s->nrows <= RT950_SAT_ROWS) ? s->nrows : RT950_SAT_ROWS;
+                for(uint8_t i = (uint8_t) ((page - 1) * 5); (i < page * 5) && (i < n); i++)
+                {
+                    memcpy(o + k, s->rowName[i], 12); k += 12;
+                    memcpy(o + k, s->rowWhen[i], 10); k += 10;
+                    memcpy(o + k, s->rowInfo[i], 10); k += 10;
+                    o[k++] = (uint8_t) s->rowColor[i]; o[k++] = (uint8_t) (s->rowColor[i] >> 8);
+                }
+            }
+            reply(type, seq, o, (uint8_t) k);
+            break;
+        }
+
         case BTL_VFOSEL:
             if((len < 1) || (p[0] > 2)) r[0] = BTL_BADREQ;
             else { vfoReq = p[0]; r[0] = BTL_OK; }
+            reply(type, seq, r, 1);
+            break;
+
+        case BTL_CHSEL:
+            if(len < 2) r[0] = BTL_BADREQ;
+            else
+            {
+                chSelPos   = (uint16_t) (p[0] | ((uint16_t) p[1] << 8));
+                chSelArmed = 1;
+                r[0] = BTL_OK;
+            }
+            reply(type, seq, r, 1);
+            break;
+
+        case BTL_VFODEC:
+            if((len < 1) || (p[0] > 14)) r[0] = BTL_BADREQ;
+            else { vfoDecReq = p[0]; r[0] = BTL_OK; }
             reply(type, seq, r, 1);
             break;
         #endif
@@ -874,6 +971,22 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
         default:
             break;
     }
+}
+
+bool btlink_takeChSelRequest(uint16_t *pos)
+{
+    if(!chSelArmed) return false;
+    *pos       = chSelPos;
+    chSelArmed = 0;
+    return true;
+}
+
+bool btlink_takeVfoDecRequest(uint8_t *vd)
+{
+    if(vfoDecReq == 0xFF) return false;
+    *vd       = vfoDecReq;
+    vfoDecReq = 0xFF;
+    return true;
 }
 
 bool btlink_takeVfoRequest(uint8_t *vfo)
