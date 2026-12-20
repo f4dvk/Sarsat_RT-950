@@ -2417,9 +2417,23 @@ rssi_t radio_getRssi()
                          rssiCorr(config->rxFrequency));
     }
     /* the main chip: on the VFO in use, or on a VFO of the watch */
-    freq_t  fm  = (mAt >= 0) ? wMain[mAt].hz : config->rxFrequency;
-    int32_t raw = readReg(0x67) & 0x01FF;
-    return (rssi_t) ((raw / 2) - 160 + cal + rssiCorr(fm));
+    /* Not just after a tuning (the step of the watch above may have done one
+     * in this very call: the register then reads near zero, -160 dBm), nor
+     * during a look or a probe that hears nothing: the last level of X is
+     * kept. With an APRS VFO in the band of X, half of the readings were
+     * taken there and the meter at rest showed -145 dBm for -117 (user,
+     * 20/12/2026). */
+    static rssi_t keep  = -127;
+    static bool   keepOk = false;
+    bool settled = ((getTick() - mT) >= 10) && !scAway && ((mAt < 0) || mHold);
+    if(settled || !keepOk)
+    {
+        freq_t  fm  = (mAt >= 0) ? wMain[mAt].hz : config->rxFrequency;
+        int32_t raw = readReg(0x67) & 0x01FF;
+        keep   = (rssi_t) ((raw / 2) - 160 + cal + rssiCorr(fm));
+        keepOk = settled;
+    }
+    return keep;
 }
 
 void radio_tuneRx(freq_t freq)
