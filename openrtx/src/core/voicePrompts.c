@@ -623,6 +623,24 @@ void vp_beep(uint16_t freq, uint16_t duration)
     enableSpkOutput();
 }
 
+/* A beep whatever the Voice setting: the signal of a decoded frame has its
+ * own setting (Audio -> DecBip) */
+void vp_beepAlways(uint16_t freq, uint16_t duration)
+{
+    if (currentBeepDuration != 0)
+        return;
+    if (duration > 20)
+        duration = 20;
+    beepSeriesBuffer[0].freq = freq;
+    beepSeriesBuffer[0].duration = duration;
+    beepSeriesBuffer[1].freq = 0;
+    beepSeriesBuffer[1].duration = 0;
+    currentBeepDuration = duration;
+    beepSeriesIndex = 0;
+    platform_beepStart(freq);
+    enableSpkOutput();
+}
+
 void vp_beepSeries(const uint16_t *beepSeries)
 {
     if (state.settings.vpLevel < vpBeep)

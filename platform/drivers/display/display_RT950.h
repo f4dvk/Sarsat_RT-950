@@ -28,6 +28,8 @@ typedef struct
     char     name[12];      /* channel name, "" in VFO                    */
     char     input[8];      /* frequency being typed ("433.9--"), else "" */
     uint8_t  heard;         /* the watch plays it (not the VFO in use)    */
+    uint8_t  scan;          /* it scans the memory channels marked for it */
+    uint8_t  scanAt, scanN; /* ...the channel it is on, from 1, of how many */
 }
 rt950Vfo_t;
 

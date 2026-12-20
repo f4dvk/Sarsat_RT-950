@@ -150,12 +150,13 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                      * picture commands take the numbers left free, the same
                      * on every radio */
                     BTL_SHOTINFO = 0x26, BTL_SHOTREAD = 0x28,
-                    BTL_SATSCR = 0x2A, BTL_VFODEC = 0x2B, BTL_CHSEL = 0x2C };
+                    BTL_SATSCR = 0x2A, BTL_VFODEC = 0x2B, BTL_CHSEL = 0x2C, BTL_SCAN = 0x2D };
 /*
  * Memory channels (the list of the radio: positions 0..count-1, and 199, the
  * APRS channel, always there). A channel on the link, 34 bytes:
  *   rx(4 Hz) tx(4 Hz) power(4 mW: 1000 low, 2500 medium, 5000 high)
- *   flags(1: b0 25 kHz (0 = 12.5), b2 receive only, b3 DISC, b4 AM)
+ *   flags(1: b0 25 kHz (0 = 12.5), b2 receive only, b3 DISC, b4 AM,
+ *          b5 in the scan list)
  *   mode(1: enum opmode, 1 = FM)
  *   rxTone(1: b7 on, b6-0 index in the CTCSS table) txTone(1, the same)
  *   rxDcs(1) txDcs(1: 0 off, 1..104 code N, 105..208 code I)   name[16]
@@ -266,6 +267,12 @@ bool btlink_takeVfoDecRequest(uint8_t *vd);
  * to its VFO frequency, FFFE = to the memory channel it was last on (the
  * VFO/MR key). From the main screen only. */
 bool btlink_takeChSelRequest(uint16_t *pos);
+
+/* BTL_SCAN (0x2D), RT-950: on(1: 0 stop, 1 start) vfo(1: 0..2, FF = the one
+ * in use) -> status(1). The scan of the memory channels marked for it (bit
+ * 5 of the flags of a channel on the link), on that VFO; a VFO that scans
+ * has bit 4 in its PANEL flags. vfo of the request: 3 = the one in use. */
+bool btlink_takeScanRequest(bool *on, uint8_t *vfo);
 
 /* Channel change asked by the app (BTL_CHWRITE / BTL_CHDEL), consumed by the
  * UI thread: op 1 = write (pos 0xFFFF = add), 2 = delete; wire = the channel

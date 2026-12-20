@@ -356,6 +356,8 @@ enum v6Item
     V_VFODEC,                                     /* RT-950, two VFOs: a decoder kept on A or B */
     V_VFO2,                                       /* RT-950: two VFOs on the screen, A and B */
     V_DUALW,                                      /* RT-950: the other VFOs watched or not */
+    V_SCAN,                                       /* RT-950: scan of the marked memory channels */
+    V_DECBIP,                                     /* RT-950: beep on a frame of the decoder kept on a VFO */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -433,6 +435,7 @@ static const v6item_t catChannels[] =
     {"W/N",    V_WN},
 #ifdef PLATFORM_RT950
     {"DualW",  V_DUALW},          /* the two other VFOs watched beside it */
+    {"Scan",   V_SCAN},           /* the marked memory channels, on the VFO in use */
 #endif
 #ifdef PLATFORM_RD55
     {"Mode",   V_CHMODE},         /* FM / DISC / AM (air band)            */
@@ -477,6 +480,9 @@ static const v6item_t catAudio[]   =
 #endif
     {"Mic", V_MICG}, {"Voice", V_VOICE},
     {"Gain dec", V_DECGAIN},
+#ifdef PLATFORM_RT950
+    {"DecBip", V_DECBIP},         /* a beep on a frame of the decoder kept on a VFO */
+#endif
 #ifndef PLATFORM_RT950
     {"DAC test", V_DACTEST},      /* RT-950: nothing reads it (audio_MDx.cpp only) */
     {"Pot/reg", V_POTREG},        /* RT-950: the knob is not read, a fixed value */
@@ -957,6 +963,8 @@ static int32_t itemGet(uint8_t id)
 #ifdef PLATFORM_RT950
         case V_APRSVFO: return (state.settings.aprs_vfo <= 3) ? state.settings.aprs_vfo : 0;
         case V_DUALW:   return state.settings.dw_off ? 0 : 1;
+        case V_SCAN:    { extern bool ui_scanOn(uint8_t *vfo); return ui_scanOn(NULL) ? 1 : 0; }
+        case V_DECBIP:  return state.settings.dec_beep ? 1 : 0;
         case V_VFO2:    return state.settings.vfo2 ? 1 : 0;
         case V_VFODEC:
         {
@@ -1300,6 +1308,17 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.dw_off = v ? 0 : 1;
             *sync_rtx = true;
             break;
+        case V_DECBIP:
+            state.settings.dec_beep = v ? 1 : 0;
+            break;
+        case V_SCAN:
+        {
+            extern bool ui_scanStart(uint8_t vfo);
+            extern void ui_scanStop(void);
+            if(v) (void) ui_scanStart((state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0);
+            else  ui_scanStop();
+            break;
+        }
         case V_VFO2:
             state.settings.vfo2 = v ? 1 : 0;
             *sync_rtx = true;
@@ -1429,6 +1448,8 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
 #ifdef PLATFORM_RT950
         case V_APRSVFO: *hi = 3; break;
         case V_DUALW:   *hi = 1; break;
+        case V_SCAN:    *hi = 1; break;
+        case V_DECBIP:  *hi = 1; break;
         case V_VFO2:    *hi = 1; break;
         case V_VFODEC:  *hi = 14; break;     /* OFF, A x 7, B x 7 */
 #endif
@@ -1741,6 +1762,8 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             break;
         }
         case V_DUALW:
+        case V_SCAN:
+        case V_DECBIP:
         case V_VFO2:
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
@@ -2778,6 +2801,10 @@ void v6_menuDraw(ui_state_t *ui)
         snprintf(pos, sizeof(pos), "decoder on a VFO (2 VFO)");
     else if(sid == V_VFO2)
         snprintf(pos, sizeof(pos), cur ? "VFO A and B, C hidden" : "three VFOs");
+    else if(sid == V_DECBIP)
+        snprintf(pos, sizeof(pos), cur ? "beep: frame on a VFO decoder" : "no beep on a decoded frame");
+    else if(sid == V_SCAN)
+        snprintf(pos, sizeof(pos), cur ? "scanning (this VFO)" : "marked channels: 0 in ChList");
     else if(sid == V_DUALW)
         snprintf(pos, sizeof(pos), cur ? "other VFOs watched" : "VFO in use only");
     else if(sid == V_APRSBL)
@@ -2948,7 +2975,7 @@ void v6_menuDraw(ui_state_t *ui)
     /* the calibration items need the whole line for their explanation */
     bool longHint = (sid == V_FRCALI) || (sid == V_DMRCAL) || (sid == V_DBMV) || (sid == V_DBMU) ||
                     (sid == V_BATCAL) || (sid == V_SQLMES) || (sid == V_FLOCK) ||
-                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) || (sid == V_VFO2) || (sid == V_VFODEC) ||
+                    (sid == V_APRSFM) || (sid == V_APRSBL) || (sid == V_AFSPEC) || (sid == V_DUALW) || (sid == V_SCAN) || (sid == V_DECBIP) || (sid == V_VFO2) || (sid == V_VFODEC) ||
                     (sid == V_BATTXT) || ((sid >= V_KF1S) && (sid <= V_KP2L)) ||
                     (sid == V_MICG) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||

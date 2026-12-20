@@ -297,6 +297,10 @@ static uint32_t          wSeq     = 0;             /* applied               */
 static wMem_t            wMain[2], wOth[2];        /* besides X: main chip, other chip */
 static uint8_t           wMainN = 0, wOthN = 0;
 static int8_t            mAt = -1;                 /* main chip: -1 on X, else a member */
+/* the last VFO member looked at and found quiet, with a count: the scan of
+ * the memory channels on a VFO that is not in use (ui.c) moves on with it */
+static volatile freq_t   lkHz  = 0;
+static volatile uint32_t lkSeq = 0;
 static bool              mHold = false;            /* ...held by its signal */
 static uint8_t           mNext = 0;
 static long long         mT = 0, mQ = -100000;     /* arrived, last busy    */
@@ -438,6 +442,28 @@ bool radio_rt950SecondRxOn(void)
     for(uint8_t i = 0; i < wMainN; i++) if(wMain[i].role == W_APRS) return true;
     for(uint8_t i = 0; i < wOthN; i++)  if(wOth[i].role == W_APRS)  return true;
     return false;
+}
+
+/* the scan (ui.c): the count of quiet looks and the frequency of the last */
+uint32_t radio_rt950Looked(freq_t *hz)
+{
+    *hz = lkHz;
+    return lkSeq;
+}
+
+/* a watched VFO a chip holds by its carrier (0: none) */
+freq_t radio_rt950Held(void)
+{
+    int8_t ma = mAt, oa = oAt;
+    if((ma >= 0) && mHold && (wMain[ma].role == W_VFO)) return wMain[ma].hz;
+    if((oa >= 0) && oHold && (wOth[oa].role == W_VFO))  return wOth[oa].hz;
+    return 0;
+}
+
+/* the chip of the VFO in use also looks at other frequencies */
+bool radio_rt950MainShared(void)
+{
+    return wMainN > 0;
 }
 
 /* a watch runs: more than the VFO in use is received */
@@ -760,7 +786,11 @@ static void mainStep(long long now)
     if(!mHold)
     {
         if(nz <= thr - 1) { mHold = true; mQ = now; applyAf(); }
-        else if((now - mT) >= W_SLOT) mainHome(now);
+        else if((now - mT) >= W_SLOT)
+        {
+            if(vfo) { lkHz = wMain[mAt].hz; lkSeq++; }
+            mainHome(now);
+        }
         return;
     }
     if(nz < thr + 2) mQ = now;
@@ -778,6 +808,7 @@ static void othStep(long long now)
     if(!oHold)
     {
         if(nz <= thr - 1) { oHold = true; oQ = now; applyAf(); return; }
+        if(vfo && ((now - oT) >= W_SLOT)) { lkHz = wOth[oAt].hz; lkSeq++; }
         /* turns only while no VFO is heard (on X, or held by the main chip),
          * nor was a moment ago */
         if((wOthN > 1) && ((now - oT) >= W_SLOT) && !wVoice(now) && ((now - mQ) >= W_HOLD))

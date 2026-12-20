@@ -1536,13 +1536,18 @@ void ui_vfoDecOff(bool *sync_rtx)
     }
 }
 
+bool ui_scanOn(uint8_t *vfo);
+
 static void vfoDecSync(bool *sync_rtx)
 {
     uint8_t vd = state.settings.vfo_dec;
     uint8_t sc = state.ui_screen;
+    uint8_t sv = 0;
+    /* the VFO scans the memory channels: its decoder is put aside meanwhile */
+    bool    scan = ui_scanOn(&sv) && (vd >= 1) && (vd <= VFODEC_MAX) && (sv == vdVfo(vd));
     bool want = ((sc == MAIN_VFO) || (sc == MAIN_MEM) || (sc == MAIN_VFO_INPUT)) &&
                 (state.settings.vfo2 != 0) && (vd >= 1) && (vd <= VFODEC_MAX) && !state.sat_on &&
-                (state.settings.vfo_sel == vdVfo(vd));
+                (state.settings.vfo_sel == vdVfo(vd)) && !scan;
     if(!want)
     {
         ui_vfoDecOff(sync_rtx);
@@ -1561,6 +1566,192 @@ static void vfoDecSync(bool *sync_rtx)
         *sync_rtx = true;
     }
 }
+
+
+#ifdef PLATFORM_RT950
+/* ------------------------------------------------------------------------
+ * Scan of the memory channels marked for it (channel_t.scanList_index, one
+ * list; user, 20/12/2026). It runs on ONE VFO, the one in use when it is
+ * started, and goes on when another VFO is taken: that VFO is then stepped
+ * through the list as a watched VFO, at the pace of the watch.
+ *   - the VFO in use: a channel every SCAN_FAST ms, SCAN_SHARED when its
+ *     chip also looks at other frequencies (another VFO or APRS in the same
+ *     band: they would never be read otherwise);
+ *   - a VFO not in use: the next channel once the watch has looked at this
+ *     one and found it quiet (radio_rt950Looked).
+ * A signal keeps the channel; the scan goes on SCAN_RESUME after its end.
+ * Anything received elsewhere (another VFO, an APRS frame held) makes it
+ * wait. The PTT on the scanning VFO, a channel chosen by hand or VFO/MR
+ * stop it. Never on the VFO kept for APRS.
+ * --------------------------------------------------------------------- */
+#define SCAN_MAX     200
+#define SCAN_FAST    150
+#define SCAN_SHARED  280
+#define SCAN_RESUME  3000
+#define SCAN_LOST    1500        /* a watched channel never looked at: next */
+
+static uint8_t   scList[SCAN_MAX];
+static uint8_t   scN = 0, scAt = 0, scVfo = 0;
+static bool      scOn = false, scFresh = false;
+static long long scT = 0, scSig = -100000;
+static uint32_t  scLook = 0;
+
+bool ui_scanOn(uint8_t *vfo)
+{
+    if(vfo) *vfo = scVfo;
+    return scOn;
+}
+
+void ui_scanStop(void)
+{
+    scOn = false;
+}
+
+/* the VFO may scan: not the APRS one, not C when only A and B are shown */
+static bool scanVfoOk(uint8_t vfo)
+{
+    if(vfo > 2) return false;
+    if(state.sat_on) return false;
+    if(state.settings.aprs_vfo == (uint8_t) (vfo + 1)) return false;
+    if((state.settings.vfo2 != 0) && (vfo == 2)) return false;
+    return true;
+}
+
+bool ui_scanStart(uint8_t vfo)
+{
+    if(!scanVfoOk(vfo)) return false;
+    uint8_t  sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
+    uint8_t  d   = (uint8_t) ((vfo + 3 - sel) % 3);
+    /* where that VFO is now: the scan starts from there when it is in the list */
+    uint16_t here = 0xFFFF;
+    if(d == 0)
+    {
+        if((state.ui_screen == MAIN_MEM) || (ui_state.last_main_state == MAIN_MEM))
+            here = state.channel_index;
+    }
+    else
+    {
+        const vfoMem_t *v = (d == 1) ? &state.vfo_other : &state.vfo_third;
+        if(v->mr == 1) here = v->chan;
+    }
+    uint16_t n = cps_rd55_channelCount();
+    scN  = 0;
+    scAt = 0;
+    for(uint16_t pos = 0; (pos < n) && (pos < 250) && (scN < SCAN_MAX); pos++)
+    {
+        channel_t ch;
+        if(cps_readChannel(&ch, pos) != 0) continue;
+        if((ch.scanList_index == 0) || (ch.mode != OPMODE_FM)) continue;
+        if(pos == here) scAt = scN;
+        scList[scN++] = (uint8_t) pos;
+    }
+    if(scN == 0) return false;
+    /* (from where it is: the first step goes to the following channel) */
+    if(here != 0xFFFF) scAt = (uint8_t) ((scAt + scN - 1) % scN);
+    else               scAt = (uint8_t) (scN - 1);
+    scVfo   = vfo;
+    scOn    = true;
+    scFresh = true;
+    scSig   = -100000;
+    scT     = 0;
+    return true;
+}
+
+/* the scanning VFO on the next channel of the list */
+static void scanNext(uint8_t d, bool *sync_rtx)
+{
+    extern uint32_t radio_rt950Looked(freq_t *hz);
+    scAt = (uint8_t) ((scAt + 1u) % scN);
+    uint16_t pos = scList[scAt];
+    if(d == 0)
+    {
+        /* (a decoder kept on the VFO is put aside first: the frequency
+         * saved is an FM one) */
+        ui_vfoDecOff(sync_rtx);
+        channel_t keep = state.channel;
+        bool      mem  = (state.ui_screen == MAIN_MEM);
+        state.bank_enabled = false;
+        if(_ui_fsm_loadChannel((int16_t) pos, sync_rtx) != -1)
+        {
+            if(!mem)
+            {
+                state.vfo_channel = keep;
+                state.ui_screen   = MAIN_MEM;
+            }
+        }
+    }
+    else
+    {
+        vfoMem_t *v = (d == 1) ? &state.vfo_other : &state.vfo_third;
+        v->mr   = 1;
+        v->chan = pos;
+        rt950_vfoChSync();
+        *sync_rtx = true;
+    }
+    freq_t hz;
+    scLook  = radio_rt950Looked(&hz);
+    scT     = getTick();
+    scFresh = false;
+    redraw_needed = true;           /* the channels are seen going by */
+}
+
+static void scanTick(bool *sync_rtx)
+{
+    extern uint32_t radio_rt950Looked(freq_t *hz);
+    extern freq_t   radio_rt950Held(void);
+    extern freq_t   radio_rt950Heard(void);
+    extern bool     radio_rt950MainShared(void);
+    if(!scOn) return;
+    if(!scanVfoOk(scVfo) || (scN == 0)) { scOn = false; return; }
+    long long now = getTick();
+    uint8_t   sc  = state.ui_screen;
+    /* in a menu, a mode, the frequency entry: it waits */
+    if((sc != MAIN_VFO) && (sc != MAIN_MEM)) { scT = now; return; }
+    uint8_t sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
+    uint8_t d   = (uint8_t) ((scVfo + 3 - sel) % 3);
+    bool    ptt = platform_getPttStatus() || state.tone_key;
+
+    if(d == 0)
+    {
+        if(ptt) { scOn = false; return; }
+        if(!scFresh)
+        {
+            /* taken off its channel by hand (VFO/MR, another channel): over */
+            if((sc != MAIN_MEM) || (state.channel_index != scList[scAt])) { scOn = false; return; }
+            /* the speaker plays this VFO (not rtx_rxSquelchOpen: it flickers
+             * while the chip takes turns with the watch) */
+            if(radio_rt950Heard() == state.channel.rx_frequency) { scSig = now; return; }
+            /* another VFO is heard: it waits */
+            if(radio_rt950Heard() != 0) { scT = now; return; }
+            if((now - scSig) < SCAN_RESUME) return;
+            if((now - scT) < (radio_rt950MainShared() ? SCAN_SHARED : SCAN_FAST)) return;
+        }
+        scanNext(0, sync_rtx);
+        return;
+    }
+
+    /* a transmission on the VFO in use: no watch meanwhile */
+    if(ptt) { scT = now; return; }
+    const vfoMem_t *v = (d == 1) ? &state.vfo_other : &state.vfo_third;
+    if(!scFresh)
+    {
+        if((v->mr != 1) || (v->chan != scList[scAt])) { scOn = false; return; }
+        freq_t f = rt950_vfoCh(&state, d)->rx_frequency;
+        freq_t h = radio_rt950Heard();
+        /* the frequency of the VFO in use: it is listened to there already */
+        if(f == state.channel.rx_frequency) { scanNext(d, sync_rtx); return; }
+        if((radio_rt950Held() == f) || (h == f)) { scSig = now; scT = now; return; }
+        if((now - scSig) < SCAN_RESUME) { scT = now; return; }
+        /* another VFO is heard: the watch stands still, so does the scan */
+        if(h != 0) { scT = now; return; }
+        freq_t   hz;
+        uint32_t seq = radio_rt950Looked(&hz);
+        bool     looked = (hz == f) && (seq != scLook);
+        if(!looked && ((now - scT) < SCAN_LOST)) return;
+    }
+    scanNext(d, sync_rtx);
+}
+#endif
 
 static void rt950Panel(void)
 {
@@ -1627,6 +1818,12 @@ static void rt950Panel(void)
         extern freq_t radio_rt950Heard(void);
         uint8_t a = last_state.settings.aprs_vfo;
         if((a >= 1) && (a <= 3)) p.vfo[a - 1].aprs = 1;
+        if(scOn && (scVfo <= 2))
+        {
+            p.vfo[scVfo].scan   = 1;
+            p.vfo[scVfo].scanAt = (uint8_t) (scAt + 1u);
+            p.vfo[scVfo].scanN  = scN;
+        }
         p.dual = radio_rt950WatchOn();
         /* the watch plays another VFO than the one in use: marked (never
          * while transmitting: the meter shows the power of the VFO in use) */
@@ -2165,7 +2362,7 @@ const char *const keyFnNames[KF_COUNT] =
 {
     "OFF", "MODES", "MACRO", "MON", "POWER", "W/N", "LOCK",
     "SPEC", "VFO/MR", "APRS", "SARSAT", "SCREEN", "-", "VOICE",
-    "A/B", "BEACON", "1750"
+    "A/B", "BEACON", "1750", "SCAN"
 };
 
 /* defaults (stored 0): F1 modes / lock, MONI OpenRTX macro menu as before,
@@ -2248,6 +2445,14 @@ static void _ui_keyFnRun(uint8_t fn, bool *sync_rtx)
             state.settings.afspec_off = state.settings.afspec_off ? 0 : 1;
             *sync_rtx = true;
             break;
+#ifdef PLATFORM_RT950
+        case KF_SCAN:
+            /* the scan of the marked memory channels, on the VFO in use */
+            if(scOn) scOn = false;
+            else if((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM))
+                (void) ui_scanStart((state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0);
+            break;
+#endif
         case KF_VFOMR:
             if(state.ui_screen == MAIN_VFO)
             {
@@ -2646,6 +2851,17 @@ void ui_updateFSM(bool *sync_rtx)
                     v6_vfoSwap(sync_rtx);
                 redraw_needed = true;
             }
+            /* scan asked by the app */
+            bool    rqScanOn;
+            uint8_t rqScanVfo;
+            if(btlink_takeScanRequest(&rqScanOn, &rqScanVfo))
+            {
+                if(!rqScanOn) scOn = false;
+                else (void) ui_scanStart((rqScanVfo > 2)
+                                         ? ((state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0)
+                                         : rqScanVfo);
+                redraw_needed = true;
+            }
             /* memory channel / VFO asked by the app for the VFO in use: as the
              * VFO/MR key and the list of the channels */
             uint16_t rqCh;
@@ -2720,6 +2936,20 @@ void ui_updateFSM(bool *sync_rtx)
 #ifdef PLATFORM_RT950
     if(mrRestored) aprsVfoLock(sync_rtx);
     if(mrRestored) vfoDecSync(sync_rtx);
+    if(mrRestored) scanTick(sync_rtx);
+    {
+        /* a frame of the decoder kept on the VFO in use (APRS excepted): a
+         * beep, when asked (Audio -> DecBip; user, 20/12/2026) */
+        static uint32_t bipSeq  = 0;
+        static bool     bipWas  = false;
+        uint32_t sq = declog_seq() + sarsat_getSeq();
+        bool     on = state.vfo_dec_on && (state.channel.mode == OPMODE_DECODER) &&
+                      (state.decoder != DEC_APRS);
+        if(on && bipWas && (sq != bipSeq) && (state.settings.dec_beep != 0))
+            vp_beepAlways(1500, LONG_BEEP);
+        bipSeq = sq;
+        bipWas = on;
+    }
 #endif
     _ui_syncMem(sync_rtx);
 
@@ -3718,6 +3948,23 @@ void ui_updateFSM(bool *sync_rtx)
                     if((pos < cps_rd55_channelCount()) && ui_chEditOpen((uint8_t) pos))
                         state.ui_screen = MENU_CHEDIT;
                 }
+#ifdef PLATFORM_RT950
+                else if((state.ui_screen == MENU_CHANNEL) && (msg.keys & KEY_0) && !msg.long_press)
+                {
+                    /* in or out of the scan list (marked "+" in the list) */
+                    uint16_t  pos = ui_chListPos(ui_state.menu_selected);
+                    channel_t ch;
+                    if((pos < cps_rd55_channelCount()) && (cps_readChannel(&ch, pos) == 0))
+                    {
+                        ch.scanList_index = ch.scanList_index ? 0 : 1;
+                        if(cps_writeChannel(ch, pos) == 0)
+                        {
+                            rt950_vfoChSync();
+                            scOn = false;       /* the list changed: the scan is started again by hand */
+                        }
+                    }
+                }
+#endif
                 else if((state.ui_screen == MENU_CHANNEL) && (msg.keys & KEY_STAR) && !msg.long_press)
                 {
                     /* delete the channel under the cursor: the key twice */

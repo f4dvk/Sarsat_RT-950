@@ -1116,6 +1116,16 @@ static void drawVfo(uint8_t i)
                      (unsigned long) ((panel.stepHz % 1000u) / 100u));
         else
             snprintf(s, sizeof(s), "%luK", (unsigned long) (panel.stepHz / 1000u));
+        /* while it scans the step means nothing: its place says the channel
+         * it is on, of how many ("SCAN 3/12"). The badge in the top corner
+         * ran over the digits of the frequency (user, 20/12/2026) */
+        if(v->scan)
+        {
+            char sc[12];
+            snprintf(sc, sizeof(sc), "%u/%u", (unsigned) v->scanAt, (unsigned) v->scanN);
+            x = labelValue(x, (uint16_t) (y + 46), "SCAN", sc, C_AMBER, bg);
+        }
+        else
         x = labelValue(x, (uint16_t) (y + 46), "STEP", s, C_AMBER, bg);
         snprintf(s, sizeof(s), "%u", (unsigned) panel.sql);
         x = labelValue(x, (uint16_t) (y + 46), "SQL", s, C_CYAN, bg);
@@ -1136,8 +1146,12 @@ static void drawVfo(uint8_t i)
         x = 16;
         uint16_t lim = 152;                 /* the level in dBm sits right of it */
         bool fm = (v->mode == 0);
-        if(fm) snprintf(s, sizeof(s), "%s", sh);
-        else   snprintf(s, sizeof(s), "%s %s", m, sh);
+        /* a decoder kept on the VFO: its name, then the channel -- the shift
+         * left no room for the name (user, 20/12/2026), and nothing is
+         * transmitted while it decodes */
+        if(vdec)    snprintf(s, sizeof(s), "%s", m);
+        else if(fm) snprintf(s, sizeof(s), "%s", sh);
+        else        snprintf(s, sizeof(s), "%s %s", m, sh);
         if(s[0] != '\0')
         {
             w = textW(&UbuntuRegular9pt7b, s);
@@ -1190,6 +1204,21 @@ static void drawVfo(uint8_t i)
     }
     if(v->aprs && act)
         drawText(208, (uint16_t) (rowTop(i) + 4), 29, 12, &UbuntuRegular6pt7b, 9, "APRS", C_MAGENTA, bg);
+    /* it scans the memory channels (never the APRS VFO: the same places) */
+    if(v->scan)
+    {
+        /* with the channel it is on, of how many: "SCAN 3/12" */
+        char sc[16];
+        snprintf(sc, sizeof(sc), "SCAN %u/%u", (unsigned) v->scanAt, (unsigned) v->scanN);
+        uint16_t sw = textW(&UbuntuRegular6pt7b, sc);
+        if(sw > 70) sw = 70;
+        if(!act)
+        {
+            fill((uint16_t) (232 - sw), (uint16_t) (y + 62), (uint16_t) (sw + 6), 15, C_AMBER);
+            drawText((uint16_t) (235 - sw), (uint16_t) (y + 65), sw, 12, &UbuntuRegular6pt7b, 9,
+                     sc, C_BG, C_AMBER);
+        }
+    }
 
     /* the reception: on the VFO in use, or on the one the watch plays */
     if(i != meterRow()) return;
@@ -2005,7 +2034,9 @@ static void drawChList(bool part)
         if(tab != NULL) { *tab = '\0'; fq = tab + 1; }
         if(sel || part) fill(2, y, PANEL_W - 4, 24, bg);
         if(sel) fill(2, y, 3, 24, dec.accent);
-        drawText(9, (uint16_t) (y + 6), 24, 13, &UbuntuRegular6pt7b, 10, dec.tag[i], C_DIM, bg);
+        /* its number in amber: a channel of the scan list */
+        drawText(9, (uint16_t) (y + 6), 24, 13, &UbuntuRegular6pt7b, 10, dec.tag[i],
+                 dec.tagColor[i] ? dec.tagColor[i] : C_DIM, bg);
         drawText(36, (uint16_t) (y + 3), 118, DEC_LH, decFont, DEC_LB, name,
                  sel ? C_TEXT : C_LABEL, bg);
         uint16_t w = textW(decFont, fq);
