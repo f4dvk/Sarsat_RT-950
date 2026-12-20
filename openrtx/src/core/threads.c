@@ -179,20 +179,35 @@ void *ui_threadFunc(void *arg)
             pthread_mutex_unlock(&state_mutex);
 
             crumb(CR_UI, 6);
+            /* RT-950, a decoder kept on a VFO while ANOTHER VFO is in use
+             * (user, 20/12/2026): the receiver stays in decoder mode on the
+             * VFO of the decoder, the VFO in use is watched with the others.
+             * The PTT ends it (ui.c vfoDecSync). */
+#ifdef PLATFORM_RT950
+            bool   bgd = state.vfo_dec_bg && (state.channel.mode == OPMODE_FM);
+            const channel_t *ech = bgd ? rt950_vfoChAbs(&state, rt950_rxVfo(&state)) : &state.channel;
+#else
+            bool   bgd = false;
+            const channel_t *ech = &state.channel;
+#endif
+            uint8_t eMode = bgd ? (uint8_t) OPMODE_DECODER : (uint8_t) state.channel.mode;
+            freq_t  eRx   = ech->rx_frequency;
+            uint8_t eBw   = ech->bandwidth;
+            (void) eBw;
             pthread_mutex_lock(&rtx_mutex);
 #ifndef CONFIG_NO_DMR
-            rtx_cfg.opMode      = state.dmr_test ? OPMODE_DMR : state.channel.mode;
+            rtx_cfg.opMode      = state.dmr_test ? OPMODE_DMR : eMode;
 #else
-            rtx_cfg.opMode      = state.channel.mode;
+            rtx_cfg.opMode      = eMode;
 #endif
-            rtx_cfg.bandwidth   = state.channel.bandwidth;
-            rtx_cfg.rxFrequency = state.channel.rx_frequency;
+            rtx_cfg.bandwidth   = eBw;
+            rtx_cfg.rxFrequency = eRx;
             rtx_cfg.txFrequency = state.channel.tx_frequency;
             rtx_cfg.txPower     = state.channel.power;
             rtx_cfg.sqlLevel    = state.monitor ? 0 : state.settings.sqlLevel;
 #ifdef PLATFORM_RT950
             rtx_cfg.sarsatGain  = rt950_decGain(&state.settings,
-                                      (state.channel.mode == OPMODE_DECODER) &&
+                                      (eMode == OPMODE_DECODER) &&
                                       dec_rawTap(state.decoder));
 #else
             rtx_cfg.sarsatGain  = state.settings.sarsat_gain;
@@ -200,17 +215,17 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.decoder     = state.decoder;
             rtx_cfg.afMute      = state.dec_mute ? 1 : 0;
 #ifdef PLATFORM_RT950
-            rtx_cfg.decVfo      = (state.vfo_dec_on && (state.channel.mode == OPMODE_DECODER)) ? 1 : 0;
+            rtx_cfg.decVfo      = ((state.vfo_dec_on || bgd) && (eMode == OPMODE_DECODER)) ? 1 : 0;
 #endif
-            rtx_cfg.ismScan     = state.ism_scan && (state.channel.mode == OPMODE_DECODER) &&
+            rtx_cfg.ismScan     = state.ism_scan && (eMode == OPMODE_DECODER) &&
                                   (state.decoder == DEC_ISM);
             // Background APRS like the UV-K5 v6: FM reception on 144-148 MHz
 #ifdef PLATFORM_RD55
             // RD-55: only on the frequency of the APRS channel (memory 200),
             // in VFO or on a memory channel
             rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
-                                  (state.channel.mode == OPMODE_FM) &&
-                                  cps_rd55_isAprsFreq(state.channel.rx_frequency);
+                                  (eMode == OPMODE_FM) &&
+                                  cps_rd55_isAprsFreq(eRx);
 #ifdef PLATFORM_RT950
             // RT-950: the VFO chosen for APRS (Modes -> AprsVFO). In use: the
             // decoder runs on it. Not in use: it is watched, with the third
@@ -222,14 +237,14 @@ void *ui_threadFunc(void *arg)
                                              const uint16_t yTone[2], const uint8_t yDcs[2]);
                 extern bool sat_aprsWanted(void);
                 bool   act = false;
-                bool   fm  = (state.channel.mode == OPMODE_FM);
+                bool   fm  = (eMode == OPMODE_FM);
                 /* a satellite followed: no watch, the receiver stays on it */
                 bool   sat = state.sat_on;
                 /* a decoder kept on the VFO in use: the APRS VFO is still
                  * watched, its frames go to the APRS decoder beside (rtx,
                  * decAprs) */
                 bool   vdec = (rtx_cfg.decVfo != 0);
-                freq_t sec = ((fm || vdec) && !sat) ? rt950_aprsVfoFreq(&state, &act) : 0;
+                freq_t sec = ((fm || vdec) && !sat) ? rt950_aprsVfoFreqRx(&state, &act) : 0;
                 rtx_cfg.decAprs = (vdec && (sec != 0) && (state.settings.aprs_fm_off == 0)) ? 1 : 0;
                 freq_t   y[2]  = { 0, 0 };
                 /* each watched VFO keeps its own tone squelch */
@@ -247,16 +262,18 @@ void *ui_threadFunc(void *arg)
                     /* the VFOs that are neither in use nor the APRS one
                      * (all the others when no VFO is on APRS); none with
                      * Channels -> DualW off, the APRS VFO still watched */
-                    uint8_t sel = (state.settings.vfo_sel <= 2) ? state.settings.vfo_sel : 0;
+                    /* (sel: the VFO the receiver is on -- the one of the
+                     * decoder while another VFO is in use, that one is then
+                     * watched as any other) */
+                    uint8_t sel = rt950_rxVfo(&state);
                     uint8_t n = 0;
                     for(uint8_t i = 0; i < 3; i++)
                     {
                         if((i == sel) || (i == (uint8_t) (a - 1))) continue;
                         if(two && (i == 2)) continue;
-                        uint8_t d = (uint8_t) ((i + 3 - sel) % 3);
                         /* its memory channel when it was left in MR, else its
                          * VFO frequency (state.h rt950_vfoCh) */
-                        const channel_t *c = rt950_vfoCh(&state, d);
+                        const channel_t *c = rt950_vfoChAbs(&state, i);
                         if(c->mode == OPMODE_FM)
                         {
                             yt[n] = c->fm.rxToneEn ? ctcss_tone[c->fm.rxTone] : 0;
@@ -265,7 +282,7 @@ void *ui_threadFunc(void *arg)
                         }
                     }
                 }
-                bool dual = radio_rt950Watch(sec, y[0], y[1], state.channel.rx_frequency,
+                bool dual = radio_rt950Watch(sec, y[0], y[1], eRx,
                                              yt, yd);
                 if((state.settings.aprs_fm_off == 0) && fm && (act || dual))
                     rtx_cfg.aprsListen = true;
@@ -277,9 +294,9 @@ void *ui_threadFunc(void *arg)
 #endif
 #else
             rtx_cfg.aprsListen  = (state.settings.aprs_fm_off == 0) &&
-                                  (state.channel.mode == OPMODE_FM) &&
-                                  (state.channel.rx_frequency >= 144000000) &&
-                                  (state.channel.rx_frequency <= 148000000);
+                                  (eMode == OPMODE_FM) &&
+                                  (eRx >= 144000000) &&
+                                  (eRx <= 148000000);
 #endif
             // On an APRS frequency the AT1846S RX gain is at least the
             // decoders' gain (with a lowered Gain RX the packets were lost in
@@ -293,7 +310,7 @@ void *ui_threadFunc(void *arg)
                 bool onAprs = false;
                 for(size_t k = 0; k < sizeof(aprsFreqs) / sizeof(aprsFreqs[0]); k++)
                 {
-                    freq_t f = state.channel.rx_frequency, a = aprsFreqs[k];
+                    freq_t f = eRx, a = aprsFreqs[k];
                     if(((f > a) ? f - a : a - f) <= 6000) onAprs = true;
                 }
 #ifdef PLATFORM_RD55
@@ -301,8 +318,8 @@ void *ui_threadFunc(void *arg)
 #endif
                 rtx_cfg.aprsFreq = rtx_cfg.aprsListen && onAprs;
             }
-            rtx_cfg.fmDiscri    = (state.channel.mode == OPMODE_FM) && state.channel.discri;
-            rtx_cfg.fmAm        = (state.channel.mode == OPMODE_FM) && state.channel.am;
+            rtx_cfg.fmDiscri    = (eMode == OPMODE_FM) && state.channel.discri;
+            rtx_cfg.fmAm        = (eMode == OPMODE_FM) && state.channel.am;
             rtx_cfg.amBoost     = am_boost(&state.settings);
             // APRS beacon timer: only where the transmitter sits on an APRS
             // frequency, a beacon asked by hand goes out on any FM frequency
@@ -319,11 +336,11 @@ void *ui_threadFunc(void *arg)
                 on = true;
 #endif
                 uint8_t bi = state.settings.aprs_beacon;
-                rtx_cfg.aprsBeacon = (on && (state.channel.mode == OPMODE_FM) &&
+                rtx_cfg.aprsBeacon = (on && (eMode == OPMODE_FM) &&
                                       (bi < APRS_BCN_N)) ? aprsBeaconMin[bi] : 0;
 #ifdef PLATFORM_RD55
                 // SmartBeaconing, car and on foot
-                if((state.channel.mode == OPMODE_FM) && (bi >= APRS_BCN_N) && (bi < APRS_BCN_COUNT))
+                if((eMode == OPMODE_FM) && (bi >= APRS_BCN_N) && (bi < APRS_BCN_COUNT))
                     rtx_cfg.aprsBeacon = (bi == APRS_BCN_N) ? APRS_BCN_SB_CAR : APRS_BCN_SB_FOOT;
 #endif
                 rtx_cfg.aprsLevel  = state.settings.aprs_lvl;
@@ -331,14 +348,14 @@ void *ui_threadFunc(void *arg)
             }
             // Audio spectrum of the VFO screen, squelch open or closed
             rtx_cfg.afSpectrum  = (state.settings.afspec_off == 0) &&
-                                  (state.channel.mode == OPMODE_FM);
+                                  (eMode == OPMODE_FM);
             // (a decoder kept on the VFO in use, RT-950: no spectrum, its 6 KB
             // are left to the decoders -- user, 19/12/2026)
 #ifdef PLATFORM_RT950
             // the HF screen: its waterfall is this spectrum (ui_hf.c)
             {
                 bool hf_isOpen(void);
-                if(hf_isOpen() && (state.channel.mode == OPMODE_FM))
+                if(hf_isOpen() && (eMode == OPMODE_FM))
                     rtx_cfg.afSpectrum = true;
             }
 #endif
@@ -349,8 +366,8 @@ void *ui_threadFunc(void *arg)
                  * gets the one of each of its two receivers, the frequency
                  * in use on one side of 300 MHz and, on the other side, the
                  * APRS VFO of the second receiver */
-                freq_t rx  = state.channel.rx_frequency;
-                freq_t sec = rt950_aprsVfoFreq(&state, NULL);
+                freq_t rx  = eRx;
+                freq_t sec = rt950_aprsVfoFreqRx(&state, NULL);
                 freq_t fv  = (rx < 300000000u) ? rx : (((sec != 0) && (sec < 300000000u)) ? sec : 145000000u);
                 freq_t fu  = (rx >= 300000000u) ? rx : ((sec >= 300000000u) ? sec : 435000000u);
                 rtx_cfg.rssiCalVhf = rt950_rssiCal(&state.settings, rt950_rssiBand(fv));
@@ -365,16 +382,16 @@ void *ui_threadFunc(void *arg)
             rtx_cfg.rxAudioGain = 15 - ((state.settings.audio_atten > 15) ? 15
                                          : state.settings.audio_atten);
             // tones only on FM: elsewhere the union holds other data
-            bool isFm = (state.channel.mode == OPMODE_FM);
+            bool isFm = (eMode == OPMODE_FM);
             rtx_cfg.rxToneEn    = isFm ? state.channel.fm.rxToneEn : 0;
             rtx_cfg.rxTone      = isFm ? ctcss_tone[state.channel.fm.rxTone] : 0;
             rtx_cfg.txToneEn    = isFm ? state.channel.fm.txToneEn : 0;
             rtx_cfg.txTone      = isFm ? ctcss_tone[state.channel.fm.txTone] : 0;
             // DCS only exists for FM channels (the union holds DMR data otherwise)
-            rtx_cfg.rxDcs       = (state.channel.mode == OPMODE_FM) ? state.channel.fm.rxDcs : 0;
-            rtx_cfg.txDcs       = (state.channel.mode == OPMODE_FM) ? state.channel.fm.txDcs : 0;
+            rtx_cfg.rxDcs       = (eMode == OPMODE_FM) ? state.channel.fm.rxDcs : 0;
+            rtx_cfg.txDcs       = (eMode == OPMODE_FM) ? state.channel.fm.txDcs : 0;
             rtx_cfg.toneEn      = state.tone_enabled;
-            rtx_cfg.tonePtt     = state.tone_key && (state.channel.mode == OPMODE_FM);
+            rtx_cfg.tonePtt     = state.tone_key && (eMode == OPMODE_FM);
             rtx_cfg.toneHz      = (uint16_t) (1750 + state.settings.tone_trim);
             rtx_cfg.dmrDst      = state.dmr_dst;
             rtx_cfg.dmrCc       = state.dmr_cc;
@@ -387,11 +404,11 @@ void *ui_threadFunc(void *arg)
             freq_t txf = state.channel.tx_frequency;
             bool   ham = ((txf >= 144000000) && (txf <= 146000000)) ||
                          ((txf >= 430000000) && (txf <= 440000000));
-            rtx_cfg.txDisable = state.channel.rx_only || state.txDisable ||
+            rtx_cfg.txDisable = state.channel.rx_only || state.txDisable || bgd ||
                                 (state.settings.tx_lock && !ham);
             // APRS beacon and calibration tone: sent from the menus too,
             // where state.txDisable switches the PTT off
-            rtx_cfg.aprsTxOk  = (state.channel.mode == OPMODE_FM) && !state.channel.rx_only &&
+            rtx_cfg.aprsTxOk  = (eMode == OPMODE_FM) && !state.channel.rx_only &&
                                 !(state.settings.tx_lock && !ham);
             // digipeater and KISS TNC: where the background APRS decoder runs
             rtx_cfg.aprsDigi  = (rtx_cfg.aprsListen && rtx_cfg.aprsTxOk)

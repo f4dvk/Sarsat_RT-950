@@ -604,6 +604,8 @@ static uint32_t rowSig(uint8_t i)
         h = fnv(h, panel.decCol, sizeof(panel.decCol));
         h = fnv(h, panel.decLine, sizeof(panel.decLine));
     }
+    if((panel.decBgRow == (int8_t) i) && (panel.decBg[0] != '\0'))
+        h = fnv(h, panel.decBg, sizeof(panel.decBg));
     if(i == panel.active)
         x |= 0x100u | ((panel.status == 2) ? 1u : 0u) | (panel.spectrum ? 2u : 0u)
            | ((uint32_t) panel.sql << 12) | (panel.stepHz << 16);
@@ -1095,6 +1097,8 @@ static void drawVfo(uint8_t i)
         m = panel.decName;
         y = (uint16_t) (y - VDEC_UP);
     }
+    else if((panel.decBgRow == (int8_t) i) && (panel.decBg[0] != '\0'))
+        m = panel.decBg;
     char sh[12] = "";
     if(v->txOffHz != 0)
     {
@@ -1103,7 +1107,8 @@ static void drawVfo(uint8_t i)
                  (unsigned long) (o / 1000000u), (unsigned long) ((o % 1000000u) / 1000u));
     }
     char mem[20];
-    if(v->mr) snprintf(mem, sizeof(mem), "M%u %s", (unsigned) v->chan, v->name);
+    if(v->sweep)   snprintf(mem, sizeof(mem), "scan en cours");
+    else if(v->mr) snprintf(mem, sizeof(mem), "M%u %s", (unsigned) v->chan, v->name);
     else      snprintf(mem, sizeof(mem), "VFO");
 
     if(act)
@@ -1164,7 +1169,7 @@ static void drawVfo(uint8_t i)
             /* still too long: the number of the channel is dropped, the name
              * matters more */
             const char *txt = mem;
-            if((v->mr != 0) && (v->name[0] != '\0') &&
+            if(!v->sweep && (v->mr != 0) && (v->name[0] != '\0') &&
                (textW(&UbuntuRegular9pt7b, mem) > (uint16_t) (lim - x)))
                 txt = v->name;
             drawText(x, (uint16_t) (y + 62), (uint16_t) (lim - x), 16, &UbuntuRegular9pt7b, 13,
@@ -1293,7 +1298,7 @@ static void line(int16_t x0, int16_t y0, int16_t x1, int16_t y1, uint16_t t, uin
  * degrees, longer on the four points, N in amber on top, and a needle from
  * the centre towards the bearing with an arrow head.
  */
-static void drawCompass(int16_t cx, int16_t cy, int16_t r, uint16_t brg)
+COLD static void drawCompass(int16_t cx, int16_t cy, int16_t r, uint16_t brg)
 {
     for(int32_t a = 0; a < 360; a += 3)
         dot((int16_t) (cx + (r * isin(a)) / 1024), (int16_t) (cy - (r * isin(a + 90)) / 1024), 1, C_LABEL);

@@ -37,6 +37,7 @@ typedef struct {
     bool    ism_scan;             // ISM mode: 433 MHz band scan running
     bool    monitor;              // Side key MONITOR: squelch held open
     bool    vfo_dec_on;           // RT-950: the decoder runs for the VFO in use (Display -> VfoDec), not for a decoder screen
+    bool    vfo_dec_bg;           // RT-950: the decoder runs for a VFO that is NOT the one in use (the receiver stays on it, the VFO in use is watched)
     bool    dec_mute;             // Decoders: speaker cut with the 1 key
     bool    dmr_test;             // DMR RX test screen: VFO received in DMR
     bool    chan_mem;             // the channel is a codeplug one (MEM screen last)
@@ -113,6 +114,34 @@ static inline const channel_t *rt950_vfoCh(const state_t *s, uint8_t d)
 /* Fills vfo_otherCh and vfo_thirdCh from the memory channels those VFOs were
  * left on (state.c): at power-on, and whenever those VFOs change. */
 void rt950_vfoChSync(void);
+
+/* the VFO the receiver is on: the one in use, or the one of the decoder
+ * kept on a VFO while another is in use (vfo_dec_bg) */
+static inline uint8_t rt950_rxVfo(const state_t *s)
+{
+    uint8_t sel = (s->settings.vfo_sel <= 2) ? s->settings.vfo_sel : 0;
+    uint8_t vd  = s->settings.vfo_dec;
+    if(!s->vfo_dec_bg || (vd < 1) || (vd > 14)) return sel;
+    return (vd <= 12) ? (uint8_t) ((vd - 1) / 6) : (uint8_t) (vd - 13);
+}
+/* channel of VFO i (0 A, 1 B, 2 C), whichever is in use */
+static inline const channel_t *rt950_vfoChAbs(const state_t *s, uint8_t i)
+{
+    uint8_t sel = (s->settings.vfo_sel <= 2) ? s->settings.vfo_sel : 0;
+    uint8_t d   = (uint8_t) ((i + 3 - sel) % 3);
+    return (d == 0) ? &s->channel : rt950_vfoCh(s, d);
+}
+/* the APRS VFO as the receiver sees it: 0 and *isActive when the receiver
+ * is on it */
+static inline freq_t rt950_aprsVfoFreqRx(const state_t *s, bool *isActive)
+{
+    if(isActive) *isActive = false;
+    uint8_t a = s->settings.aprs_vfo;
+    if((a < 1) || (a > 3)) return 0;
+    if((uint8_t) (a - 1) == rt950_rxVfo(s)) { if(isActive) *isActive = true; return 0; }
+    const channel_t *c = rt950_vfoChAbs(s, (uint8_t) (a - 1));
+    return (c->mode == OPMODE_FM) ? c->rx_frequency : 0;
+}
 
 static inline freq_t rt950_aprsVfoFreq(const state_t *s, bool *isActive)
 {

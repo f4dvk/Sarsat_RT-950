@@ -26,6 +26,9 @@ typedef struct
     uint8_t  aprs;          /* 1: the VFO chosen for APRS (second receiver) */
     char     pwr;           /* power: 'L', 'M', 'H'                       */
     char     name[12];      /* channel name, "" in VFO                    */
+    uint8_t  sweep;         /* the scan probes and the channel shown does
+                             * not move: "scan en cours" in place of its
+                             * name (user, 20/12/2026)                    */
     char     input[8];      /* frequency being typed ("433.9--"), else "" */
     uint8_t  heard;         /* the watch plays it (not the VFO in use)    */
     uint8_t  scan;          /* it scans the memory channels marked for it */
@@ -71,6 +74,9 @@ typedef struct
     uint16_t   decCount;    /* frames decoded                             */
     uint8_t    decCol[4];   /* colour hints (declog.h DL_*)               */
     char       decLine[4][26];
+    /* ... or kept on the VFO that is NOT in use: only its name there */
+    int8_t     decBgRow;    /* -1 none                                    */
+    char       decBg[8];
 }
 rt950Panel_t;
 
