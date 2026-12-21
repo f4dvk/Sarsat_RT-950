@@ -1945,9 +1945,29 @@ static void rt950Panel(void)
             p.popup = true;
         }
     }
+    /* the 1750 Hz key sends its tone: its sheet, full screen like the
+     * others (the small window of the RD-55 screen, enlarged, did not fill
+     * the panel and hid the two or three VFOs: user, 21/12/2026) */
+    if(main && tone)
+    {
+        rt950Pop_t *o = rt950_popBuf();
+        memset(o, 0, sizeof(*o));
+        o->dec  = 2;
+        o->left = 16;
+        snprintf(o->call, sizeof(o->call), "%d Hz", 1750 + (int) last_state.settings.tone_trim);
+        snprintf(o->kind, sizeof(o->kind), "TONE");
+        uint32_t f = last_state.channel.tx_frequency;
+        snprintf(o->line[0], sizeof(o->line[0]), "Tonalite en emission");
+        o->color[0] = 0xFD20;
+        snprintf(o->line[1], sizeof(o->line[0]), "VFO %c  %lu.%04lu MHz", 'A' + sel,
+                 (unsigned long) (f / 1000000u), (unsigned long) ((f % 1000000u) / 100u));
+        o->color[1] = 0xFFFF;
+        o->nlines = 2;
+        p.popup = true;
+    }
     /* the pop-up, when there is one, is drawn over (kind 3 of the driver):
      * no fallback to the RD-55 screen when it cannot be built */
-    p.native   = main && !tone;
+    p.native   = main;
     p.locked   = ui_state.input_locked;
     p.active   = sel;
     p.two      = (last_state.settings.vfo2 != 0) && (sel < 2);

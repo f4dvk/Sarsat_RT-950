@@ -139,7 +139,8 @@ typedef struct
     uint16_t color[RT950_POP_LINES];    /* RGB565                         */
     uint8_t  left;          /* time left, 0..16                           */
     uint8_t  dec;           /* a frame of a decoder, not a station: no
-                             * symbol, its name and its place in the list */
+                             * symbol, its name and its place in the list;
+                             * 2: the same without the key hint (1750 Hz)  */
 }
 rt950Pop_t;
 

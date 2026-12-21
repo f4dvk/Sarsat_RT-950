@@ -1463,7 +1463,9 @@ COLD static void drawPopup(bool full, const uint8_t *fb)
 
         fill(0, 296, PANEL_W, 1, C_LINE);
         /* (the longer "EXIT <> UP/DN" ran off the screen: user, 20/12/2026) */
-        if(pop.dec)
+        if(pop.dec == 2)
+            fill(154, 302, 86, 14, C_BG);       /* the tone sheet: no key acts on it */
+        else if(pop.dec)
         {
             const char *h = "EXIT <> U/D";
             uint16_t hw = textW(&UbuntuRegular6pt7b, h);
