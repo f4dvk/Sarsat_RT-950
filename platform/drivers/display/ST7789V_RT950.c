@@ -917,6 +917,9 @@ static long long dbmAt    = 0;
 static bool      dbmOn    = false;
 static uint8_t   dbmApc   = 0;              /* the drive when last drawn */
 
+/* the name of the row with the meter runs into the place of the level */
+static bool nameWide = false;
+
 static void drawDbm(void)
 {
     uint16_t y = (uint16_t) (rowYm() + 62);
@@ -928,7 +931,9 @@ static void drawDbm(void)
     dbmAt    = getTick();
     if(!dbmOn)
     {
-        fill(154, y, 82, 16, bg);
+        /* at rest the place is the name's when it needs it: the row was
+         * just drawn, wiping here cut the name (user photo, 22/12/2026) */
+        if(!nameWide) fill(154, y, 82, 16, bg);
         return;
     }
     if(panel.status == 2)
@@ -1018,6 +1023,44 @@ static void cutFrame(uint16_t y, uint16_t h, uint16_t c)
         fill((uint16_t) (k - i), (uint16_t) (y + i), 1, 1, c);
         fill((uint16_t) (w - 1 - i), (uint16_t) (y + h - k + i), 1, 1, c);
     }
+}
+
+/* The CTCSS / DCS of a VFO (user, 22/12/2026), out of the fast part of the
+ * flash, which is full. On the VFO in use, in VFO mode: small, after the
+ * shift; returns where "VFO" starts. */
+__attribute__((section(".coldtext"), noinline))
+static uint16_t vfoTone(const rt950Vfo_t *v, uint16_t x, uint16_t y, uint16_t lim, uint16_t bg)
+{
+    if((v->tone[0] == '\0') || (x >= lim)) return x;
+    uint16_t w = textW(&UbuntuRegular6pt7b, v->tone);
+    if((uint16_t) (x + w) > lim) w = (uint16_t) (lim - x);
+    drawText(x, y, w, 12, &UbuntuRegular6pt7b, 9, v->tone, C_AMBER, bg);
+    return (uint16_t) (x + w + 6);
+}
+
+/* ...on a memory channel in use: in the place of the step, "CT 88.5",
+ * "T 88.5", "R 88.5" or "DCS 023N" */
+__attribute__((section(".coldtext"), noinline))
+static uint16_t vfoToneLv(const rt950Vfo_t *v, uint16_t x, uint16_t y, uint16_t bg)
+{
+    char    lab[4];
+    uint8_t n = 0;
+    while((n < 2) && (v->tone[n] >= 'A') && (v->tone[n] <= 'Z')) { lab[n] = v->tone[n]; n++; }
+    lab[n] = '\0';
+    bool dcs = (lab[0] == 'D');
+    return labelValue(x, y, dcs ? "DCS" : lab, v->tone + n, C_AMBER, bg);
+}
+
+/* ...on the other VFOs: at the end of their line */
+__attribute__((section(".coldtext"), noinline))
+static void vfoToneCat(char *s, size_t n, const rt950Vfo_t *v)
+{
+    if(v->tone[0] == '\0') return;
+    size_t k = strlen(s);
+    while((k > 0) && (s[k - 1] == ' ')) k--;        /* no shift: its blanks go */
+    for(uint8_t i = 0; (i < 2) && (k + 1 < n); i++) s[k++] = ' ';
+    for(const char *t = v->tone; (*t != '\0') && (k + 1 < n); t++) s[k++] = *t;
+    s[k] = '\0';
 }
 
 static void drawVfo(uint8_t i)
@@ -1130,6 +1173,11 @@ static void drawVfo(uint8_t i)
             snprintf(sc, sizeof(sc), "%u/%u", (unsigned) v->scanAt, (unsigned) v->scanN);
             x = labelValue(x, (uint16_t) (y + 46), "SCAN", sc, C_AMBER, bg);
         }
+        /* on a memory channel the step means nothing either: its place is
+         * given to the CTCSS / DCS, so that the name below keeps its room
+         * (the name was cut, user 22/12/2026) */
+        else if(v->mr && (v->tone[0] != '\0'))
+            x = vfoToneLv(v, x, (uint16_t) (y + 46), bg);
         else
         x = labelValue(x, (uint16_t) (y + 46), "STEP", s, C_AMBER, bg);
         snprintf(s, sizeof(s), "%u", (unsigned) panel.sql);
@@ -1149,7 +1197,13 @@ static void drawVfo(uint8_t i)
          * user reads first.
          */
         x = 16;
-        uint16_t lim = 152;                 /* the level in dBm sits right of it */
+        /* the level in dBm sits right of 152, but only while the radio
+         * receives or transmits: at rest the name runs to the edge (user,
+         * 22/12/2026). A name that needs that room has the row drawn again
+         * when the level comes or goes (drawNative). */
+        bool     lvl = (i == meterRow()) && (panel.status != 0);
+        uint16_t lim = lvl ? 152 : 236;
+        if(i == meterRow()) nameWide = false;
         bool fm = (v->mode == 0);
         /* a decoder kept on the VFO: its name, then the channel -- the shift
          * left no room for the name (user, 20/12/2026), and nothing is
@@ -1164,11 +1218,14 @@ static void drawVfo(uint8_t i)
             drawText(x, (uint16_t) (y + 62), w, 16, &UbuntuRegular9pt7b, 13, s, C_TEXT, bg);
             x = (uint16_t) (x + w + 8);
         }
+        if(!vdec && !v->mr) x = vfoTone(v, x, (uint16_t) (y + 66), lim, bg);
         if(x < lim)
         {
             /* still too long: the number of the channel is dropped, the name
              * matters more */
             const char *txt = mem;
+            if((i == meterRow()) && ((uint16_t) (x + textW(&UbuntuRegular9pt7b, mem)) > 152))
+                nameWide = true;
             if(!v->sweep && (v->mr != 0) && (v->name[0] != '\0') &&
                (textW(&UbuntuRegular9pt7b, mem) > (uint16_t) (lim - x)))
                 txt = v->name;
@@ -1179,6 +1236,7 @@ static void drawVfo(uint8_t i)
     else
     {
         snprintf(s, sizeof(s), "%s  %s  %s", m, v->wide ? "25K" : "12.5K", sh);
+        vfoToneCat(s, sizeof(s), v);
         drawText(16, (uint16_t) (y + 46), 218, 16, &UbuntuRegular9pt7b, 13, s, C_DIM, bg);
         drawText(16, (uint16_t) (y + 62), 166, 16, &UbuntuRegular9pt7b, 13, mem, C_DIM, bg);
     }
@@ -2322,7 +2380,7 @@ static void drawFbBands(bool full)
 static bool splashOn = false;
 static char splName[12], splModel[12], splVer[24];
 
-void rt950_splashSet(const char *name, const char *model, const char *version)
+COLD void rt950_splashSet(const char *name, const char *model, const char *version)
 {
     snprintf(splName, sizeof(splName), "%s", name);
     snprintf(splModel, sizeof(splModel), "%s", model);
@@ -2330,7 +2388,7 @@ void rt950_splashSet(const char *name, const char *model, const char *version)
     splashOn = true;
 }
 
-void rt950_splashEnd(void)
+COLD void rt950_splashEnd(void)
 {
     splashOn = false;
 }
@@ -3213,7 +3271,7 @@ static void drawNative(bool full)
             /* twice a second at most, and for 2 dB or more: the reading
              * moves at every frame, drawing it each time slowed the screen */
             int16_t dd = (int16_t) (panel.rssi - shownDbm);
-            if((panel.status != 0) != dbmOn) drawDbm();
+            if((panel.status != 0) != dbmOn) { if(nameWide) drawVfo(i); else drawDbm(); }
             else if(panel.status == 2) { if(panel.txApc != dbmApc) drawDbm(); }
             else if(dbmOn && ((dd >= 2) || (dd <= -2)) && ((getTick() - dbmAt) >= 500)) drawDbm();
             if(panel.spectrum && (panel.status != 2)) drawSpectrum();
@@ -3226,7 +3284,7 @@ static void drawNative(bool full)
  * Display interface
  * --------------------------------------------------------------------- */
 
-void display_init()
+COLD void display_init()            /* once: out of the fast flash, which is full */
 {
     static const uint8_t initSeq[] =
     {
@@ -3292,7 +3350,7 @@ void display_init()
     rt950_log("RT950: display init");
 }
 
-void display_terminate()
+COLD void display_terminate()
 {
     display_setBacklightLevel(0);
     lcdSelect();

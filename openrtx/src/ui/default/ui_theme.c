@@ -48,7 +48,7 @@ color_t th_catColor(uint8_t cat)
 
 color_t th_modeColor(uint8_t kind)
 {
-    static const color_t modes[9] =
+    static const color_t modes[10] =
     {
         {255,  90,  40, 255},   /* SARSAT: red orange */
         {255,  64, 200, 255},   /* APRS: magenta      */
@@ -59,8 +59,9 @@ color_t th_modeColor(uint8_t kind)
         { 70, 140, 255, 255},   /* Marine: blue       */
         {255, 230,  60, 255},   /* ACARS: yellow      */
         {120, 255, 220, 255},   /* satellite telemetry: pale turquoise */
+        { 40, 255, 120, 255},   /* tone meter: the green of RxCTCS     */
     };
-    return modes[kind % 9];
+    return modes[kind % 10];
 }
 
 color_t th_heat(uint8_t k)

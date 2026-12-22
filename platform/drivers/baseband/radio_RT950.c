@@ -1497,7 +1497,8 @@ static bool decoderRawDiscri(void)
 {
     return (rxMode() == OPMODE_DECODER) &&
            ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
-            (config->decoder == DEC_MARINE) || (config->decoder == DEC_POCSAG));
+            (config->decoder == DEC_MARINE) || (config->decoder == DEC_POCSAG) ||
+            (config->decoder == DEC_TONE));
 }
 
 static bool amRx(void)
@@ -1629,7 +1630,7 @@ static void setBandwidth()
     if(rxMode() == OPMODE_DECODER)
         r2b = ((config->decoder == DEC_ISM) || (config->decoder == DEC_SONDE) ||
                (config->decoder == DEC_MARINE) || (config->decoder == DEC_SARSAT) ||
-               (config->decoder == DEC_POCSAG)) ? 0x0700 :
+               (config->decoder == DEC_POCSAG) || (config->decoder == DEC_TONE)) ? 0x0700 :
               (config->decoder == DEC_ACARS) ? 0x0300 : 0x0500;
     else if((rxMode() == OPMODE_FM) && (config->fmDiscri != 0))
         r2b = 0x0500;
@@ -1685,6 +1686,8 @@ static void setBandwidth()
         /* Raw tap: the setting moves Gain2 by 0.5 dB steps around the level
          * that suits (former setting 1 = Gain2 35, DAC gain 1 = step 4 here;
          * former 2 = step 8), the DAC gain stays at 1 (2026-12-06) */
+        /* the tone meter measures a level: its gain is fixed (step 4) */
+        if(config->decoder == DEC_TONE) g = 4;
         writeReg(0x48, (uint16_t) (0xB000u | ((31u + (g & 0x0Fu)) << 4) | 1u));
     }
     else
@@ -1710,6 +1713,19 @@ bool radio_checkRxDigitalSquelch()
     if(mode == 1) return (r & 0x0C00) == 0x0400;
     if((r & 0x0C00) != 0) return false;
     return (r >> 14) == ((mode == 2) ? 1 : 2);
+}
+
+/* The sub-audio counters of the chip in use, for the tone meter
+ * (dec_tone.c): 0x68 the CTCSS frequency (bit 15: none), 0x69 / 0x6A the
+ * 23-bit DCS word (0x69 bit 15: none) */
+__attribute__((section(".coldtext"), noinline))
+bool radio_rt950SubScan(uint16_t *ctc, uint16_t *dh, uint16_t *dl)
+{
+    if(!ready || (radioStatus != RX)) return false;
+    *ctc = bkRead(cur, 0x68);
+    *dh  = bkRead(cur, 0x69);
+    *dl  = bkRead(cur, 0x6A);
+    return true;
 }
 
 /*

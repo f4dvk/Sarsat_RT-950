@@ -359,6 +359,7 @@ enum v6Item
     V_SCAN,                                       /* RT-950: scan of the marked memory channels */
     V_DECBIP,                                     /* RT-950: beep on a frame of the decoder kept on a VFO */
     V_DECPOP,                                     /* RT-950: sheet of a frame of that decoder: off, 10 s, until EXIT */
+    V_M_TONE,                                     /* RT-950: sub-audio tone meter (dec_tone.c) */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -508,6 +509,7 @@ static const v6item_t catModes[]   =
     {"Marine", V_M_MARINE}, {"ACARS", V_M_ACARS}, {"Histo", V_HISTO},
 #ifdef PLATFORM_RT950
     {"HF", V_M_HF},         {"Satellites", V_M_SAT},
+    {"Tone", V_M_TONE},
 #endif
 };
 #ifdef PLATFORM_RD55
@@ -638,6 +640,7 @@ static color_t itemColor(uint8_t id)
         case V_M_ISM:    return th_modeColor(DEC_ISM);
         case V_M_MARINE: return th_modeColor(DEC_MARINE);
         case V_M_ACARS:  return th_modeColor(DEC_ACARS);
+        case V_M_TONE:   return th_modeColor(DEC_TONE);
         case V_M_HF:     return th_rgb(  0, 255, 255);
         case V_M_SAT:    return th_rgb( 90, 170, 255);
         case V_M_DMR:    return th_rgb(255, 150,  40);
@@ -775,6 +778,7 @@ static void itemIcon(uint8_t id, const uint32_t **a, const uint32_t **b)
         case V_M_ISM:    *a = icon_ism_a;      *b = icon_ism_b;      break;
         case V_M_MARINE: *a = icon_radio_a;    *b = icon_radio_b;    break;
         case V_M_ACARS:  *a = icon_acars_a;    *b = icon_acars_b;    break;
+        case V_M_TONE:   *a = icon_rxctcs_a;   *b = icon_rxctcs_b;   break;
         case V_M_HF:     *a = icon_afspec_a;   *b = icon_afspec_b;   break;
         case V_M_SAT:    *a = icon_satellites_a; *b = icon_satellites_b; break;
         case V_M_DMR:    *a = icon_mic_a;      *b = icon_mic_b;      break;
@@ -834,7 +838,7 @@ static bool isAction(uint8_t id)
         case V_CHSAVE: case V_CHDEL: case V_CHAPRS: case V_SSTVIMG: case V_SSTVVIEW: case V_SSTVRX:
         case V_M_SARSAT: case V_M_APRS: case V_M_POCSAG: case V_APRSRX: case V_M_MARINE: case V_M_ACARS:
         case V_M_SONDE: case V_M_SSTV: case V_M_ISM: case V_M_DMR: case V_HISTO: case V_M_HF:
-        case V_M_SAT:
+        case V_M_SAT: case V_M_TONE:
             return true;
         default:
             return false;
@@ -1870,6 +1874,7 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
         case V_M_ISM:    snprintf(buf, len, "433.920"); break;
         case V_M_MARINE: snprintf(buf, len, "AIS DSC"); break;
         case V_M_ACARS:  snprintf(buf, len, "131.725"); break;
+        case V_M_TONE:   snprintf(buf, len, "CTCSS DCS"); break;
         case V_M_HF:     snprintf(buf, len, "SI4732"); break;
         case V_M_SAT:    snprintf(buf, len, "Doppler"); break;
         case V_M_DMR:    snprintf(buf, len, "VFO"); break;
@@ -2138,6 +2143,7 @@ static void itemAction(ui_state_t *ui, uint8_t id, bool *sync_rtx)
         case V_M_ISM:    _ui_openMode(DEC_ISM,    sync_rtx); break;
         case V_M_MARINE: _ui_openMode(DEC_MARINE, sync_rtx); break;
         case V_M_ACARS:  _ui_openMode(DEC_ACARS,  sync_rtx); break;
+        case V_M_TONE:   _ui_openMode(DEC_TONE,   sync_rtx); break;
 #ifdef PLATFORM_RT950
         case V_M_HF:
             /* a decoder mode in use is left first: the VFO receives FM, the

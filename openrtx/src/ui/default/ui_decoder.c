@@ -131,6 +131,7 @@ static const modeDef_t modeDefs[DEC_COUNT] =
     [DEC_MARINE] = {"MARINE",  "AIS  DSC  ATIS",    MHZ(156.0), MHZ(162.1), MHZ(161.975)},
     [DEC_ACARS]  = {"ACARS",   "air datalink",      MHZ(129.0), MHZ(137.0), MHZ(131.725)},
     [DEC_SATTLM] = {"TLM SAT", "AX.25 9k6 4k8 1k2", MHZ(135.0), MHZ(470.0), MHZ(437.000)},
+    [DEC_TONE]   = {"TONE",    "CTCSS DCS mesure",  0,        0,        0},
 };
 
 const modeDef_t *_ui_modeDef(uint8_t kind)
@@ -272,11 +273,11 @@ void _ui_drawLauncher(ui_state_t *ui)
     static const uint32_t *const ia[DEC_COUNT] = { icon_sarsat_a, icon_aprs_a, icon_pocsag_a,
                                                    icon_sonde_a, icon_sstv_a, icon_ism_a,
                                                    icon_radio_a, icon_acars_a,
-                                                   icon_sattlm_a };
+                                                   icon_sattlm_a, icon_rxctcs_a };
     static const uint32_t *const ib[DEC_COUNT] = { icon_sarsat_b, icon_aprs_b, icon_pocsag_b,
                                                    icon_sonde_b, icon_sstv_b, icon_ism_b,
                                                    icon_radio_b, icon_acars_b,
-                                                   icon_sattlm_b };
+                                                   icon_sattlm_b, icon_rxctcs_b };
     gfx_clearScreen();
     bool onHist = (ui->dec_cursor >= DEC_COUNT);
     th_setColor(onHist ? th_rgb(120, 180, 255) : th_modeColor(ui->dec_cursor));

@@ -15,6 +15,7 @@ extern const decoder_t dec_ism;
 extern const decoder_t dec_marine;
 extern const decoder_t dec_acars;
 extern const decoder_t dec_sattlm;
+extern const decoder_t dec_tone;
 #ifdef PLATFORM_RT950
 extern const decoder_t dec_ft8;
 extern const decoder_t dec_cw;
@@ -36,6 +37,7 @@ const decoder_t *decoder_get(uint8_t kind)
         case DEC_MARINE: return &dec_marine;
         case DEC_ACARS:  return &dec_acars;
         case DEC_SATTLM: return &dec_sattlm;
+        case DEC_TONE:   return &dec_tone;
 #ifdef PLATFORM_RT950
         case DEC_FT8:    return &dec_ft8;
         case DEC_CW:     return &dec_cw;

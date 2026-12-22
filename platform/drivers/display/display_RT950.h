@@ -33,6 +33,10 @@ typedef struct
     uint8_t  heard;         /* the watch plays it (not the VFO in use)    */
     uint8_t  scan;          /* it scans the memory channels marked for it */
     uint8_t  scanAt, scanN; /* ...the channel it is on, from 1, of how many */
+    char     tone[8];       /* last, the offsets of the others kept (fast
+                             * flash full); sub-audio tone: "CT88.5" both ways, "T88.5"
+                             * sent only, "R88.5" expected only, "D023N"
+                             * DCS, "" none                               */
 }
 rt950Vfo_t;
 

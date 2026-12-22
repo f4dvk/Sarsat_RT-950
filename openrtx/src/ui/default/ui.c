@@ -1480,6 +1480,26 @@ void ui_drawSplashScreen()
 #ifdef PLATFORM_RT950
 #include "drivers/display/display_RT950.h"
 
+/* its CTCSS with the frequency, or its DCS (user, 22/12/2026); plain FM
+ * only, elsewhere the union holds other data. Out of the fast part of the
+ * flash, which is full. */
+__attribute__((section(".coldtext"), noinline))
+static void rt950VfoTone(rt950Vfo_t *v, const channel_t *ch)
+{
+    if((ch->mode != OPMODE_FM) || ch->am || ch->discri) return;
+    const fmInfo_t *fm = &ch->fm;
+    if(fm->txDcs || fm->rxDcs)
+        dcs_selName(fm->txDcs ? fm->txDcs : fm->rxDcs, v->tone, sizeof(v->tone));
+    else if(fm->txToneEn || fm->rxToneEn)
+    {
+        uint8_t  k  = fm->txToneEn ? fm->txTone : fm->rxTone;
+        unsigned tn = ctcss_tone[(k < CTCSS_FREQ_NUM) ? k : 0];
+        snprintf(v->tone, sizeof(v->tone), "%s%u.%u",
+                 (fm->txToneEn && fm->rxToneEn) ? "CT" : (fm->txToneEn ? "T" : "R"),
+                 tn / 10u, tn % 10u);
+    }
+}
+
 /* one VFO of the RT-950 main screen, from its channel */
 static void rt950Vfo(rt950Vfo_t *v, const channel_t *ch, bool mr, uint16_t chan)
 {
@@ -1493,6 +1513,7 @@ static void rt950Vfo(rt950Vfo_t *v, const channel_t *ch, bool mr, uint16_t chan)
     v->wide = (ch->bandwidth == BW_25) ? 1 : 0;
     v->aprs = 0;
     v->pwr  = (ch->power >= 4000) ? 'H' : ((ch->power >= 2000) ? 'M' : 'L');
+    rt950VfoTone(v, ch);
     v->mr = mr ? 1 : 0;
     if(mr)
     {

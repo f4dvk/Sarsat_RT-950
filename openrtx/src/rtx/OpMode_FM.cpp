@@ -1383,7 +1383,15 @@ void OpMode_FM::endAprsTx(rtxStatus_t *const status, uint8_t result)
  *  - carrier gone (RF squelch closed) and no flag: closed after
  *    TONE_TAIL_MS, so the end of a transmission stays short.
  */
+#ifdef PLATFORM_RT950
+/* The detector of the BK4829 has its own "found" / "lost" thresholds
+ * (register 0x52) and is steady: three polls on top of it only added 60 ms
+ * and more of silence, and on a weak signal the audio could stay shut with
+ * the carrier seen (green LED, user 22/12/2026). The first hit opens. */
+static const uint8_t   TONE_OPEN_POLLS = 1;
+#else
 static const uint8_t   TONE_OPEN_POLLS = 3;
+#endif
 static const long long TONE_HOLD_MS    = 700;
 static const long long TONE_TAIL_MS    = 120;
 
