@@ -1897,6 +1897,15 @@ static const uint16_t txSetup[][2] =
  */
 static bool bkTone = false;
 
+/* a tone level of the factory calibration (0xF210 block: 0xF211 CTCSS,
+ * 0xF212 DCS, as V0.30 0x0800AE8C uses them), def when blank */
+TX_COLD static uint8_t calLevel(uint32_t a, uint8_t def)
+{
+    uint8_t v = 0xFF;
+    if((rd55_flashRead(a, &v, 1) != 0) || (v == 0xFF)) return def;
+    return (uint8_t) (v & 0x7F);
+}
+
 /* transmit link again, with or without the microphone (RM-08 V0.15
  * 0x0801F96C: 0x30 = 0, 50 us, then the new value) */
 TX_COLD static void txLink(void)
@@ -2072,7 +2081,7 @@ static void txSource(void)
     {
         writeReg(0x70, 0x0000);
         writeReg(0x71, 0x0000);
-        writeReg(0x40, (config->bandwidth == BW_12_5) ? 0x3285 : 0x350A);  /* voice deviation */
+        writeReg(0x40, 0x350A);             /* voice deviation, both widths */
         bkTone = false;
         if(radioStatus == TX) txLink();
     }
@@ -2163,10 +2172,14 @@ void radio_enableTx()
     for(size_t i = 0; i < sizeof(txSetup) / sizeof(txSetup[0]); i++)
         writeReg((uint8_t) txSetup[i][0], txSetup[i][1]);
 
-    /* IF filter and deviation: the captured value in 25 kHz, half in 12.5 */
+    /* IF filter and deviation, as the stock V0.30 (0x0801F7C6 sets 0x43 =
+     * 0x4008 narrow / 0x3028 wide, 0x080203A8 sets 0x40 bits 11:0 = 0x50A in
+     * both): the 12.5 kHz mode of the chip (0x43 bits 5:4) already halves
+     * the deviation -- halving 0x40 as well left a quarter, and the CTCSS
+     * close to nothing in narrow (user measure, 2026-12-22) */
     bool narrow = (config->bandwidth == BW_12_5);
-    writeReg(0x43, narrow ? 0x3048 : 0x3028);
-    writeReg(0x40, narrow ? 0x3285 : 0x350A);
+    writeReg(0x43, narrow ? 0x4008 : 0x3028);
+    writeReg(0x40, 0x350A);
 
     /* CTCSS / DCS, as nicAI950 configure_tone() */
     if(dcs_selValid(config->txDcs))
@@ -2180,13 +2193,13 @@ void radio_enableTx()
          * V0.27 (0x0800D3D4: 0xA000, 0x8000 for type 3 only) and the RM-08
          * V0.15; the opposite (nicAI950) went out inverted (user test 14/12:
          * RT-950 "N" only heard as "I" by the RM-08). */
-        writeReg(0x51, (uint16_t) (0x8046 | (inv ? 0 : 0x2000)));
+        writeReg(0x51, (uint16_t) (0x8000 | calLevel(0xF212u, 0x46) | (inv ? 0 : 0x2000)));
     }
     else if((config->txToneEn != 0) && (config->txTone != 0))
     {
         uint32_t word = ((uint32_t) config->txTone * 2064888u + 500000u) / 1000000u;
         writeReg(0x07, (uint16_t) (word & 0x1FFF));
-        writeReg(0x51, 0x9046);
+        writeReg(0x51, (uint16_t) (0x9000 | calLevel(0xF211u, 0x46)));
     }
     else writeReg(0x51, 0x0000);
 
