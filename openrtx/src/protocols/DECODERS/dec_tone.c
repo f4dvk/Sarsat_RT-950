@@ -11,7 +11,7 @@
  * here, on the raw discriminator audio of the MCU input, by a correlation
  * at the frequency read, over half a second. That input sits behind the
  * high-pass of the board (two first-order stages near 365 Hz, measured
- * 2026-12-06, see dec_pocsag.c): -30 dB at 67 Hz, -7 dB at 250 Hz, undone
+ * 2026-12-06, see dec_pocsag.c), set here from readings of a generator, undone
  * by its formula. Integer arithmetic only (no FPU library here), and the
  * file is left to the slow part of the flash: the samples are summed four
  * by four first.
@@ -27,7 +27,15 @@
 #define TONE_DECIM  4u
 #define TONE_FS     (TONE_RATE / TONE_DECIM)        /* 2000 Hz               */
 #define TONE_WIN    (TONE_FS / 2u)                  /* half a second         */
-#define HP_POLE_C   36500ll                         /* 365 Hz, 0.01 Hz units */
+/* The low cut seen by this meter, from three readings of the user with a
+ * generator at 500 Hz of tone deviation (23/12/2026, levels 5.5 / 24.3 /
+ * 84.6 counts at 67.0 / 123.0 / 254.1 Hz): the two first-order stages of
+ * the board, set at 400 Hz, and one more stage at 70 Hz. Within 5 % on the
+ * three. */
+#define HP_POLE_C   40000ll                         /* 400 Hz, 0.01 Hz units */
+#define HP_POLE_1   7000ll                          /* 70 Hz                 */
+#define TONE_BLK    500u                            /* 250 ms, Hann: see window() */
+#define TONE_SCALE  64ull                           /* level: 1/64 of a count */
 
 /*
  * Deviation in Hz = level x TONE_K_NUM / TONE_K_DEN, the level being the
@@ -35,8 +43,9 @@
  * a generator of known tone deviation; 0: not calibrated, the level is
  * shown as it is.
  */
-#define TONE_K_NUM  0ll
-#define TONE_K_DEN  1ll
+/* those readings: 500 Hz = 307 counts (x 64) once the low cut is undone */
+#define TONE_K_NUM  2545ll
+#define TONE_K_DEN  100000ll
 /* what a repeater takes: about 10 to 20 % of the channel deviation */
 #define TONE_DEV_LO 350
 #define TONE_DEV_HI 1000
@@ -66,6 +75,10 @@ static int32_t  dAcc;               /* the four samples being summed        */
 static uint8_t  dN;
 static uint32_t ph, step;           /* reference of the correlation         */
 static int64_t  accI, accQ;
+static uint64_t pw;                 /* power of the blocks of this window   */
+static uint16_t bN;
+static uint8_t  pwN;
+static uint32_t rawNow;             /* level of this window, low cut NOT undone */
 static uint16_t wN;
 static uint32_t fWin;               /* frequency of this window, 0.01 Hz    */
 
@@ -134,6 +147,7 @@ static void say(uint8_t type, uint8_t idx, uint32_t fc, uint32_t lev, bool push)
             declog_add(&e, ok ? DL_METEO : DL_WARN, "exc %lu.%02lu kHz  %s",
                        (unsigned long) (dev / 1000u), (unsigned long) ((dev % 1000u) / 10u),
                        ok ? "OK" : ((dev < TONE_DEV_LO) ? "KO faible" : "KO fort"));
+            declog_add(&e, DL_DIM, "niveau brut %lu", (unsigned long) rawNow);
             snprintf(s, sizeof(s), "%u.%u lu %lu.%02lu e%lu.%02lu", tn / 10u, tn % 10u,
                      (unsigned long) (fc / 100u), (unsigned long) (fc % 100u),
                      (unsigned long) (dev / 1000u), (unsigned long) ((dev % 1000u) / 10u));
@@ -156,12 +170,23 @@ static void window(void)
     uint32_t amp = 0;
     if(fWin != 0)
     {
-        int64_t i = accI >> 14, q = accQ >> 14;
-        amp = (uint32_t) ((2ull * isqrt64((uint64_t) (i * i) + (uint64_t) (q * q))) / TONE_WIN);
+        /* two blocks of 250 ms under a Hann window, added in power. The
+         * frequency read by the chip may be 1 Hz off, which a plain
+         * correlation over the half second does not stand (254.1 Hz read 7
+         * times too low, user 23/12/2026); plain blocks of 100 ms let in
+         * what is beside the tone (67 Hz read 19 times too high, same day:
+         * the 50 Hz of the mains, likely). The window: 3 % lost at 1 Hz,
+         * 40 dB down at 17 Hz. Its gain of 1/2 is in the 4 below. */
+        uint64_t m = (pwN != 0) ? (pw / pwN) : 0;
+        amp = (uint32_t) ((4ull * TONE_SCALE * isqrt64(m)) / TONE_BLK);
+        rawNow = amp;
         int64_t f2 = (int64_t) fWin * fWin;
         amp = (uint32_t) (((int64_t) amp * (f2 + HP_POLE_C * HP_POLE_C)) / f2);
+        amp = (uint32_t) (((uint64_t) amp * isqrt64((uint64_t) (f2 + HP_POLE_1 * HP_POLE_1))) / fWin);
     }
+    else rawNow = 0;
     accI = accQ = 0;
+    pw = 0; pwN = 0; bN = 0;
 
     uint16_t r68 = 0x8000, r69 = 0x8000, r6a = 0;
     uint8_t  type = 0, idx = 0;
@@ -240,6 +265,7 @@ static bool start(uint32_t rate)
     (void) rate;
     memset(&dc, 0, sizeof(dc));
     dAcc = 0; dN = 0; ph = 0; step = 0; accI = accQ = 0; wN = 0; fWin = 0;
+    pw = 0; pwN = 0; bN = 0; rawNow = 0;
     curType = curIdx = curRun = 0;
     lostRun = 2;
     pushed  = false;
@@ -260,9 +286,24 @@ static void feed(const int16_t *adc, size_t n)
         if(step != 0)
         {
             uint8_t k = (uint8_t) (ph >> 26);
-            accI += (int64_t) s * sinT[(k + 16u) & 63u];
-            accQ += (int64_t) s * sinT[k];
+            /* Hann, 0..32768: 16384 - cos, the table read between its points */
+            uint32_t wp = ((uint32_t) bN << 16) / TONE_BLK * 64u;       /* 16.16 turns x 64 */
+            uint8_t  wi = (uint8_t) ((wp >> 16) & 63u);
+            int32_t  wf = (int32_t) (wp & 0xFFFFu);
+            int32_t  c0 = sinT[(wi + 16u) & 63u], c1 = sinT[(wi + 17u) & 63u];
+            int32_t  w  = 16384 - (c0 + (((c1 - c0) * wf) >> 16));
+            int64_t  sw = (int64_t) s * w;
+            accI += (sw * sinT[(k + 16u) & 63u]) >> 15;
+            accQ += (sw * sinT[k]) >> 15;
             ph   += step;
+            if(++bN >= TONE_BLK)
+            {
+                int64_t bi = accI >> 14, bq = accQ >> 14;
+                pw += (uint64_t) (bi * bi) + (uint64_t) (bq * bq);
+                pwN++;
+                accI = accQ = 0;
+                bN = 0;
+            }
         }
         if(++wN >= TONE_WIN)
         {

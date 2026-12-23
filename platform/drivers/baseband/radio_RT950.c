@@ -392,6 +392,13 @@ static void setSubAudio(uint16_t tone, uint8_t dcs)
     setSubAudioOn(cur, tone, dcs, &subMode);
 }
 
+/* The tone meter (dec_tone.c) reads the sub-audio counter with no tone set:
+ * the sub-audio filter of the chip follows the CTC1 word of register 0x07
+ * (REG_51 bit 8 at 0: automatic bandwidth), left by the last tone squelch --
+ * a 254.1 Hz tone was not read at all while 67 and 123 Hz were (user,
+ * 23/12/2026). The word of 260 Hz: the filter at its widest. */
+static void toneMeterSub(void) __attribute__((section(".coldtext"), noinline));
+
 /* a frequency the watch can take: not on the HF path (the relay), on a
  * chip that answered */
 static bool wOk(freq_t f)
@@ -1718,6 +1725,18 @@ bool radio_checkRxDigitalSquelch()
 /* The sub-audio counters of the chip in use, for the tone meter
  * (dec_tone.c): 0x68 the CTCSS frequency (bit 15: none), 0x69 / 0x6A the
  * 23-bit DCS word (0x69 bit 15: none) */
+static void toneMeterSub(void)
+{
+    if((opMode == OPMODE_DECODER) && (config->decoder == DEC_TONE))
+    {
+        /* as the tone scanner of the UV-K5 firmwares (BK4819_SetScanFrequency):
+         * REG_51 = 0x0300, the automatic CTCSS and DCS bandwidths OFF -- the
+         * CTC1 word alone did not let 254.1 Hz through (user, 23/12/2026) */
+        writeReg(0x07, 0x14F9);
+        writeReg(0x51, 0x0300);
+    }
+}
+
 __attribute__((section(".coldtext"), noinline))
 bool radio_rt950SubScan(uint16_t *ctc, uint16_t *dh, uint16_t *dl)
 {
@@ -1809,7 +1828,10 @@ static void startRx(freq_t freq)
     if(opMode == OPMODE_FM)
         setSubAudio((config->rxToneEn != 0) ? config->rxTone : 0, config->rxDcs);
     else
+    {
         setSubAudio(0, 0);
+        toneMeterSub();
+    }
     writeReg(0x52, 0x0292);
     writeReg(0x37, 0x9F1F);
     writeReg(0x30, 0x0000);
