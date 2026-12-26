@@ -1878,13 +1878,37 @@ uint8_t radio_rt950TxApc(void)
     return txApcNow;
 }
 
+/* 26-30 MHz (user, 24/12/2026): the HF output of the board, chip B through
+ * the antenna relay, selected by PE14 alone -- stock V0.30, its path
+ * function 0x0801E7E4, band 4 in transmission: PE7 and PB1 low, PE14 high */
+#define LOWTX_LO 26000000u
+#define LOWTX_HI 30000000u
+
 /* APC value for the frequency and the level (0 low, 1 medium, 2 high); 0
  * when the calibration cannot be read: no power then */
-static uint8_t txApc(freq_t freq, uint8_t level)
+__attribute__((section(".coldtext"), noinline)) static uint8_t txApc(freq_t freq, uint8_t level)
 {
     uint32_t mhz   = freq / 1000000u;
     uint32_t group = (level >= 2) ? 0 : ((level == 1) ? 1 : 2);
     uint32_t blk, idx;
+    if(freq < LOWTX_HI + 1u)
+    {
+        /* 18-64 MHz: rows of their own, 0xF190 high, 0xF1A0 medium, 0xF1B0
+         * low, an entry every 5 MHz from 15 MHz (the stock lookup, as read
+         * by the Ferrite project; the same place as on the other radio of
+         * the family). Medium and low never above the row over them. */
+        uint32_t i5 = (mhz >= 15) ? (mhz - 15) / 5 : 0;
+        if(i5 > 11) i5 = 11;
+        uint8_t top = 0xFF, v = 0;
+        for(uint32_t g = 0; g <= group; g++)
+        {
+            if(rd55_flashRead(0xF190u + g * 16u + i5, &v, 1) != 0) return 0;
+            if((v == 0xFF) || (v == 0)) return 0;       /* blank: no power */
+            if(v > top) v = top;
+            top = v;
+        }
+        return v;
+    }
     if(freq < VHF_TOP) { blk = 1; idx = (mhz >= 130) ? (mhz - 130) / 3 : 0; if(idx > 15) idx = 15; }
     else               { blk = 0; idx = (mhz >= 400) ? (mhz - 400) / 10 : 0; if(idx > 12) idx = 12; }
 
@@ -1895,11 +1919,12 @@ static uint8_t txApc(freq_t freq, uint8_t level)
 }
 
 /* the same with the trim of Service -> PwrL / PwrM / PwrH (2 counts a step) */
-static uint8_t txApcTrim(freq_t freq, uint8_t level)
+__attribute__((section(".coldtext"), noinline)) static uint8_t txApcTrim(freq_t freq, uint8_t level)
 {
     int32_t apc = txApc(freq, level);
     if(apc == 0) return 0;
-    apc += 2 * config->pwrTrim[((freq < 300000000) ? 0 : 3) + level];
+    /* (26-30 MHz: the calibration as it is, the trims are those of VHF and UHF) */
+    if(freq > LOWTX_HI) apc += 2 * config->pwrTrim[((freq < 300000000) ? 0 : 3) + level];
     if(apc < 0)    apc = 0;
     if(apc > 0xFF) apc = 0xFF;
     return (uint8_t) apc;
@@ -2022,11 +2047,41 @@ TX_COLD static bool beepStep(long long now)
     return (rq != 0);
 }
 
+/* BENCH, NOT FOR A RELEASE (user, 24/12/2026): how fast the power control
+ * (DAC2 -> PA) follows -- can a voice envelope (AM) go through it? Every
+ * transmission: the carrier at 60 % of its APC value, modulated +-30 % by
+ * a tone, 2 s each: none, 100, 300, 1000, 3000 Hz, and again. TMR5 at
+ * 12 kHz writes the DAC. No APRS frame meanwhile. */
+/* #define RT950_AMBENCH */
+#ifdef RT950_AMBENCH
+static int8_t   abSin[64] = { 0, 12, 25, 37, 49, 60, 71, 81, 90, 98, 106, 112, 117, 122, 125, 126, 127, 126, 125, 122, 117, 112, 106, 98, 90, 81, 71, 60, 49, 37, 25, 12, 0, -12, -25, -37, -49, -60, -71, -81, -90, -98, -106, -112, -117, -122, -125, -126, -127, -126, -125, -122, -117, -112, -106, -98, -90, -81, -71, -60, -49, -37, -25, -12 };
+static volatile bool abOn = false;
+static uint32_t abPh = 0, abStep = 0, abN = 0;
+static uint8_t  abApc = 0, abSeg = 0;
+static const uint16_t abHz[5] = { 0, 100, 300, 1000, 3000 };
+#endif
+
 void TIM5_IRQHandler(void) __asm__("_Z15TIM5_IRQHandlerv");
 
 void __attribute__((used)) TIM5_IRQHandler(void)
 {
     TIM5->SR = 0;
+#ifdef RT950_AMBENCH
+    if(abOn)
+    {
+        if(++abN >= 24000u)
+        {
+            abN    = 0;
+            abSeg  = (uint8_t) ((abSeg + 1u) % 5u);
+            abStep = (uint32_t) (((uint64_t) abHz[abSeg] << 32) / 12000u);
+            abPh   = 0;
+        }
+        int32_t m = (abStep != 0) ? abSin[abPh >> 26] : 0;
+        abPh += abStep;
+        DAC->DHR8R2 = (uint32_t) ((abApc * (154 + ((77 * m) >> 7))) >> 8);
+        return;
+    }
+#endif
     afsk_tx_t *t = afskTx;
     if(t == NULL) return;
     int tone = afsk_nextTone(t);
@@ -2057,6 +2112,9 @@ TX_COLD void radio_rt950BkTone(uint16_t hz)
 TX_COLD bool radio_rt950AfskStart(afsk_tx_t *t)
 {
     if(!ready || (radioStatus != TX) || !bkTone) return false;
+#ifdef RT950_AMBENCH
+    if(abOn) return false;
+#endif
     afskDone = false;
     afskCur  = 0;                           /* txSource left the mark on */
     RCC->APB1ENR |= RCC_APB1ENR_TIM5EN;
@@ -2177,8 +2235,9 @@ void radio_enableTx()
 
     /* the two bands of the power amplifier; the HF segment is left out */
     freq_t freq = config->txFrequency;
+    bool low = (freq >= LOWTX_LO) && (freq <= LOWTX_HI);
     if(!(((freq >= 136000000) && (freq <= 174000000)) ||
-         ((freq >= 400000000) && (freq <= 520000000)))) return;
+         ((freq >= 400000000) && (freq <= 520000000)) || low)) return;
     forceSel = 0;                           /* bench forcing never in TX */
     uint8_t chip = chipFor(freq);
     if(!chipOk[chip]) return;
@@ -2201,11 +2260,12 @@ void radio_enableTx()
     gpio_clearPin(AUDIO_AMP_PWR);
     gpio_setPin(AUDIO_MUTE);
     pathsOff();
-    setRelay(false);
+    setRelay(low);                          /* the HF path of the antenna */
 
     cur = chip;
-    if(freq < VHF_TOP) gpio_setPin(RF_VHF_TX);
-    else               gpio_setPin(RF_UHF_TX);
+    if(low)                 gpio_setPin(RF_HF_TX);
+    else if(freq < VHF_TOP) gpio_setPin(RF_VHF_TX);
+    else                    gpio_setPin(RF_UHF_TX);
 
     for(size_t i = 0; i < sizeof(txSetup) / sizeof(txSetup[0]); i++)
         writeReg((uint8_t) txSetup[i][0], txSetup[i][1]);
@@ -2259,6 +2319,25 @@ void radio_enableTx()
     #endif
 
     radioStatus = TX;
+#ifdef RT950_AMBENCH
+    if(!bkTone && (apc != 0))
+    {
+        abApc = (uint8_t) apc; abSeg = 0; abN = 0; abStep = 0; abPh = 0;
+        RCC->APB1ENR |= RCC_APB1ENR_TIM5EN;
+        TIM5->CR1  = 0;
+        TIM5->PSC  = (uint16_t) (SystemCoreClock / 1200000u - 1u);  /* 1.2 MHz */
+        TIM5->ARR  = 99u;                                           /* 12 kHz  */
+        TIM5->CNT  = 0;
+        TIM5->EGR  = 1;
+        TIM5->SR   = 0;
+        abOn       = true;
+        TIM5->DIER = 1;
+        NVIC_SetPriority(TIM5_IRQn, 3);
+        NVIC_ClearPendingIRQ(TIM5_IRQn);
+        NVIC_EnableIRQ(TIM5_IRQn);
+        TIM5->CR1  = 1;
+    }
+#endif
     #endif
 }
 
@@ -2267,6 +2346,9 @@ void radio_disableRtx()
     if(ready) amFixReset();
     DAC->DHR12R2 = 0;                       /* PA power: none, first */
     txApcNow     = 0;
+#ifdef RT950_AMBENCH
+    abOn = false;
+#endif
     radio_rt950AfskStop();                  /* Tone1 AFSK: no more bits */
     gpio_setPin(AUDIO_MIC_SEL);
     gpio_clearPin(AUDIO_DAC_SEL);
@@ -2321,30 +2403,34 @@ void radio_updateConfiguration()
 }
 
 /*
- * Level over the UHF band: the front end has not the same gain everywhere.
- * Measured by the user with a generator at -110 dBm (2026-12-11): read
- * -110 dBm at 434.2 MHz, -106 dBm at 401 MHz. dB (tenths) added to the
- * reading, linear between the points, the end values beyond; the DbmCal of
- * the band (Service) still applies on top. VHF and HF: not measured.
+ * Level over the bands: the front end has not the same gain everywhere.
+ * Measured by the user with a generator at -110 dBm: the DbmCal that was
+ * needed to read -110 (2026-12-26: 27 MHz -13, 50 MHz -5, 125 MHz FM -7,
+ * 135 MHz -14, 145.5 MHz -20, 155 MHz -22, 350 MHz -11, 434 MHz -6; 2026-12-11: 401 MHz reads 4 dB over 434.2 MHz). dB
+ * (tenths) added to the reading, linear between the points of a table, the
+ * end values beyond; one table by chip, the DbmCal of the band (Service)
+ * still applies on top.
  */
-static const struct { uint16_t mhz10; int16_t db10; } rssiUhf[] =
-{
-    {4010, -40}, {4342,   0},
-};
+typedef struct { uint16_t mhz10; int16_t db10; } rssiPt_t;
+static const rssiPt_t rssiHf[]  = { { 270, -130}, { 500,  -50} };
+static const rssiPt_t rssiVhf[] = { {1250,  -70}, {1350, -140}, {1455, -200}, {1550, -220} };
+static const rssiPt_t rssiUhf[] = { {3500, -110}, {4010, -100}, {4342, -60} };
 
 static int16_t rssiCorr(freq_t f)
 {
-    if(f < VHF_TOP) return 0;
-    const int n = (int) (sizeof(rssiUhf) / sizeof(rssiUhf[0]));
+    const rssiPt_t *t = rssiUhf;
+    int n = (int) (sizeof(rssiUhf) / sizeof(rssiUhf[0]));
+    if(f < HF_TOP)       { t = rssiHf;  n = (int) (sizeof(rssiHf)  / sizeof(rssiHf[0])); }
+    else if(f < VHF_TOP) { t = rssiVhf; n = (int) (sizeof(rssiVhf) / sizeof(rssiVhf[0])); }
     int32_t   m = (int32_t) (f / 100000u);              /* MHz x 10 */
-    int32_t   c = rssiUhf[n - 1].db10;
-    if(m <= rssiUhf[0].mhz10) c = rssiUhf[0].db10;
+    int32_t   c = t[n - 1].db10;
+    if(m <= t[0].mhz10) c = t[0].db10;
     else
         for(int i = 0; i < n - 1; i++)
-            if(m <= rssiUhf[i + 1].mhz10)
+            if(m <= t[i + 1].mhz10)
             {
-                c = rssiUhf[i].db10 + (rssiUhf[i + 1].db10 - rssiUhf[i].db10) *
-                    (m - rssiUhf[i].mhz10) / (rssiUhf[i + 1].mhz10 - rssiUhf[i].mhz10);
+                c = t[i].db10 + (t[i + 1].db10 - t[i].db10) *
+                    (m - t[i].mhz10) / (t[i + 1].mhz10 - t[i].mhz10);
                 break;
             }
     return (int16_t) ((c >= 0) ? ((c + 5) / 10) : -((5 - c) / 10));

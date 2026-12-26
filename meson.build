@@ -845,6 +845,7 @@ rd55_def += openrtx_def + air32f103_def
 ##
 
 rt950_src = ['platform/targets/RT-950/platform.c',
+             'openrtx/src/protocols/SARSAT/sarsat_pulse.c',
              'platform/drivers/display/ST7789V_RT950.c',
              'platform/drivers/keyboard/keyboard_RT950.c',
              'platform/drivers/NVM/nvmem_RT950.c',
@@ -881,7 +882,8 @@ rt950_src = ['platform/targets/RT-950/platform.c',
              'lib/ft8_lib/ft8/message.c',
              'lib/ft8_lib/ft8/text.c']
 rt950_inc = ['platform/targets/RT-950', 'lib/ft8_lib']
-rt950_def = {'PLATFORM_RD55': '', 'PLATFORM_RT950': '', 'timegm': 'mktime'}
+rt950_def = {'PLATFORM_RD55': '', 'PLATFORM_RT950': '', 'timegm': 'mktime',
+             'SARSAT_PULSE_DECODER': ''}   # third SARSAT decoder (sarsat_pulse.c)
 
 rt950_src += openrtx_src_nodmr + at32f403a_src + ui_src_default
 rt950_inc += openrtx_inc + at32f403a_inc

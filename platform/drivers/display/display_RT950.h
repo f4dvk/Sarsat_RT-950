@@ -113,11 +113,20 @@ typedef struct
     uint8_t  ndig;
     uint8_t  dig[6];
     uint8_t  gain;          /* "Gain dec", 0..15                          */
+    uint8_t  hist;          /* 0 live, n: the n-th beacon of the history  */
+    uint8_t  scroll;        /* lines of the beacon scrolled away (up/down) */
     uint32_t rxHz;
+    uint32_t tod;           /* reception of the beacon shown: second of the
+                             * day, local; 0xFFFFFFFF = clock not set      */
+    uint8_t  hasGeo;        /* bearing and distance below are set          */
+    int16_t  rssi;          /* dBm, live; from here: not in the signature  */
+    uint16_t brg;           /* from the radio to the beacon, degrees       */
+    uint32_t dist_m;
 }
 rt950Sar_t;
 
 void rt950_sarSet(const rt950Sar_t *s);
+extern uint8_t rt950_sarMaxScroll;   /* set when a beacon is drawn */
 
 /* Power-on screen at the panel resolution: shown from rt950_splashSet()
  * until rt950_splashEnd() */

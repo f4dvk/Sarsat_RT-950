@@ -404,6 +404,12 @@ void *ui_threadFunc(void *arg)
             freq_t txf = state.channel.tx_frequency;
             bool   ham = ((txf >= 144000000) && (txf <= 146000000)) ||
                          ((txf >= 430000000) && (txf <= 440000000));
+#ifdef PLATFORM_RT950
+            // the lock lets through the CB (40 CEPT channels) and the 10 m
+            // band; the rest of 26-30 MHz needs it off
+            ham = ham || ((txf >= 26965000) && (txf <= 27405000)) ||
+                         ((txf >= 28000000) && (txf <= 29700000));
+#endif
             rtx_cfg.txDisable = state.channel.rx_only || state.txDisable || bgd ||
                                 (state.settings.tx_lock && !ham);
             // APRS beacon and calibration tone: sent from the menus too,

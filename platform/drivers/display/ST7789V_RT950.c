@@ -40,6 +40,7 @@
 #include "display_RT950.h"
 #include "core/afspec.h"
 #include "rtx/sarsat_rx.h"
+#include "protocols/DECODERS/declog.h"
 #include "rtx/decoders.h"
 #include "protocols/DECODERS/dec_ft8.h"
 #include "protocols/DECODERS/sstv_view.h"
@@ -1661,7 +1662,7 @@ static void meter(uint16_t x, uint16_t y, uint16_t w, uint16_t h, uint32_t v, ui
     fill((uint16_t) (x + len), y, (uint16_t) (w - len), h, C_LINE);
 }
 
-static uint16_t sarLineColor(const char *t, uint8_t idx)
+COLD static uint16_t sarLineColor(const char *t, uint8_t idx)
 {
     if(idx == 0)                        return C_AMBER;
     if(strncmp(t, "ID ", 3) == 0)       return C_TEXT;
@@ -1677,11 +1678,104 @@ static uint16_t sarLineColor(const char *t, uint8_t idx)
 #define SAR_BODY_Y 32
 #define SAR_HINT_Y 300
 
-static void sarHint(const char *t)
+COLD static void sarHint(const char *t)
 {
     fill(0, SAR_HINT_Y, PANEL_W, 1, C_LINE);
     fill(0, SAR_HINT_Y + 1, PANEL_W, PANEL_H - SAR_HINT_Y - 1, C_BG);
     drawText(6, SAR_HINT_Y + 3, 230, 14, &UbuntuRegular6pt7b, 10, t, C_LABEL, C_BG);
+}
+
+/* the level received, live, on the right of the title band; the count of
+ * the beacons decoded under it */
+static int16_t   shownSarRssi;
+static long long sarRssiAt;
+
+COLD static void sarRssi(uint16_t fg, uint16_t bg, uint32_t nDec)
+{
+    char s[12];
+    fill(156, 0, 84, 28, bg);
+    if(sar.rssi != 0)
+    {
+        snprintf(s, sizeof(s), "%d dBm", (int) sar.rssi);
+        uint16_t w = textW(&UbuntuRegular9pt7b, s);
+        drawText((uint16_t) (236 - w), (nDec > 0) ? 0 : 6, w, 16, &UbuntuRegular9pt7b, 13, s, fg, bg);
+    }
+    if(nDec > 0)
+    {
+        snprintf(s, sizeof(s), "#%lu", (unsigned long) nDec);
+        uint16_t w = textW(&UbuntuRegular6pt7b, s);
+        drawText((uint16_t) (236 - w), 16, w, 12, &UbuntuRegular6pt7b, 9, s, fg, bg);
+    }
+    shownSarRssi = sar.rssi;
+    sarRssiAt    = getTick();
+}
+
+
+/* bearing, distance and compass of the beacon shown; drawn again when they
+ * move (the radio is carried towards the beacon), once a second at most */
+static uint32_t  shownSarGeo;
+static long long sarGeoAt;
+
+COLD static void sarGeo(void)
+{
+    fill(0, 222, PANEL_W, SAR_HINT_Y - 222, C_BG);
+    drawGeo(sar.brg, sar.dist_m);
+    shownSarGeo = ((uint32_t) sar.brg << 20) ^ sar.dist_m;
+    sarGeoAt    = getTick();
+}
+
+/* A beacon, live or of the history: its lines, the hour of reception on the
+ * first row, the country on one line (number and name), and
+ * with a position of the radio the bearing, the distance and the compass
+ * under the text (user, 26/12/2026). */
+uint8_t rt950_sarMaxScroll;         /* lines under the last row: the UI stops there */
+
+COLD static void sarBeacon(const char *base, uint8_t stride, uint8_t n)
+{
+    char    b[40];
+    uint8_t rows = sar.hasGeo ? 10 : 14, row = 0;
+    /* the hour of reception: a row of its own, on top (an ID or a "1G LONG
+     * TEST" line is too long to share its row); it stays while the lines
+     * scroll under it */
+    if(sar.tod != 0xFFFFFFFFu)
+    {
+        snprintf(b, sizeof(b), "Recue a %02u:%02u:%02u", (unsigned) (sar.tod / 3600u),
+                 (unsigned) ((sar.tod / 60u) % 60u), (unsigned) (sar.tod % 60u));
+        drawText(6, SAR_BODY_Y + 4, 226, 18, &UbuntuRegular9pt7b, 14, b, C_LABEL, C_BG);
+        row = 1;
+    }
+    /* how many rows the beacon takes (the country: two lines in one), then
+     * the scroll asked with up / down, kept within them */
+    uint8_t tot = 0, vis = (uint8_t) (rows - row), top = row;
+    for(uint8_t i = 0; i < n; i++, tot++)
+        if((strncmp(base + (uint16_t) i * stride, "Country ", 8) == 0) && (i + 1 < n)) i++;
+    rt950_sarMaxScroll = (tot > vis) ? (uint8_t) (tot - vis) : 0;
+    uint8_t skip = (sar.scroll < rt950_sarMaxScroll) ? sar.scroll : rt950_sarMaxScroll;
+
+    for(uint8_t i = 0; (i < n) && (row < rows); i++)
+    {
+        const char *t = base + (uint16_t) i * stride;
+        uint16_t    c = sarLineColor(t, i);
+        if((strncmp(t, "Country ", 8) == 0) && (i + 1 < n))
+        {
+            snprintf(b, sizeof(b), "%s %s", t + 8, base + (uint16_t) (i + 1) * stride);
+            t = b;
+            i++;
+        }
+        if(skip > 0) { skip--; continue; }
+        drawText(6, (uint16_t) (SAR_BODY_Y + 4 + row * 18), 226, 18, &UbuntuRegular9pt7b, 14, t, c, C_BG);
+        row++;
+    }
+    /* more lines than rows: a bar on the right says where the view is */
+    if(rt950_sarMaxScroll > 0)
+    {
+        uint16_t y0 = (uint16_t) (SAR_BODY_Y + 4 + top * 18), h = (uint16_t) (vis * 18);
+        uint16_t th = (uint16_t) ((h * vis) / tot);
+        uint16_t sk = (sar.scroll < rt950_sarMaxScroll) ? sar.scroll : rt950_sarMaxScroll;
+        fill(236, y0, 3, h, C_LINE);
+        fill(236, (uint16_t) (y0 + ((h - th) * sk) / rt950_sarMaxScroll), 3, th, C_AMBER);
+    }
+    if(sar.hasGeo) sarGeo();
 }
 
 static void drawSarsat(bool full)
@@ -1702,7 +1796,7 @@ static void drawSarsat(bool full)
     const sarsat_level_t *l = &rep.level;
 
     /* everything but the audio level, which has its own drawing */
-    uint32_t sig = fnv(2166136261u, &sar, sizeof(sar));
+    uint32_t sig = fnv(2166136261u, &sar, offsetof(rt950Sar_t, rssi));
     sig = fnv(sig, &rep.seq, sizeof(rep.seq));
     sig = fnv(sig, &rep.nDecoded, sizeof(rep.nDecoded));
     /* the burst counters move all the time on noise: they have their own
@@ -1712,8 +1806,14 @@ static void drawSarsat(bool full)
     static uint32_t shownCnt;
     sig ^= (uint32_t) rep.nLines | ((uint32_t) rep.active << 8) | ((uint32_t) rep.noMemory << 9);
 
-    bool listen = !sar.fin && !rep.noMemory && rep.active && (sar.view == 0) && (rep.nLines == 0);
-    bool level  = !sar.fin && !rep.noMemory && rep.active && (sar.view == 1);
+    /* a beacon of the history, browsed with left / right */
+    extern const declog_entry_t *ui_sarHist(uint8_t nth, uint8_t *total);
+    uint8_t               hTot = 0;
+    const declog_entry_t *he   = (!sar.fin && (sar.hist != 0)) ? ui_sarHist(sar.hist, &hTot) : NULL;
+
+    bool listen = !sar.fin && !rep.noMemory && rep.active && (sar.view == 0) && (rep.nLines == 0)
+               && (he == NULL);
+    bool level  = !sar.fin && !rep.noMemory && rep.active && (sar.view == 1) && (he == NULL);
 
     if(full || (sig != shownSar))
     {
@@ -1738,13 +1838,8 @@ static void drawSarsat(bool full)
             else snprintf(s, sizeof(s), "SAR %lu.%03lu", (unsigned long) (khz / 1000u),
                           (unsigned long) (khz % 1000u));
         }
-        drawText(6, 3, 160, 22, &UbuntuRegular12pt7b, 18, s, tf, tb);
-        if(rep.nDecoded > 0)
-        {
-            snprintf(s, sizeof(s), "#%lu", (unsigned long) rep.nDecoded);
-            uint16_t w = textW(&UbuntuRegular9pt7b, s);
-            drawText((uint16_t) (234 - w), 6, w, 16, &UbuntuRegular9pt7b, 13, s, tf, tb);
-        }
+        drawText(6, 3, 150, 22, &UbuntuRegular12pt7b, 18, s, tf, tb);
+        sarRssi(tf, tb, rep.nDecoded);
 
         fill(0, 29, PANEL_W, SAR_HINT_Y - 29, C_BG);
 
@@ -1753,6 +1848,15 @@ static void drawSarsat(bool full)
             centred(120, 22, &UbuntuRegular12pt7b, 17, "Frequence MHz.kHz", C_TEXT, C_BG);
             centred(150, 16, &UbuntuRegular9pt7b, 13, "400.000 - 480.000", C_LABEL, C_BG);
             sarHint("0-9   MENU: valider   EXIT");
+        }
+        else if(he != NULL)
+        {
+            sarBeacon(he->line[0], (uint8_t) sizeof(he->line[0]), he->nlines);
+            char lv[12] = "";
+            if(he->rssi != 0) snprintf(lv, sizeof(lv), "%d dBm   ", (int) he->rssi);
+            snprintf(s, sizeof(s), "< > balise %u/%u   %sEXIT", (unsigned) sar.hist,
+                     (unsigned) hTot, lv);
+            sarHint(s);
         }
         else if(rep.noMemory)
         {
@@ -1783,19 +1887,30 @@ static void drawSarsat(bool full)
             centred(104, 16, &UbuntuRegular9pt7b, 13, s, C_LABEL, C_BG);
             drawText(8, 140, 34, 16, &UbuntuRegular9pt7b, 13, "rms", C_LABEL, C_BG);
             shownCnt = 0;
-            sarHint("5: niveau   #: frequence   EXIT");
+            sarHint("5: niveau  #: freq  <: balises  EXIT");
         }
         else
         {
-            /* the decoded beacon: every line fits, 18 rows apart */
-            for(uint8_t i = 0; (i < rep.nLines) && (i < 14); i++)
-                drawText(6, (uint16_t) (SAR_BODY_Y + 4 + i * 18), 232, 18, &UbuntuRegular9pt7b, 14,
-                         rep.lines[i], sarLineColor(rep.lines[i], i), C_BG);
+            /* the decoded beacon, 18 rows apart */
+            sarBeacon(rep.lines[0], (uint8_t) sizeof(rep.lines[0]), rep.nLines);
             char lv[12] = "";
             if(rep.rssi != 0) snprintf(lv, sizeof(lv), "%d dBm   ", (int) rep.rssi);
             snprintf(s, sizeof(s), "%s%s5: niveau   EXIT", rep.repeat ? "repetition   " : "", lv);
             sarHint(s);
         }
+    }
+
+    /* the beacon comes nearer or turns: its bearing and distance */
+    if(sar.hasGeo && !sar.fin && (sar.view == 0) && !listen &&
+       ((((uint32_t) sar.brg << 20) ^ sar.dist_m) != shownSarGeo) &&
+       ((getTick() - sarGeoAt) >= 1000))
+        sarGeo();
+
+    /* the level received: 2 dB of change, twice a second at most */
+    {
+        int16_t dd = (int16_t) (sar.rssi - shownSarRssi);
+        if(((dd >= 2) || (dd <= -2)) && ((getTick() - sarRssiAt) >= 500))
+            sarRssi(sar.flash ? C_BG : 0xFE8A, sar.flash ? C_AMBER : 0x4A00, rep.nDecoded);
     }
 
     /* the audio level moves all the time: only its meters and numbers */
