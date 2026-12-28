@@ -379,6 +379,7 @@ void v6_inputStart(ui_state_t *ui, uint8_t digit, bool *sync_rtx);
 void v6_inputKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
 void v6_inputTick(ui_state_t *ui);
 void v6_menuOpen(ui_state_t *ui);
+void v6_menuOpenModes(ui_state_t *ui);
 void v6_menuKey(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx);
 void v6_menuDraw(ui_state_t *ui);
 bool v6_sstvViewOn(void);

@@ -8,7 +8,7 @@ CFLAGS   = -O2 -g -Wall -Wno-unused-function -DSARSAT_QUIET_DECODER $(INC)
 CXXFLAGS = $(CFLAGS)
 CSRC = test_dec.c $(DEC)/declog.c $(DEC)/dec_mem.c $(DEC)/ismscan.c $(DEC)/decoders.c $(DEC)/dec_sarsat.c $(DEC)/dec_aprs.c \
        $(DEC)/dec_pocsag.c $(DEC)/dec_sonde.c $(DEC)/dec_ism.c $(wildcard $(RTL)/*.c) \
-       $(DEC)/dec_marine.c $(DEC)/dec_acars.c $(DEC)/flex.c $(DEC)/ais.c $(DEC)/dsc.c \
+       $(DEC)/dec_marine.c $(DEC)/dec_acars.c $(DEC)/acars_text.c $(DEC)/flex.c $(DEC)/ais.c $(DEC)/dsc.c \
        $(DEC)/aprs_rx.c $(DEC)/aprs_parse.c $(DEC)/aprs_tlm.c $(DEC)/aprs_tx.c ../../openrtx/src/rtx/aprsmsg.c \
        $(DEC)/pocsag.c $(DEC)/ookpulse.c $(DEC)/fskburst.c \
        $(DEC)/sonde_demod.c $(DEC)/sonde_sync.c $(DEC)/sonde_rs41.c $(DEC)/sonde_m10.c \

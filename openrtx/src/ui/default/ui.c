@@ -874,7 +874,7 @@ int _ui_handleToneSelectScroll(bool direction_up)
     return 1;
 }
 
-static void _ui_fsm_menuMacro(kbd_msg_t msg, bool *sync_rtx)
+__attribute__((unused)) static void _ui_fsm_menuMacro(kbd_msg_t msg, bool *sync_rtx)
 {
     // If there is no keyboard left and right select the menu entry to edit
 #if defined(CONFIG_UI_NO_KEYBOARD)
@@ -2575,7 +2575,7 @@ static void _ui_sarsatExit(bool *sync_rtx)
     _ui_closeMode(sync_rtx);
 }
 
-static void _ui_openLauncher(void)
+__attribute__((unused)) static void _ui_openLauncher(void)
 {
     if((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM))
         ui_state.last_main_state = state.ui_screen;
@@ -2605,14 +2605,14 @@ const char *const keyFnNames[KF_COUNT] =
  * side keys (macro menu, power / W-N) */
 static const uint8_t keyFnDefault[KEY_SLOTS] =
 {
-    KF_VFOMR, KF_NONE, KF_MACRO, KF_MACRO, KF_VFOAB, KF_NONE,
+    KF_VFOMR, KF_NONE, KF_MONITOR, KF_NONE, KF_VFOAB, KF_NONE,
     KF_MODES, KF_LOCK, KF_POWER, KF_WN
 };
 #define KEY_SLOT_FIXED(slot) (((slot) < 2) || (((slot) >= 4) && ((slot) < 6)))
 #else
 static const uint8_t keyFnDefault[KEY_SLOTS] =
 {
-    KF_MODES, KF_LOCK, KF_MACRO, KF_MACRO, KF_MODES, KF_MONITOR,
+    KF_MODES, KF_LOCK, KF_MONITOR, KF_NONE, KF_MODES, KF_MONITOR,
     KF_VFOAB, KF_VFOMR, KF_POWER, KF_WN
 };
 #define KEY_SLOT_FIXED(slot) (false)
@@ -2630,6 +2630,9 @@ uint8_t ui_keyFn(uint8_t slot)
     if(KEY_SLOT_FIXED(slot)) return keyFnDefault[slot];
     uint8_t v = *keyFnStore(slot);
     if((v == 0) || (v > KF_COUNT)) return keyFnDefault[slot];
+    /* the OpenRTX macro menu is gone (2026-12-29): a key that still holds
+     * it in the settings has its default function */
+    if((v - 1) == KF_MACRO) return keyFnDefault[slot];
     return (uint8_t) (v - 1);
 }
 
@@ -2648,11 +2651,11 @@ static void _ui_keyFnRun(uint8_t fn, bool *sync_rtx)
     switch(fn)
     {
         case KF_MODES:
-            _ui_openLauncher();
+            /* MENU -> Modes, in place of the former launcher grid */
+            ui_state.last_main_state = state.ui_screen;
+            v6_menuOpenModes(&ui_state);
             break;
-        case KF_MACRO:
-            macro_latched = !macro_latched;
-            macro_menu    = macro_latched;
+        case KF_MACRO:                      /* no macro menu any more */
             break;
         case KF_MONITOR:
             state.monitor = !state.monitor;
@@ -2778,7 +2781,6 @@ static bool _ui_sideKeys(kbd_msg_t msg, bool *sync_rtx)
         if((msg.keys & mask[k]) == 0) continue;
         uint8_t fs = ui_keyFn((uint8_t) (2 * k));
         uint8_t fl = ui_keyFn((uint8_t) (2 * k + 1));
-        if((k == 1) && (fs == KF_MACRO)) return false;      /* legacy MONI */
 
         bool lockd = ui_state.input_locked;
         if(msg.long_press)
@@ -3396,34 +3398,9 @@ void ui_updateFSM(bool *sync_rtx)
         if(_ui_sideKeys(msg, sync_rtx))
             return;
 
-        // If MONI is pressed, activate MACRO functions
-        bool moniPressed = msg.keys & KEY_MONI;
-        if(moniPressed || macro_latched)
-        {
-            macro_menu = true;
-
-            if(state.settings.macroMenuLatch == 1)
-            {
-                // long press moni on its own latches function.
-                if (moniPressed && msg.long_press && !macro_latched)
-                {
-                    macro_latched = true;
-                    vp_beep(BEEP_FUNCTION_LATCH_ON, LONG_BEEP);
-                }
-                else if (moniPressed && macro_latched)
-                {
-                    macro_latched = false;
-                    vp_beep(BEEP_FUNCTION_LATCH_OFF, LONG_BEEP);
-                }
-            }
-
-            _ui_fsm_menuMacro(msg, sync_rtx);
-            return;
-        }
-        else
-        {
-            macro_menu = false;
-        }
+        // The OpenRTX macro menu (MONI held) is removed (user, 2026-12-29)
+        macro_menu    = false;
+        macro_latched = false;
 #if defined(PLATFORM_TTWRPLUS)
         // T-TWR Plus has no KEY_MONI, using KEY_VOLDOWN long press instead
         if ((msg.keys & KEY_VOLDOWN) && msg.long_press)
@@ -3693,12 +3670,6 @@ void ui_updateFSM(bool *sync_rtx)
                     if(ui_state.dec_view != 0) ui_state.dec_view = 0;
                     else                        _ui_closeMode(sync_rtx);
                 }
-                else if((msg.keys & KEY_F2) ||
-                        ((msg.keys & KEY_F1) && (state.settings.vpLevel <= vpBeep) && !msg.long_press))
-                {
-                    ui_state.dec_cursor = ui_state.dec_kind;
-                    state.ui_screen = MODES_LAUNCHER;
-                }
                 else if((msg.keys & KEY_1) && !msg.long_press)
                 {
                     /* the speaker, cut or back: a decoder is read, the
@@ -3819,12 +3790,6 @@ void ui_updateFSM(bool *sync_rtx)
                 else if(msg.keys & KEY_ESC)
                 {
                     _ui_sarsatExit(sync_rtx);
-                }
-                else if((msg.keys & KEY_F2) ||
-                        ((msg.keys & KEY_F1) && (state.settings.vpLevel <= vpBeep) && !msg.long_press))
-                {
-                    ui_state.dec_cursor = DEC_SARSAT;
-                    state.ui_screen = MODES_LAUNCHER;
                 }
                 else if((msg.keys & KEY_1) && !msg.long_press)
                 {

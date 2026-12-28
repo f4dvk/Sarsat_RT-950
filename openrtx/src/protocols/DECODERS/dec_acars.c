@@ -34,6 +34,7 @@
 #include <string.h>
 #include "protocols/DECODERS/decoder.h"
 #include "protocols/DECODERS/declog.h"
+#include "protocols/DECODERS/aprs_parse.h"
 
 #if !defined(ACARS_FIXED) && defined(__arm__) && !defined(__ARM_FP)
 #define ACARS_FIXED
@@ -184,22 +185,10 @@ static void cleanText(char *out, size_t outLen, const uint8_t *in, int n)
     out[k] = '\0';
 }
 
-/* a few labels worth a word on a small screen */
-static const char *labelName(const char *l)
-{
-    static const struct { char l[3]; const char *n; } t[] =
-    {
-        {"SQ", "squitter"}, {"Q0", "link test"}, {"_d", "no text"},
-        {"H1", "terminal"}, {"5Z", "airline"},   {"QA", "OOOI"},
-        {"QB", "OOOI"},     {"QC", "OOOI"},       {"QD", "OOOI"},
-        {"QE", "OOOI"},     {"QF", "OOOI"},       {"80", "position"},
-        {"B9", "ATIS"},     {"A9", "ATIS"},       {"B6", "ADS-C"},
-        {"H2", "weather"},  {"5U", "weather"},
-    };
-    for(size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++)
-        if((t[i].l[0] == l[0]) && (t[i].l[1] == l[1])) return t[i].n;
-    return NULL;
-}
+/* the words: acars_text.c, in the flash (this file runs from the RAM) */
+const char *acars_labelName(const char *label);
+const char *acars_airlineName(const char *flight);
+bool        acars_explain(declog_entry_t *e, const char *label, const char *text);
 
 /* Worked in place in the block buffer, no copy on the stack (the RD-55 rtx
  * thread has 4 KB for every decoder) */
@@ -210,13 +199,11 @@ static void publish(acars_t *a, bool fixed)
     int end = a->len - 3;                         /* index of ETX / ETB */
     bool more = (t[end] == AC_ETB);
 
-    char mode = (char) t[0];
     char reg[8];
     int r = 0;
     for(int i = 1; i <= 7; i++)
         if((t[i] != '.') && (t[i] > 0x20) && (t[i] < 0x7F)) reg[r++] = (char) t[i];
     reg[r] = '\0';
-    uint8_t ack = t[8];
     char label[3] = { (char) t[9], (char) ((t[10] == AC_DEL) ? 'd' : t[10]), '\0' };
     if((label[0] < 0x20) || (label[0] >= 0x7F)) label[0] = '.';
     if((label[1] < 0x20) || (label[1] >= 0x7F)) label[1] = '.';
@@ -251,17 +238,27 @@ static void publish(acars_t *a, bool fixed)
     /* aircraft and flight; no address: a ground station (squitter) */
     if(r == 0)                 declog_add(&e, DL_TITLE, "ground station");
     else if(flight[0] != '\0') declog_add(&e, DL_TITLE, "%s  %s", reg, flight);
-    else                       declog_add(&e, DL_TITLE, "%s  %s", reg, down ? "" : "ground>air");
-    /* label, block id, mode: "H1 terminal  B5 M2 ack" fits 25 */
-    const char *ln = labelName(label);
-    declog_add(&e, DL_DIM, "%s%s%s  B%c M%c%s", label, ln ? " " : "", ln ? ln : "",
-               (bid >= 0x20) ? bid : '.', (mode >= 0x20) ? mode : '.',
-               (ack == AC_NAK) ? "" : " ack");
-    if((msgno[0] != '\0') || more || fixed)
-        declog_add(&e, DL_TIME, "%s%s%s%s", (msgno[0] != '\0') ? "msg " : "", msgno,
-                   more ? "  (cont.)" : "", fixed ? "  fixed" : "");
-    if(text[0] != '\0') declog_addWrapped(&e, DL_TEXT, text);
-    else                declog_add(&e, DL_INFO, "no text");
+    else                       declog_add(&e, DL_TITLE, "%s  %s", reg, down ? "" : "from ground");
+    /* what the block is, in words; the airline of the flight when it is a
+     * known one. Block identifier, mode and message number told nothing to
+     * the reader and left the screen (2026-12-28). */
+    const char *ln = acars_labelName(label);
+    const char *al = (flight[0] != '\0') ? acars_airlineName(flight) : NULL;
+    if((ln != NULL) && (al != NULL) && (strlen(ln) + strlen(al) + 2 >= DECLOG_CHARS))
+    {
+        declog_add(&e, DL_DIM, "%s", al);       /* too long for one line */
+        al = NULL;
+    }
+    if(ln != NULL) declog_add(&e, DL_DIM, "%s%s%s", ln, al ? ", " : "", al ? al : "");
+    else           declog_add(&e, DL_DIM, "%s%slabel %s", al ? al : "", al ? ", " : "", label);
+    if(more || fixed)
+        declog_add(&e, DL_TIME, "%s%s", more ? "to be continued  " : "", fixed ? "corrected" : "");
+    bool said = acars_explain(&e, label, text);
+    if(text[0] == '\0')
+    {
+        if((ln == NULL) || (strcmp(ln, "no text") != 0)) declog_add(&e, DL_INFO, "no text");
+    }
+    else if(!said) declog_addWrapped(&e, DL_TEXT, text);
     declog_push(&e);
     a->nMsg++;
 }

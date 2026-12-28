@@ -1493,6 +1493,13 @@ static int32_t itemStep(uint8_t id, int32_t v, int dir)
     v += dir * st;
     if(v > hi) v = wrap ? lo : hi;
     if(v < lo) v = wrap ? hi : lo;
+    /* key functions: the macro menu is no longer one of them */
+    if((id >= V_KF1S) && (id <= V_KP2L) && (v == KF_MACRO))
+    {
+        v += dir * st;
+        if(v > hi) v = wrap ? lo : hi;
+        if(v < lo) v = wrap ? hi : lo;
+    }
     return v;
 }
 
@@ -2185,6 +2192,15 @@ void v6_menuOpen(ui_state_t *ui)
     ui->v6_edit   = false;
     ui->v6_numlen = 0;
     state.ui_screen = MENU_TOP;
+}
+
+/* the Modes page straight away: the MODES function of a key */
+void v6_menuOpenModes(ui_state_t *ui)
+{
+    v6_menuOpen(ui);
+    ui->v6_cat   = CAT_MODES;
+    ui->v6_level = 1;
+    ui->v6_item  = 0;
 }
 
 static void editEnd(ui_state_t *ui, bool apply, bool *sync_rtx)
