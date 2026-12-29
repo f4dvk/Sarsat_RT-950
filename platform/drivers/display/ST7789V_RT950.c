@@ -191,6 +191,45 @@ static uint16_t nOps, poolN;
 static uint16_t strip[STRIP_H][PANEL_W];
 static uint32_t touched[STRIP_H][(PANEL_W + 31) / 32];
 
+/* Degree sign: the fonts stop at '~'. The byte 0xB0 (Latin-1, as the decoders
+ * write it and as the application reads it) is a small ring at the top of
+ * the digits, in a glyph made on the spot. */
+#define CH_DEG 0xB0
+static const uint8_t degBm[3][4] =
+{
+    { 0xF7, 0x80, 0x00, 0x00 },         /* 3 x 3 */
+    { 0x69, 0x96, 0x00, 0x00 },         /* 4 x 4 */
+    { 0x74, 0x63, 0x17, 0x00 },         /* 5 x 5 */
+};
+
+static const GFXglyph *glyphOf(const GFXfont *f, uint8_t c, GFXglyph *tmp, const uint8_t **bm)
+{
+    if(c == CH_DEG)
+    {
+        const GFXglyph *z = &f->glyph['0' - f->first];
+        uint8_t n = (z->height >= 14) ? 5 : ((z->height >= 9) ? 4 : 3);
+        tmp->bitmapOffset = 0;
+        tmp->width    = n;
+        tmp->height   = n;
+        tmp->xAdvance = (uint8_t) (n + 1);
+        tmp->xOffset  = 0;
+        tmp->yOffset  = z->yOffset;
+        *bm = degBm[n - 3];
+        return tmp;
+    }
+    if((c < f->first) || (c > f->last)) c = ' ';
+    const GFXglyph *g = &f->glyph[c - f->first];
+    *bm = f->bitmap + g->bitmapOffset;
+    return g;
+}
+
+static uint8_t glyphAdv(const GFXfont *f, uint8_t c)
+{
+    GFXglyph t;
+    const uint8_t *bm;
+    return glyphOf(f, c, &t, &bm)->xAdvance;
+}
+
 static inline void put(uint16_t x, uint16_t r, uint16_t c)
 {
     strip[r][x] = c;
@@ -218,9 +257,9 @@ static void rasterText(const op_t *o, uint16_t sy0, uint16_t sy1)
     for(; (*s != '\0') && (cx < o->w); s++)
     {
         uint8_t c = (uint8_t) *s;
-        if((c < f->first) || (c > f->last)) c = ' ';
-        const GFXglyph *g  = &f->glyph[c - f->first];
-        const uint8_t  *bm = f->bitmap + g->bitmapOffset;
+        GFXglyph gt;
+        const uint8_t  *bm;
+        const GFXglyph *g  = glyphOf(f, c, &gt, &bm);
         uint16_t cw = g->xAdvance;
         if(cw > o->w - cx) cw = (uint16_t) (o->w - cx);
         int16_t gy0 = (int16_t) (o->base + g->yOffset);
@@ -591,6 +630,22 @@ static uint16_t rowYm(void)
     uint8_t r = meterRow();
     return (uint16_t) (rowY(r) - (vdecRow(r) ? VDEC_UP : 0));
 }
+/*
+ * Two VFOs on the screen, since 29/12/2026 (user: "a smaller spectrum with
+ * two VFOs, and the screen worked over, where the information sits"): the 49
+ * rows a block gains went all to the spectrum, 57 rows of it. Now the name of
+ * the memory channel has a line of its own, in the larger type and as wide as
+ * the block (it shared the second line with the mode, the shift, the tone and
+ * the level, and was cut), the meter and the spectrum come under it, and the
+ * spectrum is 18 rows. A block with a decoder kept on its VFO keeps the old
+ * places: its frame needs the rows.
+ */
+#define NAME2_Y   84                    /* the line of the name, from the top of the block */
+#define NAME2_H   22
+#define LOW2_OFF  31                    /* the meter and the spectrum, lower by that */
+#define SPEC2_H   18
+static bool nameLine(uint8_t i) { return panel.two && !vdecRow(i); }
+static uint16_t lowOff(void)    { return nameLine(meterRow()) ? LOW2_OFF : 0; }
 
 static uint32_t rowSig(uint8_t i)
 {
@@ -679,8 +734,7 @@ static uint16_t drawText(uint16_t x, uint16_t y, uint16_t maxW, uint16_t h,
         for(const char *p = s; (*p != '\0') && (w < maxW); p++, n++)
         {
             uint8_t c = (uint8_t) *p;
-            if((c < f->first) || (c > f->last)) c = ' ';
-            uint16_t cw = f->glyph[c - f->first].xAdvance;
+            uint16_t cw = glyphAdv(f, c);
             w = (uint16_t) (w + ((cw > maxW - w) ? (maxW - w) : cw));
         }
         if((nOps >= OPS_MAX) || (poolN + n + 1u > POOL_MAX)) opsFlush();
@@ -697,9 +751,9 @@ static uint16_t drawText(uint16_t x, uint16_t y, uint16_t maxW, uint16_t h,
     for(; (*s != '\0') && (cx < maxW); s++)
     {
         uint8_t c = (uint8_t) *s;
-        if((c < f->first) || (c > f->last)) c = ' ';
-        const GFXglyph *g  = &f->glyph[c - f->first];
-        const uint8_t  *bm = f->bitmap + g->bitmapOffset;
+        GFXglyph gt;
+        const uint8_t  *bm;
+        const GFXglyph *g  = glyphOf(f, c, &gt, &bm);
 
         uint16_t cw = g->xAdvance;
         if(cw > maxW - cx) cw = (uint16_t) (maxW - cx);
@@ -734,8 +788,7 @@ static uint16_t textW(const GFXfont *f, const char *s)
     for(; *s != '\0'; s++)
     {
         uint8_t c = (uint8_t) *s;
-        if((c < f->first) || (c > f->last)) c = ' ';
-        w += f->glyph[c - f->first].xAdvance;
+        w += glyphAdv(f, c);
     }
     return w;
 }
@@ -901,7 +954,7 @@ static uint16_t meterColor(uint8_t i)
 /* S-meter of the VFO in use; from..to: only the segments that changed */
 static void drawMeter(uint8_t lit, uint8_t from, uint8_t to)
 {
-    uint16_t y = (uint16_t) (rowYm() + METER_Y);
+    uint16_t y = (uint16_t) (rowYm() + METER_Y + lowOff());
     for(uint8_t i = from; i < to; i++)
     {
         uint16_t c = meterColor(i);
@@ -961,12 +1014,12 @@ static void drawSpectrum(void)
     uint16_t hz;
     bool     live = afspec_get(bars, peaks, &hz);
     bool     clip = live && afspec_clipping();     /* the capture saturates */
-    uint16_t y0   = (uint16_t) (rowYm() + SPEC_Y);
+    uint16_t y0   = (uint16_t) (rowYm() + SPEC_Y + lowOff());
     /* two VFOs: a block has 49 rows more, all for the spectrum */
     /* ... but for a decoder kept on the VFO in use: the small spectrum, the
      * frame under it */
     bool small = !panel.two || ((panel.decName[0] != '\0') && (meterRow() == panel.active));
-    const uint16_t H = (uint16_t) (SPEC_H + (small ? 0 : (VFO_ROW_H2 - VFO_ROW_H)));
+    const uint16_t H = small ? SPEC_H : SPEC2_H;
     uint16_t bg   = meterBg();
 
     window(SPEC_X, y0, (uint16_t) (SPEC_X + AFSPEC_BARS * SPEC_P - 1),
@@ -1064,6 +1117,10 @@ static void vfoToneCat(char *s, size_t n, const rt950Vfo_t *v)
     s[k] = '\0';
 }
 
+/* rt950_scanQuick: the frequency and the text of the row alone, the frame,
+ * the letter and the meter stay as they are (a fifth of the time) */
+static bool vfoQuick = false;
+
 static void drawVfo(uint8_t i)
 {
     const rt950Vfo_t *v = &panel.vfo[i];
@@ -1076,6 +1133,21 @@ static void drawVfo(uint8_t i)
     char     s[32];
 
     if(i >= rowsN()) return;
+    if(vfoQuick)
+    {
+        /* the two lines of text cleared (not the level in dBm, right of 152
+         * on the row of the meter while it receives); a decoder kept on the
+         * VFO: the frequency alone */
+        y = rowY(i);
+        if(!vdecRow(i))
+        {
+            bool lv = act && (i == meterRow()) && (panel.status != 0);
+            fill(16, (uint16_t) (y + 46), 220, 16, bg);
+            fill(16, (uint16_t) (y + 62), (uint16_t) ((lv ? 152 : 236) - 16), 16, bg);
+            if(nameLine(i)) fill(16, (uint16_t) (y + NAME2_Y), 220, NAME2_H, bg);
+        }
+        goto freq;
+    }
     fill(0, y, PANEL_W, rh, bg);
     if(!act) fill(0, (uint16_t) (y + rh - 1), PANEL_W, 1, C_LINE);
     if(act) cutFrame(y, (uint16_t) (rh - 1), ac);
@@ -1111,9 +1183,10 @@ static void drawVfo(uint8_t i)
         drawText(8, (uint16_t) (y + 12), 18, 26, &UbuntuRegular16pt7b, 23, s, C_DIM, bg);
     }
 
+    uint16_t w;
+freq:
     /* frequency: 145.500 large, then 00 small; while it is typed, the
      * digits so far and dashes, in amber */
-    uint16_t w;
     if(v->input[0] != '\0')
     {
         w = drawText(34, (uint16_t) (y + 4), 174, 38, &UbuntuRegular24pt7b, 35, v->input,
@@ -1136,6 +1209,7 @@ static void drawVfo(uint8_t i)
     static const char *modes[] = { "FM", "AM", "DISC", "DEC" };
     const char *m = (v->mode < 4) ? modes[v->mode] : "FM";
     bool vdec = vdecRow(i);
+    if(vfoQuick && vdec) return;
     if(vdec)
     {
         m = panel.decName;
@@ -1220,7 +1294,10 @@ static void drawVfo(uint8_t i)
             x = (uint16_t) (x + w + 8);
         }
         if(!vdec && !v->mr) x = vfoTone(v, x, (uint16_t) (y + 66), lim, bg);
-        if(x < lim)
+        if(nameLine(i))
+            drawText(16, (uint16_t) (y + NAME2_Y), 220, NAME2_H, &UbuntuRegular12pt7b, 19,
+                     mem, C_CYAN, bg);
+        else if(x < lim)
         {
             /* still too long: the number of the channel is dropped, the name
              * matters more */
@@ -1239,6 +1316,10 @@ static void drawVfo(uint8_t i)
         snprintf(s, sizeof(s), "%s  %s  %s", m, v->wide ? "25K" : "12.5K", sh);
         vfoToneCat(s, sizeof(s), v);
         drawText(16, (uint16_t) (y + 46), 218, 16, &UbuntuRegular9pt7b, 13, s, C_DIM, bg);
+        if(nameLine(i))
+            drawText(16, (uint16_t) (y + NAME2_Y), 220, NAME2_H, &UbuntuRegular12pt7b, 19,
+                     mem, C_DIM, bg);
+        else
         drawText(16, (uint16_t) (y + 62), 166, 16, &UbuntuRegular9pt7b, 13, mem, C_DIM, bg);
     }
 
@@ -1285,7 +1366,7 @@ static void drawVfo(uint8_t i)
     }
 
     /* the reception: on the VFO in use, or on the one the watch plays */
-    if(i != meterRow()) return;
+    if((i != meterRow()) || vfoQuick) return;
 
     drawDbm();
 
@@ -1392,7 +1473,7 @@ static void drawGeo(uint16_t brg, uint32_t dist_m)
     char s[24];
     fill(8, 226, 140, 1, C_LINE);
     drawText(8, 240, 30, 12, &UbuntuRegular6pt7b, 9, "CAP", C_LABEL, C_BG);
-    snprintf(s, sizeof(s), "%03u", (unsigned) brg);
+    snprintf(s, sizeof(s), "%03u\xB0", (unsigned) brg);
     drawText(40, 234, 60, 24, &UbuntuRegular12pt7b, 18, s, C_MAGENTA, C_BG);
     if(dist_m != 0xFFFFFFFFu)           /* a bearing alone: the report wizard */
         drawText(8, 270, 30, 12, &UbuntuRegular6pt7b, 9, "DIST", C_LABEL, C_BG);
@@ -3355,6 +3436,44 @@ OV_SAT static void drawSat(bool full)
     }
 }
 
+/* the view on the glass (display_renderRows), 0: the three VFOs */
+static uint8_t curKind = 0xFF;
+/* a row whose frequency was drawn alone: the whole of it at the next frame */
+static bool quickRow[3] = { false, false, false };
+
+/*
+ * The scan probes: the frequency of the channel it is on, alone, on the row
+ * of the scanning VFO (user, 29/12/2026: "can each frequency be seen going
+ * by?"). The whole row takes 65 ms to send and its frame 50 to prepare, and
+ * the keyboard is read between two frames only: three a second while the
+ * scan runs (ui.c), the rest of the row follows then. UI thread, between two
+ * frames.
+ */
+__attribute__((section(".coldtext"), noinline))
+void rt950_scanQuick(uint8_t i, const rt950Vfo_t *nv, uint8_t at, uint8_t n)
+{
+    if(!viewDrawn || (curKind != 0) || recording || (i >= rowsN())) return;
+    if(panel.popup || !panel.native || (panel.vfo[i].input[0] != '\0')) return;
+    /* the row takes the channel probed -- its frequency, its name and number,
+     * its mode, its tone -- with the count of the scan (user, 29/12/2026: "the
+     * counter, the name and the mode do not follow the frequency"); what is
+     * not of the channel is kept */
+    rt950Vfo_t *v = &panel.vfo[i];
+    uint8_t aprs = v->aprs, heard = v->heard;
+    *v = *nv;
+    v->aprs   = aprs;
+    v->heard  = heard;
+    v->scan   = 1;
+    v->scanAt = at;
+    v->scanN  = n;
+    lcdSelect();
+    vfoQuick = true;            /* the frequency and the two lines of text */
+    drawVfo(i);
+    vfoQuick = false;
+    lcdDeselect();
+    quickRow[i] = true;         /* the whole row at the next frame */
+}
+
 static void drawNative(bool full)
 {
     uint32_t sig = barSig();
@@ -3366,10 +3485,11 @@ static void drawNative(bool full)
     for(uint8_t i = 0; i < rowsN(); i++)
     {
         sig = rowSig(i);
-        if(full || (sig != shownRow[i]))
+        if(full || (sig != shownRow[i]) || quickRow[i])
         {
             drawVfo(i);
             shownRow[i] = sig;
+            quickRow[i] = false;
         }
         else if(i == meterRow())
         {
@@ -3488,6 +3608,7 @@ void display_renderRows(uint8_t startRow, uint8_t endRow, void *fb)
     if(splashOn) kind = 5;
 
     lcdSelect();
+    curKind = kind;
 
     /* a change of view: the whole panel is drawn again */
     bool full = !viewDrawn || (kind != shownKind);

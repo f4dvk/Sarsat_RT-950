@@ -614,6 +614,38 @@ void gfx_drawVLine(int16_t x, uint16_t width, color_t color)
     gfx_drawRect(start, width, gfx_scrH, color, 1);
 }
 
+/*
+ * Degree sign: the fonts stop at '~'. The byte 0xB0 (Latin-1, as the
+ * decoders write it and as the application reads it) is drawn as a small
+ * ring at the top of the digits, in a glyph made on the spot.
+ */
+#define GFX_CH_DEG 0xB0
+static const uint8_t deg_bitmap[3][4] = {
+    { 0xF7, 0x80, 0x00, 0x00 },         /* 3 x 3 */
+    { 0x69, 0x96, 0x00, 0x00 },         /* 4 x 4 */
+    { 0x74, 0x63, 0x17, 0x00 },         /* 5 x 5 */
+};
+
+static inline bool gfx_glyph(const GFXfont *f, char ch, GFXglyph *g)
+{
+    uint8_t c = (uint8_t)ch;
+    if (c == GFX_CH_DEG && f->first <= '0' && f->last >= '0') {
+        const GFXglyph *z = &f->glyph['0' - f->first];
+        uint8_t n = (z->height >= 14) ? 5 : ((z->height >= 9) ? 4 : 3);
+        g->bitmapOffset = 0;
+        g->width = n;
+        g->height = n;
+        g->xAdvance = (uint8_t)(n + 1);
+        g->xOffset = 0;
+        g->yOffset = z->yOffset;
+        return true;
+    }
+    if (c < f->first || c > f->last)
+        return false;
+    *g = f->glyph[c - f->first];
+    return true;
+}
+
 /**
  * Compute the pixel size of the first text line
  * @param f: font used as the source of glyphs
@@ -627,9 +659,9 @@ static inline uint16_t get_line_size(GFXfont f, const char *text,
     uint16_t line_size = 0;
     for (unsigned i = 0; i < length && text[i] != '\n' && text[i] != '\r';
          i++) {
-        if (text[i] < f.first || text[i] > f.last)
+        GFXglyph glyph;
+        if (!gfx_glyph(&f, text[i], &glyph))
             continue;
-        GFXglyph glyph = f.glyph[text[i] - f.first];
         if (line_size + glyph.xAdvance <= max_width)
             line_size += glyph.xAdvance;
         else
@@ -705,9 +737,9 @@ uint16_t gfx_measureText(fontSize_t size, const char *buf, uint16_t start_x,
             continue;
         }
 
-        if (c < f.first || c > f.last)
+        GFXglyph glyph;
+        if (!gfx_glyph(&f, c, &glyph))
             continue;
-        GFXglyph glyph = f.glyph[c - f.first];
 
         if (cur_x + glyph.xAdvance > max_x) {
             cur_x = start_x;
@@ -779,10 +811,11 @@ point_t gfx_printBufferClipped(point_t start, fontSize_t size,
             continue;
         }
 
-        if (c < f.first || c > f.last)
+        GFXglyph glyph;
+        if (!gfx_glyph(&f, c, &glyph))
             continue;
-        GFXglyph glyph = f.glyph[c - f.first];
-        uint8_t *bitmap = f.bitmap;
+        const uint8_t *bitmap = ((uint8_t)c == GFX_CH_DEG) ? deg_bitmap[glyph.width - 3]
+                                                           : f.bitmap;
 
         uint16_t bo = glyph.bitmapOffset;
         uint8_t w = glyph.width, h = glyph.height;

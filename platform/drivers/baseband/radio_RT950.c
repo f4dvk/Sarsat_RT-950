@@ -54,10 +54,17 @@ static enum opmode        opMode      = OPMODE_FM;
  * profile is some twenty register writes, about 2 ms, at the start of the
  * look and again on the way back (user, 19/12/2026). */
 static bool               lookFm      = false;
+/* the main chip looks at a watched VFO whose modulation is not the one of
+ * the VFO in use (29/12/2026: the watch with VFOs in AM): -1 as the VFO in
+ * use, 0 FM, 1 AM -- see amRx() and mainStep */
+static int8_t             lookAm      = -1;
+static bool               othIsAm     = false;  /* the other chip: see othAm */
 static enum opmode rxMode(void) { return lookFm ? OPMODE_FM : opMode; }
 static uint16_t           gainIdle    = 0x03BE;
 static uint16_t           fmReg3D     = 0;
 static uint16_t           fmReg73     = 0;
+static uint16_t           fmReg42     = 0;     /* values of the chip out of reset */
+static uint16_t           fmReg28     = 0;
 static pthread_mutex_t    busMutex    = PTHREAD_MUTEX_INITIALIZER;
 
 /* ------------------------------------------------------------------------
@@ -286,13 +293,14 @@ static long long scHitT = 0;         /* the scan confirmed a carrier */
 #define W_AHOLD    300          /* P after the end of its carrier       */
 #define W_AFTERTX  4200         /* no watch after a transmission        */
 
-typedef struct { freq_t hz; uint8_t role; uint16_t tone; uint8_t dcs; } wMem_t;
+typedef struct { freq_t hz; uint8_t role; uint16_t tone; uint8_t dcs; uint8_t am; } wMem_t;
 
 static bool amRx(void);
 
 static volatile freq_t   wWant[3] = { 0, 0, 0 };   /* UI: P, Y, Y (0: none) */
 static volatile uint16_t wWantTone[3] = { 0, 0, 0 };  /* their CTCSS, 0.1 Hz  */
 static volatile uint8_t  wWantDcs[3]  = { 0, 0, 0 };  /* their DCS selection  */
+static volatile uint8_t  wWantAm[3]   = { 0, 0, 0 };  /* in AM (never P)      */
 static volatile uint32_t wWantSeq = 1;
 static uint32_t          wSeq     = 0;             /* applied               */
 static wMem_t            wMain[2], wOth[2];        /* besides X: main chip, other chip */
@@ -411,15 +419,17 @@ static bool wOk(freq_t f)
  * when the APRS frequency is in the watch. Applied by the rtx thread
  * (radio_getRssi, radio_enableRx). */
 bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz,
-                      const uint16_t yTone[2], const uint8_t yDcs[2])
+                      const uint16_t yTone[2], const uint8_t yDcs[2], const uint8_t yAm[2])
 {
+    uint8_t  am[3]   = { 0, (uint8_t) ((yAm && yAm[0]) ? 1 : 0), (uint8_t) ((yAm && yAm[1]) ? 1 : 0) };
     /* the APRS frequency is listened to on carrier squelch: every frame
      * must reach the decoder */
     uint16_t tone[3] = { 0, yTone ? yTone[0] : 0, yTone ? yTone[1] : 0 };
     uint8_t  dcs[3]  = { 0, yDcs  ? yDcs[0]  : 0, yDcs  ? yDcs[1]  : 0 };
     if((wWant[0] != aprs) || (wWant[1] != y1) || (wWant[2] != y2) ||
        (wWantTone[1] != tone[1]) || (wWantTone[2] != tone[2]) ||
-       (wWantDcs[1] != dcs[1]) || (wWantDcs[2] != dcs[2]))
+       (wWantDcs[1] != dcs[1]) || (wWantDcs[2] != dcs[2]) ||
+       (wWantAm[1] != am[1]) || (wWantAm[2] != am[2]))
     {
         wWant[0] = aprs;
         wWant[1] = y1;
@@ -428,6 +438,7 @@ bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz,
         {
             wWantTone[i] = tone[i];
             wWantDcs[i]  = dcs[i];
+            wWantAm[i]   = am[i];
         }
         wWantSeq++;
     }
@@ -595,9 +606,10 @@ static void mainTuneSub(freq_t hz, uint16_t tone, uint8_t dcs)
 static void setBandwidth(void);
 static void mainTune(freq_t hz)
 {
-    if(lookFm)
+    if(lookFm || (lookAm >= 0))
     {
         lookFm = false;             /* the profile of the decoder again */
+        lookAm = -1;                /* ... or the modulation of X */
         setBandwidth();
     }
     mainTuneSub(hz, (config->rxToneEn != 0) ? (uint16_t) config->rxTone : 0, config->rxDcs);
@@ -615,9 +627,14 @@ static void mainHome(long long now)
 /* The audio of the other chip: a VFO as the main chip in FM (speech
  * filters, de-emphasis, its level); the APRS frequency flat (no 300 Hz
  * high-pass, no de-emphasis), at the level of the decoders ("Gain dec") */
-static void othProfile(uint8_t role)
+static void othAm(bool am);
+static void othProfile(const wMem_t *m)
 {
     uint8_t other = otherChip();
+    uint8_t role  = m->role;
+    bool    am    = (role == W_VFO) && (m->am != 0);
+    othAm(am);
+    if(am) return;                  /* its filters and its level: othAm */
     if(role == W_VFO)
     {
         bkWrite(other, 0x2B, 0x0000);
@@ -634,7 +651,6 @@ static void othProfile(uint8_t role)
 static void othSetup(const wMem_t *m)
 {
     freq_t   hz = m->hz;
-    uint8_t  role = m->role;
     uint8_t  other = otherChip();
     uint32_t f = calFreq(hz) / 10;
     bkWrite(other, 0x13, gainIdle);
@@ -647,8 +663,9 @@ static void othSetup(const wMem_t *m)
     bkWrite(other, 0x43, 0x3028);
     bkWrite(other, 0x3D, fmReg3D);
     bkWrite(other, 0x73, fmReg73);
-    othProfile(role);
-    setSubAudioOn(other, m->tone, m->dcs, &othSub);
+    othIsAm = !((m->role == W_VFO) && (m->am != 0));   /* written in full */
+    othProfile(m);
+    setSubAudioOn(other, m->am ? 0 : m->tone, m->am ? 0 : m->dcs, &othSub);
     bkWrite(other, 0x52, 0x0292);
     bkWrite(other, 0x37, 0x9F1F);
     bkWrite(other, 0x47, 0x6042);
@@ -665,10 +682,10 @@ static void othTune(const wMem_t *m)
     uint8_t  other = otherChip();
     uint32_t f = calFreq(m->hz) / 10;
     bkWrite(other, 0x47, 0x6042);
-    othProfile(m->role);
+    othProfile(m);
     bkWrite(other, 0x39, (uint16_t) (f >> 16));
     bkWrite(other, 0x38, (uint16_t) f);
-    setSubAudioOn(other, m->tone, m->dcs, &othSub);
+    setSubAudioOn(other, m->am ? 0 : m->tone, m->am ? 0 : m->dcs, &othSub);
     bkWrite(other, 0x30, 0x0000);
     bkWrite(other, 0x30, 0xBFF1);
     secHz = m->hz;
@@ -728,7 +745,12 @@ static void wReset(freq_t mainHz)
      * look (lookFm) */
     bool vdec   = (opMode == OPMODE_DECODER) && (config->decVfo != 0);
     bool amMain = amRx();
-    bool ok = ((opMode == OPMODE_FM) || vdec) && !hfHold && wOk(mainHz) && (!amMain || vdec);
+    /* the VFO in use in AM: watched all the same since 29/12/2026 (user:
+     * "with 2 or 3 VFOs in AM, keep the dual watch"), each member with its
+     * own modulation -- the main chip takes it for the look (lookAm), the
+     * other chip is set up with it (othAm) */
+    (void) amMain;
+    bool ok = ((opMode == OPMODE_FM) || vdec) && !hfHold && wOk(mainHz);
     for(uint8_t i = 0; ok && (i < 3); i++)
     {
         freq_t hz = wWant[i];
@@ -738,8 +760,8 @@ static void wReset(freq_t mainHz)
         for(uint8_t k = 0; k < wOthN; k++)  if(wOth[k].hz == hz)  dup = true;
         if(dup) continue;
         wMem_t mb = { hz, (uint8_t) ((i == 0) ? W_APRS : W_VFO),
-                      wWantTone[i], wWantDcs[i] };
-        if(chipFor(hz) == cur) { if((!amMain || vdec) && (wMainN < 2)) wMain[wMainN++] = mb; }
+                      wWantTone[i], wWantDcs[i], (uint8_t) ((i == 0) ? 0 : wWantAm[i]) };
+        if(chipFor(hz) == cur) { if(wMainN < 2) wMain[wMainN++] = mb; }
         else                   { if(wOthN < 2)  wOth[wOthN++]   = mb; }
     }
     mAt   = -1;
@@ -751,7 +773,12 @@ static void wReset(freq_t mainHz)
     {
         bool same = secOn && (secHz == wOth[0].hz);
         if(!same) othSetup(&wOth[0]);
-        else      setSubAudioOn(otherChip(), wOth[0].tone, wOth[0].dcs, &othSub);
+        else
+        {
+            othProfile(&wOth[0]);
+            setSubAudioOn(otherChip(), wOth[0].am ? 0 : wOth[0].tone,
+                          wOth[0].am ? 0 : wOth[0].dcs, &othSub);
+        }
         oAt   = 0;
         oNext = (wOthN > 1) ? 1 : 0;
         oHold = false;
@@ -822,6 +849,13 @@ static void mainStep(long long now)
         if((opMode == OPMODE_DECODER) && (config->decVfo != 0))
         {
             lookFm = true;
+            lookAm = (int8_t) (wMain[mAt].am ? 1 : 0);
+            setBandwidth();
+        }
+        else if((wMain[mAt].am != 0) != amRx())
+        {
+            /* not the modulation of X: the profile of this VFO for the look */
+            lookAm = (int8_t) (wMain[mAt].am ? 1 : 0);
             setBandwidth();
         }
         mainTuneSub(wMain[mAt].hz, wMain[mAt].tone, wMain[mAt].dcs);
@@ -899,12 +933,16 @@ static void othStep(long long now)
  *   - the other chip leaves its member (APRS, a VFO) the same way; with no
  *     member it is switched on for the scan alone and probes at every call.
  * Nothing is probed while a VFO is heard, after a transmission, nor on the
- * main chip in AM or with a decoder kept on the VFO in use.
+ * main chip under an AM decoder (ACARS) kept on a VFO.
  * --------------------------------------------------------------------- */
 /* (out of the fast part of the flash: the probes wait on the chip anyway) */
 #define SC_COLD __attribute__((section(".coldtext"), noinline))
 #define SC_MAX     200
-#define SC_BURST   5
+#define SC_BURST   6
+/* X is left again SC_GAP after the chip came back to it (W_SLOT, 100 ms,
+ * until 29/12/2026; user: "the fastest scan possible"): W_SETTLE and a
+ * reading of its squelch still fit */
+#define SC_GAP     70
 #define SC_MARGIN  16           /* RSSI steps of 0.5 dB: 8 dB over the floor */
 #define SC_WAIT_MS 3
 #define SC_NOFLOOR 0xFFFFu
@@ -970,6 +1008,12 @@ SC_COLD uint8_t radio_rt950ScanAt(void)
     return scShow;
 }
 
+/* the frequency of a channel of the list (the screen, at each probe) */
+SC_COLD freq_t radio_rt950ScanHz(uint8_t i)
+{
+    return (i < scN) ? scHz[i] : 0;
+}
+
 SC_COLD static uint16_t scRssi(uint8_t chip, freq_t hz)
 {
     uint32_t f = calFreq(hz) / 10;
@@ -977,7 +1021,11 @@ SC_COLD static uint16_t scRssi(uint8_t chip, freq_t hz)
     bkWrite(chip, 0x38, (uint16_t) f);
     bkWrite(chip, 0x30, 0x0000);
     bkWrite(chip, 0x30, 0xBFF1);
-    delayMs(SC_WAIT_MS);
+    /* the wait gives the processor away (it was a busy loop in this thread,
+     * the one of highest priority: with a chip scanning alone, 17 ms of
+     * every 30 -- the keys and the screen lagged, user, 29/12/2026: "a long
+     * delay to change VFO or to open the menu during the scan") */
+    sleepFor(0u, SC_WAIT_MS);
     (void) bkRead(chip, 0x67);              /* may still be the last channel */
     return (uint16_t) (bkRead(chip, 0x67) & 0x01FF);
 }
@@ -1124,8 +1172,17 @@ SC_COLD static bool scBurst(uint8_t chip, long long now)
     /* for the screen: the channel kept, else the last one probed -- or the
      * following one when a burst covers the whole of a short list and ends
      * on the same channel every time */
-    if(done != 0)
+    /* The main chip probes far less often than a chip that scans alone (3
+     * bursts a second against 30 when X shares it with a look of the watch):
+     * what it probed stays 200 ms on the screen, else its channels were never
+     * seen there (user, 29/12/2026: A in AM, B scanning AM and FM channels,
+     * "the AM frequencies are not scanned" -- they were, 3 bursts a second) */
+    static long long showT = -100000;
+    if((done != 0) && (cand || (chip == cur) || ((now - showT) >= 200)))
+    {
         scShow = (cand || (last != was)) ? last : (uint8_t) ((was + 1u) % n);
+        if(chip == cur) showT = now;
+    }
     if(!cand && (done != 0)) scBack(chip, now);
     else if(!cand && (chip == cur)) applyAf();
     return cand;
@@ -1183,8 +1240,13 @@ SC_COLD static uint8_t scanStep(long long now)
      * comes first, a burst of probes (17 ms) only while nothing comes in on
      * its frequency (dwXQuiet: a beacon starts with 160 ms of carrier) */
     bool vdec = (opMode == OPMODE_DECODER) && (config->decVfo != 0);
-    if(has && ((opMode == OPMODE_FM) || vdec) && !amRx() && (mAt < 0) &&
-       ((now - mT) >= W_SLOT) && ((wMainN == 0) || (mT != scMainT)) &&
+    /* X in AM (an air-band channel the scan stopped on) is left for the
+     * probes as in FM -- they only move the frequency and read the RSSI, and
+     * only while its squelch is closed. Without that the scan went on with
+     * the other chip alone after a stop on an AM channel (user, 29/12/2026:
+     * "it only resumes on the UHF channels"). Not under ACARS kept on a VFO. */
+    if(has && ((opMode == OPMODE_FM) || (vdec && !amRx())) && (mAt < 0) &&
+       ((now - mT) >= SC_GAP) && ((wMainN == 0) || (mT != scMainT)) &&
        (!vdec || dwXQuiet(now)))
     {
         if(noiseOf(cur) <= wThr() - 1) scQ = now;
@@ -1510,6 +1572,7 @@ static bool decoderRawDiscri(void)
 
 static bool amRx(void)
 {
+    if(lookAm >= 0) return (lookAm != 0);
     return ((rxMode() == OPMODE_FM) && (config->fmAm != 0)) ||
            ((rxMode() == OPMODE_DECODER) && (config->decoder == DEC_ACARS));
 }
@@ -1577,6 +1640,32 @@ static bool ismRx(void)
     return (rxMode() == OPMODE_DECODER) && (config->decoder == DEC_ISM);
 }
 
+/* the other chip in AM for a watched VFO, or back in FM: what setBandwidth
+ * does on the main one (wide IF filter, the "STOCK" AM profile) */
+static void othAm(bool am)
+{
+    uint8_t other = otherChip();
+    if(am == othIsAm) return;
+    othIsAm = am;
+    bkWrite(other, 0x43, am ? AM_IF_WIDE : 0x3028);
+    bkWrite(other, 0x3D, am ? AM_REG3D : fmReg3D);
+    bkWrite(other, 0x31, am ? 0x0001 : 0x0000);
+    if(fmReg42 != 0) bkWrite(other, 0x42, am ? AM_REG42 : fmReg42);
+    bkWrite(other, 0x2A, am ? AM_REG2A : FM_REG2A);
+    bkWrite(other, 0x2F, am ? AM_REG2F : FM_REG2F);
+    bkWrite(other, 0x54, am ? AM_REG54 : FM_REG54);
+    bkWrite(other, 0x55, am ? AM_REG55 : FM_REG55);
+    if(fmReg28 != 0) bkWrite(other, 0x28, am ? (uint16_t) (fmReg28 & ~(1u << 8)) : fmReg28);
+    bkWrite(other, 0x73, am ? (uint16_t) (fmReg73 | (1u << 4)) : fmReg73);
+    if(am)
+    {
+        uint16_t g = (uint16_t) (0x02 + config->amBoost);
+        if(g > 15) g = 15;
+        bkWrite(other, 0x2B, 0x0500);
+        bkWrite(other, 0x48, (uint16_t) (0xB3B0 | g));
+    }
+}
+
 static void setBandwidth()
 {
     bool narrow = (rxMode() == OPMODE_FM) && (config->bandwidth == BW_12_5);
@@ -1600,8 +1689,6 @@ static void setBandwidth()
     else         writeReg(0x43, narrow ? 0x4048 : 0x3028);
     writeReg(0x3D, (raw || am) ? AM_REG3D : fmReg3D);
     {
-        static uint16_t fmReg42 = 0;        /* value of the chip out of reset */
-        static uint16_t fmReg28 = 0;
         if(fmReg42 == 0) fmReg42 = readReg(0x42);
         if(fmReg28 == 0) fmReg28 = readReg(0x28);
         uint16_t r31 = readReg(0x31);
@@ -1814,6 +1901,7 @@ void radio_rt950SatFine(bool on)
 static void startRx(freq_t freq)
 {
     lookFm = false;
+    lookAm = -1;
     rxOnHz = freq;
     rxCfgSnap(rxOnCfg);
     selectRx(freq);

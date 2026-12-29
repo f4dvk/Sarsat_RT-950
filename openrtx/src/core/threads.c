@@ -234,7 +234,8 @@ void *ui_threadFunc(void *arg)
             // the decoder runs while no VFO is heard.
             {
                 extern bool radio_rt950Watch(freq_t aprs, freq_t y1, freq_t y2, freq_t mainHz,
-                                             const uint16_t yTone[2], const uint8_t yDcs[2]);
+                                             const uint16_t yTone[2], const uint8_t yDcs[2],
+                                             const uint8_t yAm[2]);
                 extern bool sat_aprsWanted(void);
                 bool   act = false;
                 bool   fm  = (eMode == OPMODE_FM);
@@ -250,6 +251,7 @@ void *ui_threadFunc(void *arg)
                 /* each watched VFO keeps its own tone squelch */
                 uint16_t yt[2] = { 0, 0 };
                 uint8_t  yd[2] = { 0, 0 };
+                uint8_t  ya[2] = { 0, 0 };  /* in AM: watched with its modulation */
                 uint8_t a = state.settings.aprs_vfo;
                 /* two VFOs on the screen: C is not watched for voice; when it
                  * is the APRS VFO the second receiver stays on it, hidden
@@ -278,12 +280,14 @@ void *ui_threadFunc(void *arg)
                         {
                             yt[n] = c->fm.rxToneEn ? ctcss_tone[c->fm.rxTone] : 0;
                             yd[n] = c->fm.rxDcs;
+                            ya[n] = c->am ? 1 : 0;
+                            if(ya[n]) { yt[n] = 0; yd[n] = 0; }    /* no tone squelch in AM */
                             y[n++] = c->rx_frequency;
                         }
                     }
                 }
                 bool dual = radio_rt950Watch(sec, y[0], y[1], eRx,
-                                             yt, yd);
+                                             yt, yd, ya);
                 if((state.settings.aprs_fm_off == 0) && fm && (act || dual))
                     rtx_cfg.aprsListen = true;
                 /* its APRS digipeater (ISS on 145.825): the decoder on it */

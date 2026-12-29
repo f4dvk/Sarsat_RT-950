@@ -383,7 +383,7 @@ static void onPacket(const uint8_t *ax25, int len, bool fixed, void *user)
     if(in.has_course || in.has_alt)
     {
         char a[24] = "", c[24] = "";
-        if(in.has_course) snprintf(c, sizeof(c), "%03d %dkm/h ", in.course_deg, in.speed_kmh);
+        if(in.has_course) snprintf(c, sizeof(c), "%03d\xB0 %dkm/h ", in.course_deg, in.speed_kmh);
         if(in.has_alt)    snprintf(a, sizeof(a), "alt %ldm", (long) in.alt_m);
         declog_add(&e, DL_MOVE, "%s%s", c, a);
     }

@@ -1666,6 +1666,7 @@ static uint8_t   scN = 0, scAt = 0, scVfo = 0;
 static bool      scOn = false;
 static bool      scRunning = false;     /* the driver probes */
 static uint8_t   scShown = 0;           /* the channel on the screen while it does */
+static uint8_t   scQuick = 0xFF;        /* the one whose frequency alone was drawn */
 static freq_t    scKey = 0;             /* where the scanning VFO was left */
 static long long scSig = -100000, scDraw = 0;
 static bool      scStill = false;       /* it probes and the channel shown does not move */
@@ -1827,15 +1828,41 @@ static void scanTick(bool *sync_rtx)
         scShown   = scAt;
         redraw_needed = true;
     }
-    /* the channels are seen going by, ten times a second at most */
-    if(scRunning && ((now - scDraw) >= 100))
+    /* the channels are seen going by: the channel probed is taken at each
+     * frame the screen draws anyway (three a second on the status tick while
+     * the scan probes, see ui_updateFSM; at once after a key) -- no frame is
+     * asked for it */
+    if(scRunning && redraw_needed)
     {
         uint8_t a = radio_rt950ScanAt();
         if((a < scN) && (a != scShown))
         {
             scShown = a;
             scDraw  = now;
-            redraw_needed = true;
+        }
+        scQuick = scShown;
+    }
+    /* between those frames the frequency alone follows the probes, drawn by
+     * the display driver in its place (a fifth of the time of the row) */
+    else if(scRunning && mainScr && !standby)
+    {
+        extern freq_t radio_rt950ScanHz(uint8_t i);
+        extern void   rt950_scanQuick(uint8_t row, const rt950Vfo_t *v, uint8_t at, uint8_t n);
+        static long long qT = 0;
+        uint8_t a = radio_rt950ScanAt();
+        if((a < scN) && (a != scQuick) && ((now - qT) >= 40))
+        {
+            /* the channel probed, as the row of the VFO shows it */
+            static channel_t  qch;
+            static rt950Vfo_t qv;
+            if((radio_rt950ScanHz(a) != 0) && (cps_readChannel(&qch, scList[a]) == 0))
+            {
+                rt950Vfo(&qv, &qch, true, scList[a]);
+                rt950_scanQuick(scVfo, &qv, (uint8_t) (a + 1u), scN);
+            }
+            scQuick = a;
+            qT      = now;
+            scDraw  = now;          /* it moves: not "scan en cours" */
         }
     }
     /* nothing moves on the screen (one channel, a chip that waits): said so */
@@ -3169,9 +3196,19 @@ void ui_updateFSM(bool *sync_rtx)
      * runs, and the keys wait behind the queued redraws (user 2026-11-22,
      * reading POCSAG pages: ages ticking, keys lagging seconds). The status
      * tick redraws them ~3x a second; a key or a new frame draws at once. */
+    /* The same while the scan probes (29/12/2026): a frame of the main
+     * screen takes 60 ms, 140 when the row of the scanning VFO changes, and
+     * the keyboard is read between two frames only -- at ten frames a second
+     * the keys were read 9 times a second (user: "a variable keyboard lag
+     * during the scan"). The level shown means little while a chip probes. */
+    #ifdef PLATFORM_RT950
+    bool scanSlow = scRunning && ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM));
+    #else
+    bool scanSlow = false;
+    #endif
     if((event.type == EVENT_STATUS) &&
        ((state.ui_screen == MAIN_DECODER) || (state.ui_screen == MENU_HISTORY) ||
-        (state.ui_screen == MAIN_SARSAT)))
+        (state.ui_screen == MAIN_SARSAT) || scanSlow))
     {
         static long long slowDrawT = 0;
         static uint32_t  slowSeq   = 0;
@@ -5156,7 +5193,25 @@ void ui_updateFSM(bool *sync_rtx)
             if((dv >= VOL_STEP) || (dv <= -VOL_STEP)) { volRef = vk; volMoved = true; }
         }
         bool sqlForced = state.monitor || (state.settings.sqlLevel == 0);
-        bool sqlLight = rtx_rxSquelchOpen() && !_ui_quietSquelch() && !sqlForced;
+        bool sqlQuiet = _ui_quietSquelch();
+#ifdef PLATFORM_RT950
+        /* a VFO heard in FM lights the screen for BLTime, as without an APRS
+         * VFO -- with one, every open squelch was "quiet" and a voice on A, B
+         * or C left the screen dark (user, 29/12/2026: "the screen should
+         * light up on a reception for BL time; on an APRS frame, as the popup
+         * delay says"). Only the APRS frequency itself stays quiet: its
+         * frames light the screen for the time of their popup. */
+        if(sqlQuiet && (state.channel.mode == OPMODE_FM))
+        {
+            extern freq_t radio_rt950Heard(void);
+            bool   act = false;
+            freq_t ap  = rt950_aprsVfoFreq(&state, &act);
+            freq_t h   = radio_rt950Heard();
+            if(act) ap = state.channel.rx_frequency;     /* the APRS VFO is the one in use */
+            if((h != 0) && (h != ap) && !cps_rd55_isAprsFreq(h)) sqlQuiet = false;
+        }
+#endif
+        bool sqlLight = rtx_rxSquelchOpen() && !sqlQuiet && !sqlForced;
 #ifdef PLATFORM_RD55
         // an SSTV picture on the air keeps the screen on: it shows its progress
         if(sstvsend_state() == SSTVSEND_TX) volMoved = true;
