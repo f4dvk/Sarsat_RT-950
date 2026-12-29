@@ -206,6 +206,28 @@ static bool inWindow(uint32_t address, size_t len)
            inRange(address, len, HIST_START, HIST_END);
 }
 
+/* bench (console F, bt_RT950.c): any part of the external flash read as it
+ * is, to keep a copy on the PC before a way back to the stock firmware */
+int rt950_flashRaw(uint32_t address, void *data, size_t len)
+{
+    if((address >= FLASH_SIZE) || (len > (FLASH_SIZE - address))) return -EINVAL;
+    return nvm_devRead(&rawFlash, address, data, len);
+}
+
+/* bench (console X): the way back for that copy. 32 bytes written as they
+ * are; the 4 KB sector is erased first when the address is its first byte,
+ * so a sector is always given whole, from its start. Read back and compared */
+__attribute__((section(".coldtext"), noinline))
+int rt950_flashPut(uint32_t address, const uint8_t *data)
+{
+    uint8_t chk[32];
+    if((address >= FLASH_SIZE) || (32u > (FLASH_SIZE - address))) return -EINVAL;
+    if(((address & 0xFFFu) == 0u) && (nvm_devErase(&rawFlash, address, 4096u) < 0)) return -EIO;
+    if(nvm_devWrite(&rawFlash, address, data, 32u) < 0) return -EIO;
+    if(nvm_devRead(&rawFlash, address, chk, 32u) < 0) return -EIO;
+    return (memcmp(chk, data, 32u) == 0) ? 0 : -EIO;
+}
+
 static int guard_read(const struct nvmDevice *dev, uint32_t address, void *data, size_t len)
 {
     (void) dev;

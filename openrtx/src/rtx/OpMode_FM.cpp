@@ -268,6 +268,44 @@ static uint8_t          aprsQSrc    = 0;       // 0 digi/KISS, 1 ack, 2 report
 static aprs_digi_t      aprsDigiSt;
 static kiss_rx_t        aprsKissRx;
 static uint8_t          aprsDigiMode = 0;       // copies of the rtx status for the tap
+
+/*
+ * Frames of a burst: the digipeater keeps the ones heard while the slot above
+ * is taken (a frame waiting for the channel, or on the air) and sends them one
+ * at a time once the channel is free. Oldest first; a frame waiting for more
+ * than DIGIQ_MAX_MS is not sent any more, and a frame longer than DIGIQ_LEN
+ * is only repeated when the slot is free. Filled and emptied by the rtx
+ * thread only.
+ */
+#define DIGIQ_N       4
+#define DIGIQ_LEN     256
+#define DIGIQ_MAX_MS  30000
+static uint8_t          digiQBuf[DIGIQ_N][DIGIQ_LEN];
+static uint16_t         digiQLen[DIGIQ_N];
+static uint32_t         digiQAt[DIGIQ_N];
+static uint8_t          digiQHead  = 0;         // oldest frame
+static uint8_t          digiQCount = 0;
+
+static void digiQClear() { digiQHead = 0; digiQCount = 0; }
+
+// oldest frame still worth sending into the slot; false when none
+static bool digiQPop(uint32_t now)
+{
+    while(digiQCount != 0)
+    {
+        uint8_t  i   = digiQHead;
+        uint16_t len = digiQLen[i];
+        bool     ok  = (now - digiQAt[i]) <= DIGIQ_MAX_MS;
+        digiQHead = (uint8_t) ((digiQHead + 1) % DIGIQ_N);
+        digiQCount--;
+        if(!ok) continue;
+        memcpy(aprsQFrame, digiQBuf[i], len);
+        aprsQSrc = 0;
+        aprsQLen = len;
+        return true;
+    }
+    return false;
+}
 static bool             aprsKissOn   = false;
 
 // USB serial port (STM32 targets); the emulator has none
@@ -294,12 +332,30 @@ static void aprsFrameTap(const uint8_t *ax25, int len)
         int n = kiss_encode(ax25, len, k, sizeof(k));
         if(n > 0) vcom_writeBlock(k, (size_t) n);
     }
-    if((aprsDigiMode != 0) && (aprsQLen == 0) && aprstx_callOk(state.settings.callsign))
+    if((aprsDigiMode != 0) && aprstx_callOk(state.settings.callsign))
     {
-        int n = aprs_digi_process(&aprsDigiSt, aprsDigiMode, state.settings.callsign,
-                                  aprs_cfgSsid(&state.settings), ax25, len,
-                                  (uint32_t) getTick(), aprsQFrame, sizeof(aprsQFrame));
-        if(n > 0) { aprsQLen = (uint16_t) n; aprsQSrc = 0; }
+        uint32_t now = (uint32_t) getTick();
+        if((aprsQLen == 0) && (digiQCount == 0))
+        {
+            int n = aprs_digi_process(&aprsDigiSt, aprsDigiMode, state.settings.callsign,
+                                      aprs_cfgSsid(&state.settings), ax25, len,
+                                      now, aprsQFrame, sizeof(aprsQFrame));
+            if(n > 0) { aprsQLen = (uint16_t) n; aprsQSrc = 0; }
+        }
+        else if(digiQCount < DIGIQ_N)
+        {
+            // slot taken: behind the frames already waiting
+            uint8_t i = (uint8_t) ((digiQHead + digiQCount) % DIGIQ_N);
+            int n = aprs_digi_process(&aprsDigiSt, aprsDigiMode, state.settings.callsign,
+                                      aprs_cfgSsid(&state.settings), ax25, len,
+                                      now, digiQBuf[i], DIGIQ_LEN);
+            if(n > 0)
+            {
+                digiQLen[i] = (uint16_t) n;
+                digiQAt[i]  = now;
+                digiQCount++;
+            }
+        }
     }
 }
 
@@ -800,6 +856,7 @@ void OpMode_FM::startAprs()
     const decoder_t *dec = decoder_get(DEC_APRS);
 
     aprs_digi_init(&aprsDigiSt);
+    digiQClear();
     kiss_rx_init(&aprsKissRx);
     dec_aprs_setTap(aprsFrameTap);
     dec_aprs_setOpen(true);
@@ -1739,6 +1796,10 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
             }
             if(n > 0) aprsQLen = (uint16_t) n;
         }
+
+        // next frame of a burst kept by the digipeater, after the acks
+        if(aprsDigiMode == 0) digiQClear();
+        else if((aprsQLen == 0) && (status->opStatus == RX)) digiQPop((uint32_t) now);
 
         bool queued = (aprsQLen != 0) && !aprsQOnAir;
 

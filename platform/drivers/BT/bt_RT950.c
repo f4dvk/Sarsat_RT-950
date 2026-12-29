@@ -141,6 +141,17 @@ volatile uint8_t  rt950_dumpReq = 0;
 volatile uint8_t  rt950_traceOn = 0;
 static volatile uint8_t ramCheckReq = 0;
 static volatile uint8_t memReq = 0;
+/* 'F' sss nnn (hex): the external flash from sector sss (4 KB each), nnn
+ * sectors, printed 32 bytes a line: "FD address data sum", then "FE address".
+ * A copy for the PC (settings, channels, factory calibration) */
+static volatile uint32_t flashReq = 0;
+/* 'X' aaaaaa + 64 hex digits + ss: 32 bytes written at that address (the
+ * sector erased first at its first byte), ss = sum of the 3 address bytes and
+ * of the 32 others. Answer "FW address" or "FX address". X FFFFFF + the same
+ * length of zeros: the radio restarts (the settings are read again) */
+static volatile uint8_t putReq = 0;
+static uint32_t putAddr;
+static uint8_t  putBuf[33];
 static volatile int8_t  sstvBenchReq = -1;    /* ESC ! J m: SSTV TX workload, mode m */
 volatile int8_t rt950_capChan = -1;          /* bench: console S */
 /* bench: SI4732 (console H + 6 hex digits: mode in the top 4 bits, value in
@@ -160,7 +171,7 @@ static bool consoleCommand(char c)
         case 1: if(c == '!')  { st = 2; return true; } st = 0; return false;
         case 2:
             cmd = c;
-            st  = ((c == 'W') || (c == 'R') || (c == 'H') || (c == 'K')) ? 10 : 3;
+            st  = ((c == 'W') || (c == 'R') || (c == 'H') || (c == 'K') || (c == 'F') || (c == 'X')) ? 10 : 3;
             return true;
         case 10: case 11: case 12: case 13: case 14: case 15:
         {
@@ -173,7 +184,9 @@ static bool consoleCommand(char c)
             if(++st == 16)
             {
                 st = 0;
-                if(cmd == 'H') hfReq = 0x80000000u | (acc & 0x00FFFFFFu);
+                if(cmd == 'X') { if(putReq == 0) { putAddr = acc & 0x00FFFFFFu; st = 20; } }
+                else if(cmd == 'H') hfReq = 0x80000000u | (acc & 0x00FFFFFFu);
+                else if(cmd == 'F') flashReq = 0x80000000u | (acc & 0x00FFFFFFu);
                 else if(cmd == 'K')
                 {
                     /* bench: K + port (0A..0E) + pin (hex) + 00 / 01 */
@@ -191,6 +204,23 @@ static bool consoleCommand(char c)
             return true;
         }
         default:
+            if(st >= 20)
+            {
+                /* the 66 hex digits of an X: anything else gives it up */
+                uint8_t v = (c >= '0' && c <= '9') ? (uint8_t) (c - '0')
+                          : (c >= 'A' && c <= 'F') ? (uint8_t) (c - 'A' + 10) : 0xFF;
+                uint8_t n = (uint8_t) (st - 20);
+                if(v == 0xFF) { st = 0; return true; }
+                putBuf[n >> 1] = (uint8_t) ((putBuf[n >> 1] << 4) | v);
+                if(++st == 86)
+                {
+                    uint8_t sum = (uint8_t) (putAddr + (putAddr >> 8) + (putAddr >> 16));
+                    for(uint8_t i = 0; i < 32; i++) sum = (uint8_t) (sum + putBuf[i]);
+                    st = 0;
+                    if(sum == putBuf[32]) putReq = 1;
+                }
+                return true;
+            }
             st = 0;
             if((cmd == 'P') && (c == '0')) gpio_clearPin(GPIOB, 9);
             if((cmd == 'P') && (c == '1')) gpio_setPin(GPIOB, 9);
@@ -474,6 +504,32 @@ void rd55bt_task(void)
         }
         free(buf);
         free(m);
+    }
+    if(putReq)
+    {
+        extern int rt950_flashPut(uint32_t address, const uint8_t *data);
+        if(putAddr == 0x00FFFFFFu) NVIC_SystemReset();
+        rt950_log((rt950_flashPut(putAddr, putBuf) == 0) ? "FW %06lX" : "FX %06lX", (unsigned long) putAddr);
+        putReq = 0;
+    }
+    if(flashReq)
+    {
+        extern int rt950_flashRaw(uint32_t address, void *data, size_t len);
+        uint32_t rq = flashReq, a = ((rq >> 12) & 0xFFFu) << 12, end = a + ((rq & 0xFFFu) << 12);
+        flashReq = 0;
+        for(; a < end; a += 32)
+        {
+            uint8_t b[32];
+            char    l[96];
+            int     k = snprintf(l, sizeof(l), "FD %06lX ", (unsigned long) a);
+            uint8_t sum = 0;
+            if(rt950_flashRaw(a, b, sizeof(b)) < 0) { rt950_log("FX %06lX", (unsigned long) a); break; }
+            for(uint8_t i = 0; i < 32; i++) { k += snprintf(l + k, sizeof(l) - (size_t) k, "%02X", b[i]); sum = (uint8_t) (sum + b[i]); }
+            snprintf(l + k, sizeof(l) - (size_t) k, " %02X", sum);
+            rt950_log("%s", l);
+            if((a & 0xFFFu) == 0xFE0u) sleepFor(0u, 5u);
+        }
+        rt950_log("FE %06lX", (unsigned long) a);
     }
     if(memReq)
     {

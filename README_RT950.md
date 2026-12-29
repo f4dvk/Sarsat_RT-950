@@ -629,6 +629,11 @@ modification du seul script d'édition de liens, supprimer
 
 Appli Android : `cd android && ANDROID_HOME=~/Android/Sdk ./gradlew assembleDebug`.
 
+Les trames à répéter attendent leur tour : quand le canal est occupé ou que
+le poste émet déjà, jusqu'à quatre trames sont gardées en file et partent
+l'une après l'autre dès que le canal est libre. Une trame qui attend depuis
+plus de 30 s est abandonnée.
+
 ## Flasher
 
 Par le câble de programmation, depuis un navigateur avec la page
@@ -645,8 +650,36 @@ la batterie, tenir les deux touches latérales du bas, remettre la batterie en
 les tenant (mode UPDATE ; éprouvé sur un poste qui redémarrait en boucle),
 puis la même commande avec `--ptt`. Le chargeur d'usine (12 Ko en 0x08000000) n'est jamais réécrit.
 
-Retour au firmware d'usine : flasher son .BTF de la même façon. Il n'est pas
-dans ce dépôt (c'est le firmware de Radtel).
+### Retour au firmware d'usine
+
+Chaque release joint `sarsat_rt950_retour_usine_unique.BTF` : le firmware
+Radtel V0.30 suivi d'un petit programme (`tools/usine_unique/`, 428 octets)
+qui, au premier démarrage, remet les octets d'option du microcontrôleur comme
+à la sortie d'usine (96 Ko de RAM au lieu des 224 Ko que notre firmware
+active), redémarre, puis laisse la place au firmware Radtel. Il se flashe
+comme un firmware, par la page ou par `firmware_upload.py`. Essayé sur un
+poste le 29 décembre 2026. Si la remise des octets d'option échoue, la LED
+verte clignote et le chargeur reste utilisable.
+
+Pour le refaire à partir d'un autre fichier Radtel :
+
+```
+python3 tools/rt950_usine_unique.py RT_950Pro_Vx.BTF retour.BTF
+```
+
+Les réglages, les canaux et les calibrations de notre firmware restent dans
+la flash externe (0x062000–0x071FFF) : ils se retrouvent en reflashant notre
+firmware. Le firmware Radtel écrit en revanche dans sa propre zone et efface
+au moins le secteur 0x021000, qui tombe dans l'image SSTV reçue. Pour garder
+une copie de tout avant de changer de firmware, et la remettre ensuite (la
+console du câble, commandes `ESC ! F` et `ESC ! X`) :
+
+```
+python3 tools/rt950_flash_sauve.py /dev/ttyUSB0 000 090 sauvegarde.bin
+python3 tools/rt950_flash_remet.py /dev/ttyUSB0 sauvegarde.bin 000 090 --reset
+```
+
+La remise ne réécrit que les secteurs qui diffèrent de la copie.
 
 ## Restes de mise au point
 
