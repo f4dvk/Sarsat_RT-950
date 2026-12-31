@@ -145,6 +145,10 @@ static volatile uint8_t memReq = 0;
  * sectors, printed 32 bytes a line: "FD address data sum", then "FE address".
  * A copy for the PC (settings, channels, factory calibration) */
 static volatile uint32_t flashReq = 0;
+/* 'V' b sss nn (hex): the fast read of the pictures against the usual one,
+ * divider code b (2 = /8, 3 = /16, 4 = /32), nn sectors from sss:
+ * "FV sector bad msFast msSlow" for each */
+static volatile uint32_t fastReq = 0;
 /* 'X' aaaaaa + 64 hex digits + ss: 32 bytes written at that address (the
  * sector erased first at its first byte), ss = sum of the 3 address bytes and
  * of the 32 others. Answer "FW address" or "FX address". X FFFFFF + the same
@@ -171,7 +175,7 @@ static bool consoleCommand(char c)
         case 1: if(c == '!')  { st = 2; return true; } st = 0; return false;
         case 2:
             cmd = c;
-            st  = ((c == 'W') || (c == 'R') || (c == 'H') || (c == 'K') || (c == 'F') || (c == 'X')) ? 10 : 3;
+            st  = ((c == 'W') || (c == 'R') || (c == 'H') || (c == 'K') || (c == 'F') || (c == 'X') || (c == 'V')) ? 10 : 3;
             return true;
         case 10: case 11: case 12: case 13: case 14: case 15:
         {
@@ -187,6 +191,7 @@ static bool consoleCommand(char c)
                 if(cmd == 'X') { if(putReq == 0) { putAddr = acc & 0x00FFFFFFu; st = 20; } }
                 else if(cmd == 'H') hfReq = 0x80000000u | (acc & 0x00FFFFFFu);
                 else if(cmd == 'F') flashReq = 0x80000000u | (acc & 0x00FFFFFFu);
+                else if(cmd == 'V') fastReq = 0x80000000u | (acc & 0x00FFFFFFu);
                 else if(cmd == 'K')
                 {
                     /* bench: K + port (0A..0E) + pin (hex) + 00 / 01 */
@@ -511,6 +516,20 @@ void rd55bt_task(void)
         if(putAddr == 0x00FFFFFFu) NVIC_SystemReset();
         rt950_log((rt950_flashPut(putAddr, putBuf) == 0) ? "FW %06lX" : "FX %06lX", (unsigned long) putAddr);
         putReq = 0;
+    }
+    if(fastReq)
+    {
+        extern int rt950_flashFastTest(uint32_t address, uint8_t br, uint32_t *msFast, uint32_t *msSlow);
+        uint32_t rq = fastReq, sec = (rq >> 8) & 0xFFFu, n = rq & 0xFFu;
+        uint8_t  br = (uint8_t) ((rq >> 20) & 7u);
+        fastReq = 0;
+        for(uint32_t k = 0; k < n; k++)
+        {
+            uint32_t mf = 0, ms = 0;
+            int bad = rt950_flashFastTest((sec + k) << 12, br, &mf, &ms);
+            rt950_log("FV %03lX %d %lu %lu", (unsigned long) (sec + k), bad, (unsigned long) mf, (unsigned long) ms);
+        }
+        rt950_log("FW end");
     }
     if(flashReq)
     {

@@ -169,7 +169,7 @@ def main():
 
     p565 = ((pal[:, 0] >> 3) << 11) | ((pal[:, 1] >> 2) << 5) | (pal[:, 2] >> 3)
     def table(name, typ, vals, per, fmt):
-        s = "const %s %s[%d] =\n{\n" % (typ, name, len(vals))
+        s = "%s %s %s[%d] =\n{\n" % ("FB_LUT_Q" if name == "fbLut" else "const", typ, name, len(vals))
         for i in range(0, len(vals), per):
             s += "    " + ", ".join(fmt % int(v) for v in vals[i:i + per]) + ",\n"
         return s + "};\n\n"
@@ -178,7 +178,12 @@ def main():
          " * Written by tools/fb_palette.py from the colours of the UI sources: do not\n"
          " * edit, run the tool again after a change of the theme.\n */\n"
          "#ifndef FB_PALETTE_H\n#define FB_PALETTE_H\n\n#include <stdint.h>\n\n"
-         "extern const uint16_t fbPalette[256];\nextern const uint8_t  fbLut[8192];\n"
+         "/* fbLut is read for every pixel drawn. On the RT-950 it lives in the RAM (a\n"
+         " * copy from the flash at start, .data): 8 KB less in the first 128 KB of the\n"
+         " * flash, the only ones read without wait states, and the RAM is as fast */\n"
+         "#ifdef PLATFORM_RT950\n#define FB_LUT_Q __attribute__((section(\".data.fbLut\")))\n"
+         "#else\n#define FB_LUT_Q const\n#endif\n\n"
+         "extern const uint16_t fbPalette[256];\nextern FB_LUT_Q uint8_t fbLut[8192];\n"
          "extern const uint8_t  fbFrom332[256];\n\n"
          "/* the tables themselves, in the one file that defines FB_PALETTE_IMPL */\n"
          "#ifdef FB_PALETTE_IMPL\n\n"

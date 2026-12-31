@@ -65,7 +65,9 @@ extern void    radio_rt950SatFine(bool on);
 extern uint8_t radio_rt950TxApc(void);
 
 #define SPAN_S      (36.0 * 3600.0)     /* passes looked for, ahead          */
-#define WORK_MS     12                  /* pass search at each tick          */
+#define WORK_MS     12                  /* pass search at each tick: a key   */
+#define WORK_FAST   55                  /*   lately or a satellite followed, */
+#define KEY_QUIET   800                 /*   else (30/12/2026)               */
 #define RETUNE_HZ   250                 /* the Doppler step that retunes     */
 #define CORR_STEP   250
 #define CORR_MAX    20000
@@ -83,6 +85,20 @@ typedef struct
 }
 item_t;
 
+/* the passes found, kept while the screen is closed (30/12/2026): the same
+ * table and the same place give them back at once */
+typedef struct
+{
+    uint32_t aos;                       /* UTC, s; 0: none kept              */
+    uint16_t dur, tcaOff;               /* s after aos                       */
+    uint16_t maxEl, aosAz, losAz;       /* 1/100 degree                      */
+}
+keep_t;
+
+static keep_t    keep[SATT_MAX];
+static uint32_t  keepGen = 0;
+static bool      keepOk  = false;
+
 static item_t   *items    = NULL;
 static uint8_t   nItems   = 0;
 static uint32_t  itemsGen = 0;
@@ -91,9 +107,15 @@ static uint8_t   order[SATT_MAX];
 static uint8_t   cursor   = 0;          /* in order[]                        */
 static uint8_t   scroll   = 0;
 static uint32_t  selNorad = 0;
+static bool      userSel  = false;      /* the cursor was moved by hand      */
 static uint8_t   rr       = 0;          /* the item the search works on      */
 static uint8_t   workIdx  = 0xFF;
 static sat_sgp4_t work;
+static long long keyAt    = -100000;    /* the last key                      */
+static long long calcT0   = 0;          /* bench: the search, timed          */
+static bool      calcRun  = false;
+static uint32_t  calcTicks = 0, calcWork = 0;
+extern uint32_t  sat_evalCount;
 static bool      fromMenu = false;
 static bool      isOpen   = false;
 static bool      ovReady  = false;      /* SGP4 and the plot in the RAM area */
@@ -168,6 +190,46 @@ static void passesRestart(double now)
         if(items[i].init == SAT_OK) sat_passStart(&items[i].p, now, SPAN_S);
     ptAos = ptLos = 0;
     npts  = 0;
+    keepOk = false;
+}
+
+static void keepSave(void)
+{
+    keepOk = false;
+    if(items == NULL) return;
+    for(uint8_t i = 0; i < SATT_MAX; i++)
+    {
+        keep[i].aos = 0;
+        if(i >= nItems) continue;
+        const sat_pass_t *p = &items[i].p;
+        if((items[i].init != SAT_OK) || (p->state != SAT_PS_DONE)) continue;
+        double d = p->los - p->aos, c = p->tca - p->aos;
+        if((p->aos < 1.0) || (d < 0.0) || (d > 65535.0) || (c < 0.0) || (c > 65535.0)) continue;
+        keep[i].aos    = (uint32_t) p->aos;
+        keep[i].dur    = (uint16_t) d;
+        keep[i].tcaOff = (uint16_t) c;
+        keep[i].maxEl  = (uint16_t) (p->maxEl * 100.0f + 0.5f);
+        keep[i].aosAz  = (uint16_t) (p->aosAz * 100.0f + 0.5f);
+        keep[i].losAz  = (uint16_t) (p->losAz * 100.0f + 0.5f);
+        keepOk = true;
+    }
+    keepGen = itemsGen;
+}
+
+static bool keepLoad(uint8_t i, sat_pass_t *p, double now)
+{
+    if(!keepOk || !obsOk || (i >= SATT_MAX) || (keep[i].aos == 0)) return false;
+    double los = (double) keep[i].aos + (double) keep[i].dur;
+    if(los <= now) return false;
+    sat_passStart(p, now, SPAN_S);
+    p->aos   = (double) keep[i].aos;
+    p->los   = los;
+    p->tca   = p->aos + (double) keep[i].tcaOff;
+    p->maxEl = (float) keep[i].maxEl / 100.0f;
+    p->aosAz = (float) keep[i].aosAz / 100.0f;
+    p->losAz = (float) keep[i].losAz / 100.0f;
+    p->state = SAT_PS_DONE;
+    return true;
 }
 
 /* where the station is, looked at every 10 s: the passes again when it
@@ -204,6 +266,7 @@ static void load(double now, bool *sync_rtx)
     uint32_t g = satt_gen();
     if((items != NULL) && (g == itemsGen)) return;
     if(tracking) trackStop(sync_rtx);
+    if(keepGen != g) keepOk = false;
     itemsGen = g;
     free(items);
     items   = NULL;
@@ -219,7 +282,10 @@ static void load(double now, bool *sync_rtx)
         item_t *it = &items[i];
         if(!satt_head(i, &it->h)) { it->init = SAT_E_ELEM; continue; }
         it->init = (int8_t) sat_init(&work, &it->h.el);
-        if((it->init == SAT_OK) && (now > 0.0)) sat_passStart(&it->p, now, SPAN_S);
+        if((it->init == SAT_OK) && (now > 0.0))
+        {
+            if(!keepLoad(i, &it->p, now)) sat_passStart(&it->p, now, SPAN_S);
+        }
         else it->p.state = SAT_PS_START;
     }
     nItems = n;
@@ -252,25 +318,44 @@ static void search(double now)
 {
     if(!obsOk || (now <= 0.0) || (nItems == 0)) return;
     long long t0 = getTick();
-    uint8_t idle = 0;
-    while((idle < nItems) && ((getTick() - t0) < WORK_MS))
+    long long budget = (tracking || ((t0 - keyAt) < KEY_QUIET)) ? WORK_MS : WORK_FAST;
+    while((getTick() - t0) < budget)
     {
-        if(rr >= nItems) rr = 0;
-        item_t *it = &items[rr];
-        if(!needWork(it, now))
+        /* the lines on the screen first, then the others in turn */
+        uint8_t pick = 0xFF;
+        for(uint8_t r = 0; (r < RT950_SAT_ROWS) && (scroll + r < nItems); r++)
         {
-            rr = (uint8_t) ((rr + 1) % nItems);
-            idle++;
-            continue;
+            uint8_t i = order[scroll + r];
+            if((i < nItems) && needWork(&items[i], now)) { pick = i; break; }
         }
-        idle = 0;
-        if(workIdx != rr)
+        for(uint8_t n = 0; (pick == 0xFF) && (n < nItems); n++)
+        {
+            if(rr >= nItems) rr = 0;
+            if(needWork(&items[rr], now)) pick = rr;
+            else rr = (uint8_t) ((rr + 1) % nItems);
+        }
+        if(pick == 0xFF)
+        {
+            if(calcRun)
+            {
+                calcRun = false;
+                rt950_log("SAT calc %lu ms, %u sat, %lu pos, %lu ticks, %lu ms worked",
+                          (unsigned long) (getTick() - calcT0), nItems, (unsigned long) sat_evalCount,
+                          (unsigned long) calcTicks, (unsigned long) calcWork);
+            }
+            return;
+        }
+        if(!calcRun) { calcRun = true; calcT0 = t0; calcTicks = 0; calcWork = 0; sat_evalCount = 0; }
+        item_t *it = &items[pick];
+        if(workIdx != pick)
         {
             (void) sat_init(&work, &it->h.el);
-            workIdx = rr;
+            workIdx = pick;
         }
-        if(sat_passStep(&it->p, &work, &obs, 3)) rr = (uint8_t) ((rr + 1) % nItems);
+        (void) sat_passStep(&it->p, &work, &obs, 3);
     }
+    calcTicks++;
+    calcWork += (uint32_t) (getTick() - t0);
 }
 
 /* the list order: in view by set, then by rise, then the others */
@@ -311,7 +396,9 @@ static void sortItems(double now)
         key[j + 1]   = k;
         order[j + 1] = o;
     }
-    /* the cursor stays on the same satellite */
+    /* the cursor stays on the same satellite once it was moved by hand;
+     * until then on the first line, the next one in view (30/12/2026) */
+    if(!userSel) selNorad = (nItems > 0) ? items[order[0]].h.norad : 0;
     for(uint8_t i = 0; i < nItems; i++)
         if(items[order[i]].h.norad == selNorad) { cursor = i; break; }
     if(cursor >= nItems) cursor = 0;
@@ -709,6 +796,7 @@ void sat_open(ui_state_t *ui, bool *sync_rtx)
     (void) ui;
     fromMenu        = (state.ui_screen == MENU_TOP);
     tracking        = false;
+    userSel         = false;
     isOpen          = true;
     obsAt           = -100000;
     state.txDisable = true;
@@ -731,6 +819,7 @@ static void satClose(ui_state_t *ui, bool *sync_rtx)
     }
     rt950_ovSatRelease();
     ovReady = false;
+    keepSave();
     free(items);
     items           = NULL;
     nItems          = 0;
@@ -797,6 +886,7 @@ void sat_tick(bool *sync_rtx)
 void sat_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
 {
     if(msg.keys == 0) return;
+    keyAt = getTick();
     if(!ovReady)
     {
         if(msg.keys & KEY_ESC) satClose(ui, sync_rtx);
@@ -858,6 +948,7 @@ void sat_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
         if(msg.keys & KEY_DOWN) cursor = (uint8_t) ((cursor + 1) % nItems);
         else                    cursor = (uint8_t) ((cursor + nItems - 1) % nItems);
         selNorad = items[order[cursor]].h.norad;
+        userSel  = true;
     }
     else if((msg.keys & KEY_ENTER) && !msg.long_press)
     {

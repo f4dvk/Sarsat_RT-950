@@ -367,6 +367,23 @@ void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n)
     directSend(row, offX, (int16_t) n);
 }
 
+#ifdef PLATFORM_RT950
+/* A row of the framebuffer in the points of the panel: n lines (1 or 2, what
+ * that row takes on the panel) of 240 points each, in full colour. The
+ * framebuffer gets the nearest indexes of the first line, two points out of
+ * three, as for any row sent straight to the panel. */
+void display_directNative(uint8_t row, const uint16_t *pix, uint8_t n, const void *fb);
+
+void gfx_drawRowNative(int16_t y, const uint16_t *pix, uint8_t n)
+{
+    if((y < 0) || (y >= gfx_scrH) || (n == 0)) return;
+    int16_t  row = y + offY;
+    uint8_t *to  = &framebuffer[row * CONFIG_SCREEN_WIDTH];
+    for(uint16_t i = 0; i < CONFIG_SCREEN_WIDTH; i++) to[i] = _word2fb(pix[(i * 3u) / 2u]);
+    display_directNative((uint8_t) row, pix, n, framebuffer);
+}
+#endif
+
 void gfx_drawImage565Direct(point_t pos, uint16_t w, uint16_t h, const uint16_t *pix,
                             int16_t skip)
 {

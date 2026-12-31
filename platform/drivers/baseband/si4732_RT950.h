@@ -49,6 +49,7 @@ typedef struct
     uint8_t  seekUp;        /* ...up or down,                                  */
     uint16_t seekStep;      /* by this spacing (kHz),                          */
     uint32_t seekLo, seekHi;/* inside these limits (kHz), wrapping             */
+    uint8_t  agc;           /* 0 automatic gain, 1..7 fixed gain (si4732_setAgc) */
 }
 si4732_req_t;
 
@@ -75,6 +76,11 @@ uint32_t si4732_request(const si4732_req_t *r);
 void     si4732_getRequest(si4732_req_t *r);
 void     si4732_getStatus(si4732_stat_t *st);
 
+/* FM broadcast, RDS: the name of the station (8 characters, empty until
+ * received) and its text (64 at most); true while the chip is locked on
+ * the RDS of the station */
+bool     si4732_rds(char ps[9], char rt[65]);
+
 /* Below: the chip itself, for the service thread only. */
 
 /* reset, power up in that mode (the patch loaded for LSB / USB); false when
@@ -94,6 +100,10 @@ bool si4732_tune(uint32_t khz);
  * by stepKhz; *khz: where it stopped */
 bool si4732_seek(bool up, uint32_t loKhz, uint32_t hiKhz, uint16_t stepKhz, uint32_t *khz);
 bool si4732_setBfo(int16_t hz);
+
+/* the gain: 0 automatic (the chip as it starts), or fixed by hand, 1 the
+ * lowest .. 7 the highest -- in SSB the automatic volume is then off too */
+bool si4732_setAgc(uint8_t level);
 
 /* volume 0..63 */
 bool si4732_setVolume(uint8_t vol);

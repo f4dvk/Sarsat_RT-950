@@ -69,6 +69,11 @@ bool sstv_shotInto(sstv_pix_t *dst);
  * the 40 KB were not there with the receiver in FM (user, 19/12/2026). */
 bool sstv_shotLine(const sstv_shot_t *s, uint16_t oy, sstv_pix_t *row);
 
+/* RT-950: row `p` of the picture brought to outW x outH, from the picture
+ * stored itself (RGB565). */
+bool sstv_shotLineN(const sstv_shot_t *s, uint16_t p, uint16_t outW, uint16_t outH,
+                    uint16_t *row);
+
 /* Told by sstv_shots.c when the stored picture is back in the view buffer
  * (dec_sstv.cpp: the view belongs to the decoder). */
 void sstv_viewRestored(const char *mode, uint16_t srcH);

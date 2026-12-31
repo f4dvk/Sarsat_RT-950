@@ -206,6 +206,89 @@ static bool inWindow(uint32_t address, size_t len)
            inRange(address, len, HIST_START, HIST_END);
 }
 
+/*
+ * Fast read, for the pictures only (user, 30/12/2026: the picture of the
+ * history in the points of the panel, and sooner on the screen). The pins of
+ * the flash are those of SPI2: for the time of one read they are handed to
+ * the peripheral, which clocks 7.5 MHz with clean edges (APB1 60 MHz / 8)
+ * where the bit-bang gives ~0.5 MHz, then given back (bench of 30/12/2026,
+ * console V: 1.15 MB read both ways at / 8 and at / 16, not one byte apart;
+ * 300 KB/s against 23). The settings and the
+ * channels stay on the bit-bang: a wrong point in a picture is seen and
+ * harmless, a wrong byte in the settings is not.
+ */
+static uint8_t fastByte(uint8_t out)
+{
+    while((SPI2->SR & (1u << 1)) == 0) ;        /* TXE */
+    *((volatile uint8_t *) &SPI2->DR) = out;
+    while((SPI2->SR & (1u << 0)) == 0) ;        /* RXNE */
+    return *((volatile uint8_t *) &SPI2->DR);
+}
+
+__attribute__((section(".coldtext"), noinline))
+static int fastReadBr(uint32_t address, void *data, size_t len, uint8_t br)
+{
+    if((address >= FLASH_SIZE) || (len > (FLASH_SIZE - address))) return -EINVAL;
+    uint8_t *d = (uint8_t *) data;
+
+    spi_acquire((const struct spiDevice *) &flash_spi);
+    RCC->APB1ENR |= RCC_APB1ENR_SPI2EN;
+    /* master, mode 0, MSB first, software slave select, 8 bits */
+    SPI2->CR1 = (1u << 2) | (1u << 9) | (1u << 8) | ((uint32_t) (br & 7u) << 3);
+    SPI2->CR1 |= (1u << 6);
+    gpio_setMode(FLASH_CLK, ALTERNATE);
+    gpio_setMode(FLASH_SDO, ALTERNATE);
+
+    gpioPin_clear(&rawCfg.cs);
+    fastByte(0x03);                             /* READ */
+    fastByte((uint8_t) (address >> 16));
+    fastByte((uint8_t) (address >> 8));
+    fastByte((uint8_t) address);
+    for(size_t i = 0; i < len; i++) d[i] = fastByte(0x00);
+    gpioPin_set(&rawCfg.cs);
+
+    /* back to the bit-bang, clock and data low as spiBitbang_init left them */
+    gpio_clearPin(FLASH_CLK);
+    gpio_clearPin(FLASH_SDO);
+    gpio_setMode(FLASH_CLK, OUTPUT);
+    gpio_setMode(FLASH_SDO, OUTPUT);
+    SPI2->CR1 = 0;
+    spi_release((const struct spiDevice *) &flash_spi);
+    return 0;
+}
+
+volatile uint8_t rt950_imgFast = 0;  /* set by the screen while it shows the picture to send */
+#define FAST_BR 2u                  /* APB1 / 8 */
+static int fastRead(uint32_t address, void *data, size_t len)
+{
+    return fastReadBr(address, data, len, FAST_BR);
+}
+
+/* bench (console V): `len` bytes read both ways, the count of those that
+ * differ and the time of each read in ms */
+__attribute__((section(".coldtext"), noinline))
+int rt950_flashFastTest(uint32_t address, uint8_t br, uint32_t *msFast, uint32_t *msSlow)
+{
+    static uint8_t a[256], b[256];
+    int bad = 0;
+    long long t0 = getTick();
+    for(uint32_t o = 0; o < 4096u; o += 256u)
+        if(fastReadBr(address + o, a, 256, br) < 0) return -1;
+    long long t1 = getTick();
+    for(uint32_t o = 0; o < 4096u; o += 256u)
+        if(nvm_devRead(&rawFlash, address + o, b, 256) < 0) return -1;
+    long long t2 = getTick();
+    for(uint32_t o = 0; o < 4096u; o += 256u)
+    {
+        fastReadBr(address + o, a, 256, br);
+        nvm_devRead(&rawFlash, address + o, b, 256);
+        for(uint16_t i = 0; i < 256; i++) if(a[i] != b[i]) bad++;
+    }
+    *msFast = (uint32_t) (t1 - t0);
+    *msSlow = (uint32_t) (t2 - t1);
+    return bad;
+}
+
 /* bench (console F, bt_RT950.c): any part of the external flash read as it
  * is, to keep a copy on the PC before a way back to the stock firmware */
 int rt950_flashRaw(uint32_t address, void *data, size_t len)
@@ -492,7 +575,8 @@ static uint16_t histCrc(uint16_t crc, const void *data, size_t len)
 
 static bool histHdrRead(uint32_t addr, struct histHdr *h)
 {
-    if(nvm_devRead(&eflash, addr, h, sizeof(*h)) < 0) return false;
+    /* the fast read (see fastRead): the CRC of the history tells a wrong byte */
+    if(fastRead(addr, h, sizeof(*h)) < 0) return false;
     return (h->magic == HIST_MAGIC) && (h->n <= DECLOG_HIST) &&
            (h->size == sizeof(declog_histItem_t));
 }
@@ -504,7 +588,7 @@ static bool histItems(uint32_t addr, const struct histHdr *h, bool load)
     for(uint8_t i = 0; i < h->n; i++)
     {
         uint32_t a = addr + sizeof(*h) + (uint32_t) i * h->size;
-        if(nvm_devRead(&eflash, a, &histItemBuf, h->size) < 0) return false;
+        if(fastRead(a, &histItemBuf, h->size) < 0) return false;
         if(load) declog_histLoadItem(histItemBuf.kind, &histItemBuf.e);
         else     crc = histCrc(crc, &histItemBuf, h->size);
     }
@@ -994,6 +1078,9 @@ static int imgClaim(void)
 int rd55_imgRead(uint32_t off, void *data, size_t len)
 {
     if(!flashOk || !inImg(off, len)) return -1;
+    /* the picture looked at on the screen (SSTV -> View): the fast read. The
+     * transmitter keeps the usual one, nothing is changed on the air */
+    if(rt950_imgFast) return (fastRead(IMG_START + off, data, len) < 0) ? -1 : 0;
     return (nvm_devRead(&rawFlash, IMG_START + off, data, len) < 0) ? -1 : 0;
 }
 
@@ -1016,7 +1103,7 @@ int rd55_rxImgRead(uint32_t off, void *data, size_t len)
 {
     if(!flashOk || (data == NULL) || (len == 0)) return -EACCES;
     if((off > RD55_RXIMG_PIX) || (len > (RD55_RXIMG_PIX - off))) return -EACCES;
-    if(nvm_devRead(&rawFlash, RXI_START + RXI_PIX_OFF + off, data, len) < 0) return -EIO;
+    if(fastRead(RXI_START + RXI_PIX_OFF + off, data, len) < 0) return -EIO;
     return 0;
 }
 
@@ -1082,7 +1169,7 @@ int rd55_rxThumbRead(uint32_t off, void *data, size_t len)
 {
     if(!flashOk || (data == NULL) || (len == 0)) return -EACCES;
     if((off > RD55_RXTHUMB_SIZE) || (len > (RD55_RXTHUMB_SIZE - off))) return -EACCES;
-    return (nvm_devRead(&rawFlash, RXT_START + off, data, len) < 0) ? -EIO : 0;
+    return (fastRead(RXT_START + off, data, len) < 0) ? -EIO : 0;
 }
 
 int rd55_imgBegin(uint32_t len)
@@ -1196,7 +1283,11 @@ int rt950_ssbWrite(uint32_t off, const void *data, size_t len)
 
 int rt950_satRead(uint32_t off, void *data, size_t len)
 {
-    return areaRead(SAT_START, SAT_END, off, data, len);
+    /* the table of the satellites by the fast read (30/12/2026): the screen
+     * opens sooner; the table carries its own check (sattable.c) */
+    if(!flashOk || (data == NULL) || (len == 0)) return -EACCES;
+    if((off > (SAT_END - SAT_START)) || (len > ((SAT_END - SAT_START) - off))) return -EACCES;
+    return (fastRead(SAT_START + off, data, len) < 0) ? -EIO : 0;
 }
 
 int rt950_satErase(const uint8_t magic[4])

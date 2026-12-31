@@ -261,6 +261,14 @@ typedef struct
     uint8_t  on;            /* receiving: meter and waterfall run          */
     uint8_t  rssi, snr;     /* dBuV, dB                                    */
     uint8_t  valid;         /* the receiver calls it a station             */
+    /* a window of choices over the screen (mode, filter, decoder): nothing
+     * else is drawn while it is open, everything again when it closes     */
+    uint8_t  popN;          /* its lines, 0: no window                     */
+    uint8_t  popSel;        /* the line of the cursor                      */
+    uint8_t  popRows;       /* height of the window in lines, popN at least:
+                             * the pages of a long list keep one size      */
+    char     popTitle[10];
+    char     popItem[8][10];
 }
 rt950Hf_t;
 

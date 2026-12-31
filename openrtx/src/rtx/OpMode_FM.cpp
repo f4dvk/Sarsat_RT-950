@@ -116,6 +116,15 @@ static const uint16_t APRS_TX_DELAY_MS   = 300;     // flags ahead of the frame
 static const long long APRS_TX_MAX_MS    = 4500;    // a beacon is ~1 s, a repeated frame up to ~2.5 s: safety stop
 static const long long APRS_WAIT_MS      = 10000;   // wait for a clear channel
 static const long long APRS_FIRST_MS     = 30000;   // first automatic beacon
+/* Random wait once the channel is clear (30/12/2026): two stations that
+ * waited for the end of the same frame keyed up together the moment it
+ * ended. A frame that waited for the channel, and any frame of the queue
+ * (digipeater, ack, report: sent in answer to a frame just heard), goes out
+ * 1..APRS_SLOT_MS after the channel is seen clear, and only if it still is:
+ * a carrier in the meantime starts the wait again, with a new draw. */
+static const long long APRS_SLOT_MS      = 300;
+static long long        aprsSlotAt  = 0;       // send from this tick, 0: not drawn
+static bool             aprsSawBusy = false;   // the frame waited for the channel
 static const long long APRS_RETRY_MS     = 60000;   // beacon again after a busy channel
 static const long long APRS_CAL_MAX_MS   = 60000;   // calibration tone: safety stop
 static const int16_t   APRS_TX_AMP       = 30000;   // 2200 Hz peak, full scale for the PWM
@@ -238,6 +247,9 @@ static uint32_t toneHz(const rtxStatus_t *status)
 // audio source of a running transmission, from status->txMcu (radio_UV3x0.cpp)
 #ifdef PLATFORM_RD55
 extern "C" bool radio_rd55ChannelBusy(freq_t freq, uint8_t thr);
+#ifdef PLATFORM_RT950
+extern "C" void radio_rt950WatchSoon(void);
+#endif
 #endif
 #ifdef PLATFORM_RT950
 /* the tone squelch of the VFO the speaker plays, the watch included */
@@ -627,7 +639,8 @@ extern "C" bool sstvsend_previewRow(uint16_t sy, uint16_t rows, uint16_t *out)
     return false;
 }
 
-bool OpMode_FM::startSstvTx(rtxStatus_t *const status)
+// run once at the start of the transmission: out of the fast flash
+__attribute__((section(".coldtext"), noinline)) bool OpMode_FM::startSstvTx(rtxStatus_t *const status)
 {
     if(!openAprsTx(status)) return false;
 
@@ -904,6 +917,13 @@ bool OpMode_FM::startAprsTx(rtxStatus_t *const status)
             posOk    = true;
         }
     }
+#ifdef PLATFORM_RT950
+    // GPS on and no fix: no beacon, the position entered by hand is the one
+    // of the GPS switched off and would be a wrong one here (user,
+    // 30/12/2026, as the HA2). Repeated frames and those of the KISS client
+    // still go.
+    else if(state.settings.gps_enabled) posOk = false;
+#endif
 #endif
     uint8_t sym = state.settings.aprs_cfg & 0x0F;
     if(sym >= APRS_SYM_N) sym = 0;
@@ -1218,7 +1238,8 @@ bool OpMode_FM::openAprsTx(rtxStatus_t *const status)
 /* calibration: steady 2200 Hz at the level of the frames, or a plain carrier;
  * key = the 1750 Hz of the key function (a window on the screen tells it,
  * nothing in the speaker) */
-bool OpMode_FM::startAprsCal(rtxStatus_t *const status, bool key)
+// run once at the start of the transmission: out of the fast flash
+__attribute__((section(".coldtext"), noinline)) bool OpMode_FM::startAprsCal(rtxStatus_t *const status, bool key)
 {
 #ifdef PLATFORM_RT950
     // the 2200 Hz by Tone1 as the frames, the carrier alone: no sample
@@ -1395,6 +1416,11 @@ void OpMode_FM::endAprsTx(rtxStatus_t *const status, uint8_t result)
     aprsTxId   = -1;
     aprsTxPath = -1;
     radio_disableRtx();
+#ifdef PLATFORM_RT950
+    // a frame (beacon, digipeater, ack), not a voice exchange: nobody answers
+    // on that VFO, the watch of the other VFOs starts again at once
+    if(!aprsCal) radio_rt950WatchSoon();
+#endif
     dec_free(aprsTxBuf);
     aprsTxBuf = NULL;
 
@@ -1451,16 +1477,43 @@ static const uint8_t   TONE_OPEN_POLLS = 3;
 #endif
 static const long long TONE_HOLD_MS    = 700;
 static const long long TONE_TAIL_MS    = 120;
+/*
+ * End of a transmission with a tone (user, 30/12/2026): the hiss lasted
+ * longer than without one. The detector of the chip keeps its flag a moment
+ * on the noise, each hit pushed TONE_TAIL_MS further, and the RF squelch,
+ * already closed, was not listened to. Now, once the carrier was seen with
+ * the tone, its loss closes at once, as without a tone; the flag left on the
+ * noise cannot open again without a carrier for TONE_BLOCK_MS. A signal
+ * under the RF squelch still opens on its tone alone, as before.
+ */
+static const long long TONE_BLOCK_MS = 500;
+static bool      toneSawCar = false;    // carrier seen while open
+static long long toneBlockT = -100000;  // closed on a lost carrier
 
 void OpMode_FM::toneReset()
 {
     toneOk  = false;
     toneCnt = 0;
+    toneSawCar = false;
 }
 
 bool OpMode_FM::toneFilter(bool raw, bool carrier)
 {
     long long now = getTick();
+    if(toneOk && carrier) toneSawCar = true;
+    if(toneOk && !carrier && toneSawCar)
+    {
+        toneOk     = false;
+        toneCnt    = 0;
+        toneSawCar = false;
+        toneBlockT = now;
+        return false;
+    }
+    if(raw && !toneOk && !carrier && ((now - toneBlockT) < TONE_BLOCK_MS))
+    {
+        toneCnt = 0;
+        return false;
+    }
     if(raw)
     {
         toneLast = now;
@@ -1803,6 +1856,29 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
 
         bool queued = (aprsQLen != 0) && !aprsQOnAir;
 
+#ifdef PLATFORM_RT950
+        // GPS on and no fix: the beacon does not go (startAprsTx: the
+        // position entered by hand is the one of the GPS switched off and
+        // would be a wrong one here). It is given up here, before the
+        // channel test: the look at the APRS channel from another frequency
+        // cut the reception for nothing, at every beacon due (user,
+        // 30/12/2026, as the HA2). Repeated frames, acks and those of the
+        // KISS client still go.
+        if((aprsTxReq || due) && !queued && (status->opStatus == RX) && !ptt &&
+           state.settings.gps_enabled && !sbLiveFix())
+        {
+            if(aprsTxReq) aprsTxState = APRSTX_NOCFG;
+            aprsTxReq   = false;
+            due         = false;
+            aprsWaitT0  = 0;
+            aprsSlotAt  = 0;
+            aprsSawBusy = false;
+            if(beaconMin) beaconNext = now + period;
+            sbPending = false;
+            sbLast    = now;
+            sbCourse  = state.gps_data.tmg_true;
+        }
+#endif
         if((aprsTxReq || due || queued) && (status->opStatus == RX) && !ptt)
         {
             bool manual = aprsTxReq && !queued;
@@ -1815,12 +1891,19 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
              * case that sense was added for (2026-11-20). */
             bool busy   = (status->sqlLevel != 0) ? rfSqlOpen
                                                   : rtx_squelchCheck(1, true);
+            // APRS -> TxWait (user, 30/12/2026): the frame also waits while
+            // a VFO is received, the speaker playing (the VFO in use or a
+            // watched one); off, only the APRS channel counts and the frame
+            // goes out over a reception elsewhere
+            bool aprsVfoBusy = (state.settings.aprs_txwait != 0) && sqlOpen;
+            if(aprsVfoBusy) busy = true;
 #ifdef PLATFORM_RD55
             // The frame goes out on the APRS channel: when the radio listens
             // somewhere else, that channel is looked at instead (twice a
             // second at most, each look mutes the reception for 170 ms),
             // with the squelch rule at the same level as above
-            if(!cps_rd55_isAprsFreq(status->rxFrequency))
+            if(aprsVfoBusy) { }                     // TxWait: a VFO is heard, no look
+            else if(!cps_rd55_isAprsFreq(status->rxFrequency))
             {
                 static long long peekAt   = 0;
                 static bool      peekBusy = false;
@@ -1848,9 +1931,12 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
             }
             else if(busy)
             {
+                aprsSawBusy = true;
+                aprsSlotAt  = 0;                    // drawn again once clear
                 if(aprsWaitT0 == 0) aprsWaitT0 = now;
                 if((now - aprsWaitT0) > APRS_WAIT_MS)
                 {
+                    aprsSawBusy = false;
                     if(manual) aprsTxState = APRSTX_BUSY;
                     aprsWaitT0 = 0;
                     if(queued)
@@ -1869,9 +1955,25 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
                     }
                 }
             }
+            else if((queued || aprsSawBusy) &&
+                    ((aprsSlotAt == 0) || ((now - aprsSlotAt) > 2 * APRS_SLOT_MS)))
+            {
+                // clear: its turn is drawn (an old draw, never used, is not kept)
+                static uint32_t seed = 0;
+                seed = seed * 1664525u + 1013904223u + (uint32_t) now +
+                       (uint32_t) (status->rxFrequency >> 3);
+                aprsWaitT0 = 0;
+                aprsSlotAt = now + 1 + (long long) ((seed >> 16) % (uint32_t) APRS_SLOT_MS);
+            }
+            else if((queued || aprsSawBusy) && (now < aprsSlotAt))
+            {
+                // still clear, its turn has not come
+            }
             else
             {
-                aprsWaitT0 = 0;
+                aprsWaitT0  = 0;
+                aprsSlotAt  = 0;
+                aprsSawBusy = false;
                 if(!queued)
                 {
                     aprsTxReq = false;

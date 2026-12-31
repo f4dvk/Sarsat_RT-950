@@ -389,6 +389,52 @@ bool sstv_shotLine(const sstv_shot_t *s, uint16_t oy, sstv_pix_t *row)
     return true;
 }
 
+#ifdef PLATFORM_RT950
+/* Row `p` of the picture brought to outW x outH, from the picture stored and
+ * not from its reduced copy: the panel of the RT-950 shows 240 x 192 real
+ * points (user, 30/12/2026). The whole source row is read at once (the fast
+ * read of the flash) and kept: two rows of the panel may come from it. */
+bool sstv_shotLineN(const sstv_shot_t *s, uint16_t p, uint16_t outW, uint16_t outH,
+                    uint16_t *row)
+{
+    static uint16_t src[RD55_RXIMG_W];
+    static uint32_t have = 0xFFFFFFFFu;
+    if((s == NULL) || (row == NULL) || (outW == 0) || (outH == 0) || (p >= outH) ||
+       (s->w == 0) || (s->h == 0) || (s->w > RD55_RXIMG_W))
+        return false;
+    uint32_t sy = ((uint32_t) p * s->h) / outH;
+    if(p == 0) have = 0xFFFFFFFFu;              /* a new drawing: nothing kept */
+    if(sy >= s->rows)
+    {
+        memset(row, 0, (size_t) outW * sizeof(uint16_t));
+        return true;
+    }
+    if(sy != have)
+    {
+        have = 0xFFFFFFFFu;
+        if(rd55_rxImgRead(sy * ROW_BYTES, src, (size_t) s->w * 2u) != 0) return false;
+        have = sy;
+    }
+    for(uint16_t ox = 0; ox < outW; ox++)
+    {
+        uint32_t x0 = ((uint32_t) ox * s->w) / outW;
+        uint32_t x1 = ((uint32_t) (ox + 1) * s->w) / outW;
+        if(x1 <= x0) x1 = x0 + 1;
+        uint32_t r = 0, g = 0, b = 0, k = 0;
+        for(uint32_t x = x0; (x < x1) && (x < s->w); x++, k++)
+        {
+            uint16_t px = src[x];
+            r += (px >> 11) & 0x1F;
+            g += (px >> 5) & 0x3F;
+            b += px & 0x1F;
+        }
+        if(k == 0) k = 1;
+        row[ox] = (uint16_t) (((r / k) << 11) | ((g / k) << 5) | (b / k));
+    }
+    return true;
+}
+#endif
+
 bool sstv_shotInto(sstv_pix_t *dst)
 {
     sstv_shot_t s;

@@ -48,6 +48,14 @@ void radio_rt950HfAudio(bool on);        /* radio_RT950.c */
 
 static enum si4732_mode cur = SI4732_OFF;
 static uint8_t          cur_bw = 0;
+static uint8_t          agcLevel = 0;       /* si4732_setAgc: 0 automatic, 1..7 by hand */
+/* SSB_MODE as the stock firmware: AFC off, automatic volume on */
+#define SSB_MODE_VAL() ((uint16_t) (0x9010u | (cur_bw & 0x0Fu)))
+/* SSB: the highest gain the automatic volume may give (property 0x3103,
+ * 341 a dB; 0x7800, 90 dB, is what the stock firmware sets) for each level
+ * of si4732_setAgc: 90 dB automatic, then 90 .. 12 dB by hand */
+static const uint8_t ssbAvcDb[8] = { 90, 12, 24, 36, 48, 62, 76, 90 };
+#define SSB_AVC_VAL() ((uint16_t) ((agcLevel == 0) ? 0x7800u : ((ssbAvcDb[agcLevel] >= 90) ? 0x7800u : (ssbAvcDb[agcLevel] * 341u))))
 
 /* ------------------------------------------------------------- I2C ---- */
 /*
@@ -554,11 +562,17 @@ bool si4732_start(enum si4732_mode mode)
     cur = mode;
     bool ok = true;
     if(mode == SI4732_FM)
-        ok = setProp(0x1100, 1);                /* 50 us de-emphasis */
+    {
+        /* 50 us de-emphasis; RDS (31/12/2026): groups kept in the FIFO of
+         * the chip, blocks with up to 5 corrected bits taken (0xAA), read by
+         * rdsPoll() */
+        ok = setProp(0x1100, 1) && setProp(0x1500, 0x0001) && setProp(0x1501, 4) &&
+             setProp(0x1502, 0xAA01);
+    }
     else if(ssb)
     {
-        ok = setProp(0x0101, (uint16_t) (0x9010u | (cur_bw & 0x0Fu))) &&
-             setProp(0x3302, 0) && setProp(0x3103, 0x7800);
+        ok = setProp(0x0101, SSB_MODE_VAL()) &&
+             setProp(0x3302, 0) && setProp(0x3103, SSB_AVC_VAL());
     }
     else
         ok = setProp(0x3102, cur_bw);           /* AM channel filter */
@@ -638,6 +652,26 @@ bool si4732_setBfo(int16_t hz)
     return setProp(0x0100, (uint16_t) hz);
 }
 
+bool si4732_setAgc(uint8_t level)
+{
+    if(level > 7) level = 7;
+    agcLevel = level;
+    if(cur == SI4732_OFF) return false;
+    bool ssb = (cur == SI4732_LSB) || (cur == SI4732_USB);
+    /* FM_AGC_OVERRIDE / AM_AGC_OVERRIDE (AN332): AGC disabled with a gain
+     * index, 0 the highest gain, 26 (FM) or 36 (AM) the lowest; the seven
+     * levels share it evenly. In SSB the index does nothing (user,
+     * 31/12/2026: the level never moved): the AGC is only switched off, and
+     * the level limits the gain of the automatic volume instead -- what
+     * brings the noise up between the signals. */
+    uint8_t top = (cur == SI4732_FM) ? 26 : 36;
+    uint8_t ndx = ((level != 0) && !ssb) ? (uint8_t) (((uint16_t) (7 - level) * top) / 6u) : 0;
+    const uint8_t c[3] = { (uint8_t) ((cur == SI4732_FM) ? 0x28 : 0x48), (uint8_t) ((level != 0) ? 1 : 0), ndx };
+    bool ok = command(c, 3, NULL, 0);
+    if(ssb) ok = setProp(0x3103, SSB_AVC_VAL()) && ok;
+    return ok;
+}
+
 bool si4732_setVolume(uint8_t vol)
 {
     if(cur == SI4732_OFF) return false;
@@ -648,7 +682,7 @@ bool si4732_setBandwidth(uint8_t bw)
 {
     cur_bw = bw;
     if((cur == SI4732_LSB) || (cur == SI4732_USB))
-        return setProp(0x0101, (uint16_t) (0x9010u | (bw & 0x0Fu)));
+        return setProp(0x0101, SSB_MODE_VAL());
     if(cur == SI4732_AM)
         return setProp(0x3102, bw);
     return true;
@@ -677,6 +711,132 @@ int8_t si4732_freqOffset(bool *valid)
 {
     if(valid) *valid = (lastValid != 0);
     return lastOff;
+}
+
+/* ---------------------------------------------------------------- RDS ---- */
+/*
+ * FM broadcast: the name of the station (PS, groups 0A / 0B) and its text
+ * (RT, groups 2A / 2B), from the RDS decoder of the chip (FM_RDS_STATUS,
+ * AN332). A character of the name is shown once received twice the same:
+ * the chip gives blocks it corrected, and a wrong one now and then. Service
+ * thread only; the user interface reads a copy (si4732_rds).
+ */
+#define RDS_RT_LEN  64
+
+static pthread_mutex_t rdsMx = PTHREAD_MUTEX_INITIALIZER;
+static char    rdsPs[9], rdsPsNew[8];
+static uint8_t rdsPsSeen;                       /* a bit for each pair, twice */
+static char    rdsRt[RDS_RT_LEN + 1];
+static uint8_t rdsRtAb = 0xFF;
+static uint8_t rdsSync = 0;
+
+/* the basic RDS set is ASCII; the accented letters without their accent
+ * (the fonts of the screen have none) */
+static char rdsChar(uint8_t c)
+{
+    static const char hi[] = "aaeeiioouuNCSs!I" "aaeeiioouuncsgii";
+    if((c >= 0x20) && (c < 0x7F)) return (char) c;
+    if((c >= 0x80) && (c < 0xA0)) return hi[c - 0x80];
+    return ' ';
+}
+
+static void rdsClear(void)
+{
+    pthread_mutex_lock(&rdsMx);
+    memset(rdsPs, 0, sizeof(rdsPs));
+    memset(rdsPsNew, 0, sizeof(rdsPsNew));
+    memset(rdsRt, 0, sizeof(rdsRt));
+    rdsPsSeen = 0;
+    rdsRtAb   = 0xFF;
+    rdsSync   = 0;
+    pthread_mutex_unlock(&rdsMx);
+}
+
+static void rdsGroup(uint16_t b, uint16_t c, uint16_t d, uint8_t ble)
+{
+    uint8_t eb = (ble >> 4) & 3u, ec = (ble >> 2) & 3u, ed = ble & 3u;
+    if(eb > 1) return;                          /* the address must be sure */
+    uint8_t type = (uint8_t) (b >> 12);
+    bool    verB = (b & 0x0800u) != 0;
+    pthread_mutex_lock(&rdsMx);
+    if((type == 0) && (ed <= 2))
+    {
+        uint8_t a  = (uint8_t) ((b & 3u) * 2u);
+        char    c0 = rdsChar((uint8_t) (d >> 8)), c1 = rdsChar((uint8_t) d);
+        if((rdsPsNew[a] == c0) && (rdsPsNew[a + 1] == c1))
+        {
+            rdsPs[a]     = c0;
+            rdsPs[a + 1] = c1;
+            for(uint8_t i = 0; i < 8; i++) if(rdsPs[i] == '\0') rdsPs[i] = ' ';
+        }
+        rdsPsNew[a]     = c0;
+        rdsPsNew[a + 1] = c1;
+    }
+    else if(type == 2)
+    {
+        uint8_t ab = (uint8_t) ((b >> 4) & 1u);
+        if(ab != rdsRtAb)                       /* another text */
+        {
+            rdsRtAb = ab;
+            memset(rdsRt, 0, sizeof(rdsRt));
+        }
+        uint8_t a = (uint8_t) (b & 0x0Fu);
+        uint8_t ch[4], n = 0, at;
+        bool    ok = true;
+        if(!verB)
+        {
+            at = (uint8_t) (a * 4u);
+            ch[0] = (uint8_t) (c >> 8); ch[1] = (uint8_t) c;
+            ch[2] = (uint8_t) (d >> 8); ch[3] = (uint8_t) d;
+            n  = 4;
+            ok = (ec <= 1) && (ed <= 1);
+        }
+        else
+        {
+            at = (uint8_t) (a * 2u);
+            ch[0] = (uint8_t) (d >> 8); ch[1] = (uint8_t) d;
+            n  = 2;
+            ok = (ed <= 1);
+        }
+        for(uint8_t i = 0; ok && (i < n) && (at + i < RDS_RT_LEN); i++)
+        {
+            /* the holes before it are spaces: the text is read at once */
+            for(uint8_t k = 0; k < (uint8_t) (at + i); k++) if(rdsRt[k] == '\0') rdsRt[k] = ' ';
+            if(ch[i] == 0x0D) { rdsRt[at + i] = '\0'; break; }     /* its end */
+            rdsRt[at + i] = rdsChar(ch[i]);
+        }
+    }
+    pthread_mutex_unlock(&rdsMx);
+}
+
+/* the groups waiting in the chip, 8 at most at each call */
+static void rdsPoll(void)
+{
+    if(cur != SI4732_FM) return;
+    for(uint8_t n = 0; n < 8; n++)
+    {
+        const uint8_t cmd[2] = { 0x24, 0x01 };  /* FM_RDS_STATUS, INTACK */
+        uint8_t r[12] = { 0 };
+        if(!command(cmd, 2, r, 12)) return;
+        rdsSync = (uint8_t) (r[1] & 0x01u);
+        if(r[2] == 0) return;                   /* RDSFIFOUSED: nothing */
+        if((r[1] & 0x04u) == 0)                 /* GRPLOST clear */
+            rdsGroup((uint16_t) ((r[5] << 8) | r[6]), (uint16_t) ((r[7] << 8) | r[8]),
+                     (uint16_t) ((r[9] << 8) | r[10]), r[11]);
+        if(r[2] <= 1) return;
+    }
+}
+
+bool si4732_rds(char ps[9], char rt[65])
+{
+    pthread_mutex_lock(&rdsMx);
+    memcpy(ps, rdsPs, 9);
+    memcpy(rt, rdsRt, 65);
+    bool s = (rdsSync != 0);
+    pthread_mutex_unlock(&rdsMx);
+    ps[8]  = '\0';
+    rt[64] = '\0';
+    return s;
 }
 
 /* ------------------------------------------------------------ service ---- */
@@ -708,6 +868,7 @@ static void *svcMain(void *arg)
     uint32_t  errSeq = 0;
     bool      err    = false;
     long long rsqAt  = 0;
+    long long rdsAt  = 0;
 
     for(;;)
     {
@@ -761,10 +922,17 @@ static void *svcMain(void *arg)
         }
 
         bool changed = force;
+        bool retuned = force || (w.khz != a.khz) || (w.seekSeq != a.seekSeq);
         if(force || (w.bw != a.bw))   { (void) si4732_setBandwidth(w.bw); changed = true; }
         if(force || (w.khz != a.khz)) { (void) si4732_tune(w.khz);        changed = true; }
         if(force || (w.bfo != a.bfo)) { (void) si4732_setBfo(w.bfo);      changed = true; }
         if(force || (w.vol != a.vol)) { (void) si4732_setVolume(w.vol);   changed = true; }
+        /* after the tuning: a new mode starts with its AGC on */
+        /* ...and a gain by hand is given again after each tuning, in case
+         * the chip takes its AGC back with it */
+        if(force || (w.agc != a.agc) || (cur != (enum si4732_mode) a.mode) || !a.on ||
+           ((w.agc != 0) && ((w.khz != a.khz) || (w.seekSeq != a.seekSeq))))
+        { (void) si4732_setAgc(w.agc); changed = true; }
         if(w.seekSeq != a.seekSeq)
         {
             uint32_t k = w.khz;
@@ -784,6 +952,12 @@ static void *svcMain(void *arg)
         a = w;
 
         long long now = getTick();
+        if(retuned) rdsClear();                 /* another station */
+        else if((cur == SI4732_FM) && ((now - rdsAt) >= 80))
+        {
+            rdsPoll();
+            rdsAt = now;
+        }
         uint8_t rssi = 0, snr = 0;
         bool    rd   = false;
         if(changed || ((now - rsqAt) >= 200))

@@ -796,6 +796,14 @@ static void wReset(freq_t mainHz)
  * UHF one received) */
 static long long vQ = -100000;          /* a VFO heard, last time */
 
+/* End of an APRS frame (OpMode_FM): the 4.2 s without watch are there for
+ * the answer to a voice transmission, a frame has none. 300 ms are kept, the
+ * time for the receiver to come back (user, 30/12/2026) */
+void radio_rt950WatchSoon(void)
+{
+    txEnd = getTick() - (W_AFTERTX - 300);
+}
+
 static bool wVoice(long long now)
 {
     if((afOpen && (src == 0)) ||
@@ -1527,6 +1535,26 @@ static void amFixStep(void)
 
     long long now = getTick();
     int16_t diff_dB = (int16_t)((rssi - AMFIX_DESIRED_RSSI) / 2);
+
+    /*
+     * Entry 0 is the gain at rest, out of the order of the table: the next
+     * one is the LOWEST gain (-93 dB). Stepping from 0 sent the receiver
+     * there, deaf, then crept back up over more than a second after each
+     * retune (found on the HA2, 2026-12-31: the audio level kept sweeping on
+     * an AM channel with the dual watch). The steps start from the entry
+     * that holds the gain at rest instead.
+     */
+    if(amFixIdx == 0)
+    {
+        if(diff_dB <= 0) return;      /* nothing to take off: left as it is */
+        uint8_t at = 0;
+        for(uint8_t i = 1; i < AMFIX_N; i++)
+        {
+            if(amFixGain[i].reg == gainIdle) { at = i; break; }
+            if((at == 0) && (amFixGain[i].dB >= amFixGain[0].dB)) at = i;
+        }
+        amFixIdx = at;
+    }
 
     if(diff_dB > 0)
     {

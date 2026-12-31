@@ -188,6 +188,8 @@ void gfx_drawImage332(point_t pos, uint16_t w, uint16_t h, const uint8_t *pix);
  * For rows nothing else draws on.
  */
 void gfx_drawRow565(int16_t y, const uint16_t *pix, uint16_t n);
+/* RT-950: the same row in the points of the panel, n lines of 240 points */
+void gfx_drawRowNative(int16_t y, const uint16_t *pix, uint8_t n);
 
 /**
  * RGB332 picture drawn at every frame, in full colour from its row `first`

@@ -439,6 +439,7 @@ static bool     hashValid = false;
 /* rows on the panel in full colour (display_directRow), not from the palette */
 static uint8_t  directRows[(CONFIG_SCREEN_HEIGHT + 7) / 8];
 
+
 static uint16_t hashOf(const uint8_t *row)
 {
     const uint32_t *w = (const uint32_t *) row;
@@ -983,6 +984,22 @@ static void drawDbm(void)
     dbmApc   = panel.txApc;
     shownDbm = panel.rssi;
     dbmAt    = getTick();
+    {
+        /* the S point at the end of the meter (user, 30/12/2026), on its
+         * scale: S9 = -93 dBm, 6 dB a point; over S9 the decibels alone,
+         * "+10" to "+60", S9 +60 dB = -33 dBm (21 pixels are left right of the segments) */
+        char sp[6] = "";
+        if(panel.status == 1)
+        {
+            int r = (int) panel.rssi, sl = 0, over = 0;
+            if(r >= -93)       { sl = 9; over = ((r + 93) / 10) * 10; if(over > 60) over = 60; }
+            else if(r >= -141) sl = (r + 147) / 6;
+            if(over >= 10) snprintf(sp, sizeof(sp), "+%d", over);
+            else           snprintf(sp, sizeof(sp), "S%d", sl);
+        }
+        drawText(218, (uint16_t) (rowYm() + METER_Y + lowOff() - 1), 22, 9,
+                 &UbuntuRegular6pt7b, 8, sp, C_GREEN, bg);
+    }
     if(!dbmOn)
     {
         /* at rest the place is the name's when it needs it: the row was
@@ -2872,8 +2889,64 @@ static void hfSstvRows(int16_t from, int16_t to)
     }
 }
 
+/* the window of choices: title band, a line each, the number of the line
+ * before its name, the cursor in amber */
+#define HP_X   40
+#define HP_W   160
+#define HP_ROW 22
+static void hfPopup(bool fresh)
+{
+    /* a window smaller than the one shown: what stays of that one around
+     * it is cleared (user photo, 31/12/2026: two windows one over the other) */
+    static uint8_t shownRows = 0;
+    uint8_t  n    = (hf.popN > 8) ? 8 : hf.popN;
+    uint8_t  rows = (hf.popRows > 8) ? 8 : ((hf.popRows > n) ? hf.popRows : n);
+    if(fresh) shownRows = 0;
+    if(rows < shownRows)
+    {
+        uint16_t oh = (uint16_t) (26 + shownRows * HP_ROW + 4);
+        fill(HP_X - 2, (uint16_t) ((PANEL_H - oh) / 2 - 2), HP_W + 4, (uint16_t) (oh + 4), C_BG);
+    }
+    shownRows = rows;
+    uint16_t hh = (uint16_t) (26 + rows * HP_ROW + 4);
+    uint16_t y0 = (uint16_t) ((PANEL_H - hh) / 2);
+    fill(HP_X - 2, (uint16_t) (y0 - 2), HP_W + 4, (uint16_t) (hh + 4), hf.accent);
+    fill(HP_X, y0, HP_W, hh, C_BG);
+    fill(HP_X, y0, HP_W, 24, C_ROW);
+    drawText(HP_X + 8, (uint16_t) (y0 + 4), HP_W - 16, 16, &UbuntuRegular9pt7b, 13, hf.popTitle, C_TEXT, C_ROW);
+    for(uint8_t i = 0; i < n; i++)
+    {
+        char t[14];
+        bool sel = (i == hf.popSel);
+        uint16_t y  = (uint16_t) (y0 + 26 + i * HP_ROW);
+        uint16_t bg = sel ? C_AMBER : C_BG;
+        snprintf(t, sizeof(t), "%u  %s", (unsigned) (i + 1), hf.popItem[i]);
+        fill(HP_X + 4, y, HP_W - 8, HP_ROW - 2, bg);
+        drawText(HP_X + 12, (uint16_t) (y + 2), HP_W - 24, 16, &UbuntuRegular9pt7b, 13, t, sel ? C_BG : C_TEXT, bg);
+    }
+}
+
 static void drawHf(bool full)
 {
+    /* the window of choices over the rest, which waits; drawn again in
+     * full when it closes */
+    static uint32_t shownPop = 0;
+    if(hf.popN != 0)
+    {
+        uint32_t ps = fnv(2166136261u, &hf.popN, sizeof(hf) - offsetof(rt950Hf_t, popN)) | 1u;
+        if(full || (ps != shownPop))
+        {
+            hfPopup(full || (shownPop == 0));
+            shownPop = ps;
+        }
+        return;
+    }
+    if(shownPop != 0)
+    {
+        shownPop = 0;
+        full     = true;
+    }
+
     /* the waterfall of the view: rows of 51 bars (audio spectrum) or of
      * FT8_UI_BINS (FT8), its memory taken again when the view changes */
     /* one block for every view, the size of the largest, taken once while
@@ -3764,6 +3837,27 @@ void display_directRow(uint8_t row, const uint16_t *pix, const void *fb)
     lcdSelect();
     window(0, rowStart(row), PANEL_W - 1, (uint16_t) (rowStart(row + 1) - 1));
     send565Line(pix, (uint8_t) (rowStart(row + 1) - rowStart(row)));
+    lcdDeselect();
+
+    rowHash[row] = hashOf((const uint8_t *) fb + row * CONFIG_SCREEN_WIDTH);
+    directRows[row >> 3] |= (uint8_t) (1 << (row & 7));
+}
+
+/* the same in the points of the panel: the n lines of 240 points that the
+ * row takes there (the last one again if the row takes more) */
+void display_directNative(uint8_t row, const uint16_t *pix, uint8_t n, const void *fb)
+{
+    if((row >= CONFIG_SCREEN_HEIGHT) || (n == 0) || viewNative ||
+       ((rt950_fbMode != 0) && (rt950_fbMode != 5))) return;
+
+    uint8_t rows = (uint8_t) (rowStart(row + 1) - rowStart(row));
+    lcdSelect();
+    window(0, rowStart(row), PANEL_W - 1, (uint16_t) (rowStart(row + 1) - 1));
+    for(uint8_t t = 0; t < rows; t++)
+    {
+        const uint16_t *l = pix + (uint16_t) (((t < n) ? t : (n - 1)) * PANEL_W);
+        for(uint16_t x = 0; x < PANEL_W; x++) pixel(l[x]);
+    }
     lcdDeselect();
 
     rowHash[row] = hashOf((const uint8_t *) fb + row * CONFIG_SCREEN_WIDTH);

@@ -55,9 +55,11 @@
 extern volatile uint8_t rt950_fbMode;
 
 /* SSB fine tuning: the BFO of the SI4732 against the part of the frequency
- * under 1 kHz. Its sign is to be checked on the air (a known carrier, the
- * FT8 frequencies): -1 if the waterfall moves the wrong way. */
-#define HF_BFO_SIGN  (+1)
+ * under 1 kHz. A positive BFO LOWERS the received frequency: with +1 the
+ * steps under 1 kHz went the wrong way and each passage of a kHz jumped by
+ * nearly 2 kHz (user, 31/12/2026: "some steps shift more"); the dial
+ * frequencies of FT8, whole kHz, never showed it. */
+#define HF_BFO_SIGN  (-1)
 
 typedef struct
 {
@@ -122,6 +124,7 @@ static uint8_t      vol[2]    = { 63, 30 };      /* AM / SSB, FM (63 clips the A
 static si4732_req_t req;
 static uint8_t      seekTaken = 0;
 static bool         typing    = false;
+static uint8_t      agcLvl    = 0;               /* 0 CAG, 1..7 gain by hand; until the radio is switched off */
 static uint8_t      ndig      = 0;
 static uint8_t      dig[6];
 static uint8_t      hfDec     = 0;               /* decoder: 0 none, 1 FT8, 2 SSTV,
@@ -129,8 +132,6 @@ static uint8_t      hfDec     = 0;               /* decoder: 0 none, 1 FT8, 2 SS
                                                   * (numbers of the application) */
 #define NDEC 7
 static const uint8_t decKind[NDEC] = { 0, DEC_FT8, DEC_SSTV, DEC_CW, DEC_RTTY, DEC_FT4, DEC_HFAPRS };
-/* the order of key 3, and the names of its hint */
-static const uint8_t decNext[NDEC] = { 1, 5, 3, 4, 6, 2, 0 };
 static const char *const decName[NDEC] = { "aucun", "FT8", "SSTV", "CW", "RTTY", "FT4", "APRS" };
 
 static bool isFtx(uint8_t d)  { return (d == 1) || (d == 5); }
@@ -285,6 +286,7 @@ static void push(void)
     req.on   = 1;
     req.mode = mode;
     req.vol  = vol[(mode == SI4732_FM) ? 1 : 0];
+    req.agc  = agcLvl;
     if(mode == SI4732_FM)
     {
         req.khz = fHz / 1000u;
@@ -323,16 +325,59 @@ static void gotoBand(uint8_t b)
     pushSoon();
 }
 
-static void nextMode(void)
+/*
+ * Mode, filter and decoder are chosen in a list (user, 31/12/2026: no more
+ * going round to find the right one, then: in a window): key 1, 2 or 3
+ * opens the window of the choices; up / down and MENU, or the number of the
+ * line at once; EXIT leaves it.
+ */
+/* PICK_MENU (key MENU): the three others, in the order of their keys */
+enum { PICK_NONE = 0, PICK_MODE, PICK_FILT, PICK_DEC, PICK_AGC, PICK_BAND, PICK_MENU };
+#define PICK_PAGE 8                     /* lines of the window: the bands in pages */
+/* the gain: the CAG, then by hand from the highest to the lowest */
+static const char *const pickAgcName[] = { "Auto", "Gain 7", "Gain 6", "Gain 5", "Gain 4", "Gain 3", "Gain 2", "Gain 1" };
+static const char *const pickMenuName[] = { "Mode", "Filtre", "Decod.", "CAG", "Bande" };
+#define PICK_MS 8000
+static uint8_t   pick   = PICK_NONE;
+static long long pickAt = 0;
+static const uint8_t     pickModes[]    = { SI4732_AM, SI4732_LSB, SI4732_USB, SI4732_FM };
+static const char *const pickModeName[] = { "AM", "LSB", "USB", "FM" };
+static const uint8_t     pickDecs[NDEC] = { 0, 1, 5, 2, 3, 4, 6 };
+
+static uint8_t   pickSel = 0;
+
+static uint8_t pickCount(uint8_t p)
 {
-    uint8_t m = mode;
-    switch(m)
+    if(p == PICK_MODE) return NITEMS(pickModes);
+    if(p == PICK_MENU) return NITEMS(pickMenuName);
+    if(p == PICK_AGC)  return NITEMS(pickAgcName);
+    if(p == PICK_BAND) return (uint8_t) NBANDS;
+    if(p == PICK_DEC)  return NDEC;
+    return (uint8_t) ((mode == SI4732_AM) ? NITEMS(bwAmVal) : NITEMS(bwSsbVal));
+}
+
+/* the window opens on the choice in force */
+static void pickOpen(uint8_t p)
+{
+    pick    = p;
+    pickAt  = getTick();
+    pickSel = 0;
+    if(p == PICK_MODE)
     {
-        case SI4732_AM:  m = SI4732_LSB; break;
-        case SI4732_LSB: m = SI4732_USB; break;
-        case SI4732_USB: m = SI4732_FM;  break;
-        default:         m = SI4732_AM;  break;
+        for(uint8_t i = 0; i < NITEMS(pickModes); i++) if(pickModes[i] == mode) pickSel = i;
     }
+    else if(p == PICK_DEC)
+    {
+        for(uint8_t i = 0; i < NDEC; i++) if(pickDecs[i] == hfDec) pickSel = i;
+    }
+    else if(p == PICK_FILT) pickSel = (mode == SI4732_AM) ? bwIx[0] : bwIx[1];
+    else if(p == PICK_AGC)  pickSel = (agcLvl == 0) ? 0 : (uint8_t) (8 - agcLvl);
+    else if(p == PICK_BAND) { int8_t b = bandOf(fHz); pickSel = (b >= 0) ? (uint8_t) b : 0; }
+}
+
+static void setMode(uint8_t m)
+{
+    if(m == mode) return;
     if(m == SI4732_FM)        fHz = fmHz;
     else if(mode == SI4732_FM) fHz = hfHz;
     mode = m;
@@ -465,6 +510,7 @@ void hf_open(ui_state_t *ui, bool *sync_rtx)
     (void) ui;
     fromMenu        = (state.ui_screen == MENU_TOP);
     typing          = false;
+    pick            = PICK_NONE;
     ndig            = 0;
     state.txDisable = true;                     /* antenna on the SI4732 */
     state.ui_screen = MAIN_HF;
@@ -479,6 +525,7 @@ static void hfClose(ui_state_t *ui, bool *sync_rtx)
     req.on   = 0;
     (void) si4732_request(&req);
     typing          = false;
+    pick            = PICK_NONE;
     state.txDisable = false;
     state.ui_screen = fromMenu ? MENU_TOP : ui->last_main_state;
     *sync_rtx       = true;
@@ -506,6 +553,48 @@ void hf_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
         return;
     }
 
+    if(pick != PICK_NONE)
+    {
+        uint8_t p = pick, cnt = pickCount(p), n;
+        if(msg.long_press) return;
+        pickAt = getTick();
+        if(msg.keys & KEY_UP)   { pickSel = (uint8_t) ((pickSel + cnt - 1) % cnt); return; }
+        if(msg.keys & KEY_DOWN) { pickSel = (uint8_t) ((pickSel + 1) % cnt);       return; }
+        if(msg.keys & KEY_ESC)  { pick = PICK_NONE; return; }
+        if(msg.keys & KEY_ENTER) n = pickSel;
+        else if(input_isNumberPressed(msg))
+        {
+            /* the number of a line of the page shown */
+            n = input_getPressedNumber(msg);
+            uint8_t top = (uint8_t) ((pickSel / PICK_PAGE) * PICK_PAGE);
+            if((n == 0) || (n > PICK_PAGE) || (top + n > cnt)) return;      /* no such line */
+            n = (uint8_t) (top + n - 1);
+        }
+        else return;
+        pick = PICK_NONE;
+        if(p == PICK_MENU)
+        {
+            /* the filter of FM is the one of the chip: no window */
+            if((n != 1) || (fam() != 2)) pickOpen((uint8_t) (PICK_MODE + n));
+        }
+        else if(p == PICK_MODE) setMode(pickModes[n]);
+        else if(p == PICK_AGC) { agcLvl = (n == 0) ? 0 : (uint8_t) (8 - n); push(); }
+        else if(p == PICK_BAND) { if((int8_t) n != bandOf(fHz)) gotoBand(n); }
+        else if(p == PICK_FILT)
+        {
+            if(fam() == 0)      { bwIx[0] = n; push(); }
+            else if(fam() == 1) { bwIx[1] = n; push(); }
+        }
+        else if(pickDecs[n] != hfDec)
+        {
+            /* through none: the decoder mode is left and entered again
+             * with the new decoder */
+            decSet(0, sync_rtx);
+            decSet(pickDecs[n], sync_rtx);
+        }
+        return;
+    }
+
     if(msg.keys & (KEY_UP | KEY_DOWN))
     {
         uint32_t st = stepHz();
@@ -526,12 +615,11 @@ void hf_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
     {
         if(stepIx[fam()] + 1 < stepCount()) stepIx[fam()]++;
     }
-    else if(msg.keys & (KEY_1 | KEY_ENTER)) nextMode();
+    else if(msg.keys & KEY_ENTER) pickOpen(PICK_MENU);
+    else if(msg.keys & KEY_1) pickOpen(PICK_MODE);
     else if(msg.keys & KEY_2)
     {
-        if(fam() == 0)      bwIx[0] = (uint8_t) ((bwIx[0] + 1) % NITEMS(bwAmVal));
-        else if(fam() == 1) bwIx[1] = (uint8_t) ((bwIx[1] + 1) % NITEMS(bwSsbVal));
-        push();
+        if(fam() != 2) pickOpen(PICK_FILT);
     }
     else if(msg.keys & (KEY_4 | KEY_6))
     {
@@ -560,15 +648,7 @@ void hf_key(ui_state_t *ui, kbd_msg_t msg, bool *sync_rtx)
     }
     else if(msg.keys & KEY_8) seek(true);
     else if(msg.keys & KEY_HASH) { typing = true; ndig = 0; }
-    else if(msg.keys & KEY_3)
-    {
-        /* none -> FT8 -> FT4 -> SSTV -> CW -> RTTY -> APRS -> none: through
-         * none, the decoder mode is left and entered again with the new
-         * decoder */
-        uint8_t next = decNext[hfDec];
-        decSet(0, sync_rtx);
-        decSet(next, sync_rtx);
-    }
+    else if(msg.keys & KEY_3) pickOpen(PICK_DEC);
     else if((msg.keys & KEY_0) && isFtx(hfDec)) ft8_clockManual();
     else if((msg.keys & KEY_0) && ((hfDec == 3) || (hfDec == 6))) hft_requestReset();
     else if((msg.keys & KEY_0) && (hfDec == 4)) { hft_toggleReverse(); hft_requestReset(); }
@@ -664,7 +744,36 @@ void hf_draw(ui_state_t *ui)
             break;
         default:
             if(typing) snprintf(h.status, sizeof(h.status), "frequence en kHz, MENU valide");
+            else if(agcLvl != 0) snprintf(h.status, sizeof(h.status), "gain manuel %u/7", (unsigned) agcLvl);
             break;
+    }
+
+    /* FM broadcast, RDS (31/12/2026): the name of the station right of the
+     * title, its text on the status line, moving when it is too long */
+    if((mode == SI4732_FM) && (st.state == SI4732_ST_ON) && (st.mode == SI4732_FM) && !typing)
+    {
+        static char ps[9], rt[65];
+        (void) si4732_rds(ps, rt);
+        size_t pn = strlen(ps);
+        while((pn > 0) && (ps[pn - 1] == ' ')) ps[--pn] = '\0';
+        if(pn > 0) snprintf(h.top, sizeof(h.top), "%s", ps);
+        size_t n = strlen(rt);
+        while((n > 0) && (rt[n - 1] == ' ')) rt[--n] = '\0';
+        const size_t W = 36;
+        if(n <= W) snprintf(h.status, sizeof(h.status), "%s", rt);
+        else
+        {
+            /* a character every 300 ms, three spaces between two turns */
+            size_t o = (size_t) ((getTick() / 300) % (long long) (n + 3));
+            char *q = h.status;
+            for(size_t i = 0; i < W; i++)
+            {
+                size_t k = (o + i) % (n + 3);
+                *q++ = (k < n) ? rt[k] : ' ';
+            }
+            *q = '\0';
+        }
+        if(n > 0) h.statusColor = 0xC618;
     }
 
     h.dec = hfDec;
@@ -742,8 +851,44 @@ void hf_draw(ui_state_t *ui)
         hft_setLsb(mode == SI4732_LSB);
     }
 
+    if(pick && ((getTick() - pickAt) > PICK_MS)) pick = PICK_NONE;
+    if(pick != PICK_NONE)
+    {
+        /* the window of the choices (drawn by the driver over the screen) */
+        uint8_t cnt = pickCount(pick);
+        uint8_t top = (uint8_t) ((pickSel / PICK_PAGE) * PICK_PAGE);
+        uint8_t n   = (uint8_t) (((cnt - top) > PICK_PAGE) ? PICK_PAGE : (cnt - top));
+        h.popN   = n;
+        h.popSel = (uint8_t) (pickSel - top);
+        h.popRows = (cnt > PICK_PAGE) ? PICK_PAGE : cnt;
+        if(pick == PICK_BAND)
+            snprintf(h.popTitle, sizeof(h.popTitle), "BANDE %u/%u", (unsigned) (top / PICK_PAGE + 1),
+                     (unsigned) ((cnt + PICK_PAGE - 1) / PICK_PAGE));
+        else
+            snprintf(h.popTitle, sizeof(h.popTitle), "%s",
+                     (pick == PICK_MODE) ? "MODE" : ((pick == PICK_FILT) ? "FILTRE" :
+                     ((pick == PICK_MENU) ? "MENU" : ((pick == PICK_AGC) ? "GAIN" : "DECODEUR"))));
+        for(uint8_t k = 0; k < n; k++)
+        {
+            uint8_t i = (uint8_t) (top + k);
+            const char *nm = (pick == PICK_MODE) ? pickModeName[i] :
+                             (pick == PICK_MENU) ? pickMenuName[i] :
+                             (pick == PICK_AGC)  ? pickAgcName[i] :
+                             (pick == PICK_BAND) ? bands[i].name :
+                             (pick == PICK_DEC)  ? decName[pickDecs[i]] :
+                             ((fam() == 0) ? bwAmName[i] : bwSsbName[i]);
+            if((pick == PICK_MENU) && (i == 3))
+            {
+                if(agcLvl == 0) snprintf(h.popItem[k], sizeof(h.popItem[k]), "CAG auto");
+                else            snprintf(h.popItem[k], sizeof(h.popItem[k]), "Gain %u", (unsigned) agcLvl);
+            }
+            else
+                snprintf(h.popItem[k], sizeof(h.popItem[k]), "%s", nm);
+        }
+    }
+
     snprintf(h.hint1, sizeof(h.hint1), "1 Mode  2 Filtre  4/6 Bande  7/9 Vol");
-    const char *nx = decName[decNext[hfDec]];
+    const char *nx = "Decod.";
     if(hfDec == 2)
         snprintf(h.hint2, sizeof(h.hint2), "3 %s  </> Pas  # Freq  EXIT", nx);
     else if(hfDec == 3)

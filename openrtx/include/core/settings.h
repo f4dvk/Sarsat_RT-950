@@ -99,7 +99,8 @@ typedef struct
     uint8_t  aprs_bl;             // 0: screen lit by a decoded APRS frame only (v6 "Light on frame"), 1: by the squelch
     uint8_t  afspec_off : 1,      // 0: audio spectrum on the VFO screen, 1: S-meter bar
              dec_pop    : 2,      // RT-950: sheet of a frame of the decoder kept on a VFO, APRS excepted: 0 off, 1 ten seconds, 2 until EXIT (Display -> DecPop); bits free until 20/12/2026, read 0
-             _rsv_af    : 5;
+             aprs_txwait : 1,     // APRS -> TxWait: 1 = a frame waits while a VFO is received (speaker playing), 0 = only the APRS channel is checked (bit free until 30/12/2026, reads 0)
+             _rsv_af    : 4;
     uint8_t  aprs_beacon;         // APRS TX: beacon period, index in aprsBeaconMin[] (0 = off), was spare
     uint8_t  aprs_lvl;            // APRS TX: audio level 1..15, 0 = default (APRS_LVL_DEF), was spare
     int8_t   tone_trim;           // Key function 1750: tone frequency - 1750 Hz (Service -> Tone), was spare

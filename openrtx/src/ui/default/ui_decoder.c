@@ -987,11 +987,18 @@ static void drawHistImage(const declog_histItem_t *it, bool newest)
             th_textC(SCREEN_W / 2, SCREEN_H / 2, FONT_SIZE_8PT, th_text, "Chargement...");
         else if(histDrawn == 1)
         {
-            static sstv_pix_t line[SSTV_VIEW_W];
-            for(uint16_t oy = 0; oy < SSTV_VIEW_H; oy++)
+            /* in the points of the panel, 240 x 192, from the picture
+             * stored and not from its 160 x 128 copy enlarged (user,
+             * 30/12/2026): a row of the framebuffer is one or two lines of
+             * the panel */
+            static uint16_t nat[2 * 240];
+            for(uint16_t oy = 0; ok && (oy < SSTV_VIEW_H); oy++)
             {
-                if(!sstv_shotLine(&s, oy, line)) { ok = false; break; }
-                gfx_drawRow565((int16_t) oy, line, SSTV_VIEW_W);
+                uint16_t p0 = (uint16_t) ((3u * oy) / 2u);
+                uint8_t  n  = (uint8_t) ((3u * (oy + 1u)) / 2u - p0);
+                for(uint8_t k = 0; ok && (k < n); k++)
+                    ok = sstv_shotLineN(&s, (uint16_t) (p0 + k), 240, 192, nat + k * 240u);
+                if(ok) gfx_drawRowNative((int16_t) oy, nat, n);
             }
         }
         if(ok)

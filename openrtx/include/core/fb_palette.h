@@ -10,8 +10,17 @@
 
 #include <stdint.h>
 
+/* fbLut is read for every pixel drawn. On the RT-950 it lives in the RAM (a
+ * copy from the flash at start, .data): 8 KB less in the first 128 KB of the
+ * flash, the only ones read without wait states, and the RAM is as fast */
+#ifdef PLATFORM_RT950
+#define FB_LUT_Q __attribute__((section(".data.fbLut")))
+#else
+#define FB_LUT_Q const
+#endif
+
 extern const uint16_t fbPalette[256];
-extern const uint8_t  fbLut[8192];
+extern FB_LUT_Q uint8_t fbLut[8192];
 extern const uint8_t  fbFrom332[256];
 
 /* the tables themselves, in the one file that defines FB_PALETTE_IMPL */
@@ -55,7 +64,7 @@ const uint16_t fbPalette[256] =
 };
 
 /* (r >> 4) << 9 | (g >> 3) << 4 | (b >> 4), 8 bit components -> index */
-const uint8_t fbLut[8192] =
+FB_LUT_Q uint8_t fbLut[8192] =
 {
       0,   3,   4,   4,   4,   6,   6,   6,   6,  16,  16,  16,  16,  22,  22,  22,
       3,   3,   7,   4,   4,   6,  14,  14,  14,  16,  16,  16,  16,  22,  22,  22,

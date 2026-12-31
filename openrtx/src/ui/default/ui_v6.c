@@ -360,6 +360,7 @@ enum v6Item
     V_DECBIP,                                     /* RT-950: beep on a frame of the decoder kept on a VFO */
     V_DECPOP,                                     /* RT-950: sheet of a frame of that decoder: off, 10 s, until EXIT */
     V_M_TONE,                                     /* RT-950: sub-audio tone meter (dec_tone.c) */
+    V_APTXWAIT,                                   /* APRS frame held while a VFO is received */
 };
 
 /* TX power trim (Service -> PwrL / PwrM / PwrH): the band is the one of the
@@ -530,6 +531,7 @@ static const v6item_t catAprs[]    =
     {"AprsFM", V_APRSFM},   {"AprsPop", V_APRSPOP}, {"AprsBL", V_APRSBL},
 #ifdef PLATFORM_RT950
     {"AprsVFO", V_APRSVFO},
+    {"TxWait", V_APTXWAIT},                       /* frame held while a VFO is received */
 #endif
     {"Call", V_APCALL},     {"SSID", V_APSSID},     {"Symbol", V_APSYM},
     {"Lat", V_APLAT},       {"Lon", V_APLON},       {"Path", V_APPATH},
@@ -968,6 +970,7 @@ static int32_t itemGet(uint8_t id)
         case V_BT:     return state.settings.bt_enabled ? 1 : 0;
 #ifdef PLATFORM_RT950
         case V_APRSVFO: return (state.settings.aprs_vfo <= 3) ? state.settings.aprs_vfo : 0;
+        case V_APTXWAIT: return state.settings.aprs_txwait ? 1 : 0;
         case V_DUALW:   return state.settings.dw_off ? 0 : 1;
         case V_SCAN:    { extern bool ui_scanOn(uint8_t *vfo); return ui_scanOn(NULL) ? 1 : 0; }
         case V_DECBIP:  return state.settings.dec_beep ? 1 : 0;
@@ -1311,6 +1314,9 @@ static void itemSet(uint8_t id, int32_t v, bool *sync_rtx)
             state.settings.aprs_vfo = ((v >= 0) && (v <= 3)) ? (uint8_t) v : 0;
             *sync_rtx = true;
             break;
+        case V_APTXWAIT:
+            state.settings.aprs_txwait = v ? 1 : 0;
+            break;
         case V_DUALW:
             state.settings.dw_off = v ? 0 : 1;
             *sync_rtx = true;
@@ -1457,6 +1463,7 @@ static void itemRange(uint8_t id, int32_t *lo, int32_t *hi, int32_t *step, bool 
         case V_BT:      *hi = 1; break;
 #ifdef PLATFORM_RT950
         case V_APRSVFO: *hi = 3; break;
+        case V_APTXWAIT: *hi = 1; break;
         case V_DUALW:   *hi = 1; break;
         case V_SCAN:    *hi = 1; break;
         case V_DECBIP:  *hi = 1; break;
@@ -1765,6 +1772,9 @@ static void itemFormat(uint8_t id, int32_t v, char *buf, size_t len)
             snprintf(buf, len, "%s", v ? "ON" : "OFF");
             break;
 #ifdef PLATFORM_RT950
+        case V_APTXWAIT:
+            snprintf(buf, len, "%s", v ? "ON" : "OFF");
+            break;
         case V_APRSVFO:
         {
             static const char *const an[4] = {"OFF", "VFO A", "VFO B", "VFO C"};
@@ -2489,6 +2499,77 @@ typedef struct
 sstvDrawMem_t;
 static sstvDrawMem_t *sstvDm = NULL;
 
+#ifdef PLATFORM_RT950
+/*
+ * SSTV -> View on the RT-950 (user, 30/12/2026): the picture in the points
+ * of the panel, 240 x 192, where it was 160 x 128 enlarged; decoded at 320
+ * points and read by the fast read of the flash. Three frames: the first
+ * one clears the screen, which puts the panel in its plain layout; the rows
+ * of the second go straight to the panel in full colour and stay there (in
+ * a single frame the render that followed drew them again from the 256
+ * colours of the framebuffer: sharper while it came than once it was
+ * whole); then nothing is drawn as long as they are on the panel.
+ */
+typedef struct
+{
+    uint8_t  rgb[3][SSTV_W];            /* one row at 320 points, R G B      */
+    uint16_t out[2 * 240];              /* one or two lines of the panel     */
+    uint32_t mem[(sizeof(jpgd_t) + 7680 + 3) / 4];  /* a strip at 320 points */
+}
+sstvViewMem_t;
+static uint8_t svStep = 0;              /* 0 nothing, 1 screen cleared, 2 picture on the panel */
+
+static void sstvViewNative(void)
+{
+    extern volatile uint8_t rt950_imgFast;
+    static sstvimg_t img;
+    if(svStep >= 2)
+    {
+        if(!gfx_rowDirectStale(SSTV_H / 4)) return;
+        svStep = 0;                     /* something drew over it */
+    }
+    if(svStep == 0)
+    {
+        gfx_clearScreen();
+        svStep = 1;
+        return;
+    }
+    sstvViewMem_t *m = (sstvViewMem_t *) malloc(sizeof(sstvViewMem_t));
+    if(m == NULL) return;               /* tried again at the next frame */
+    rt950_imgFast = 1;
+    sstvimg_open(&img, state.settings.callsign, state.settings.sstv_noband == 0,
+                 m->mem, sizeof(m->mem), SSTV_W);
+    for(uint16_t oy = 0; oy < SSTV_H / 2; oy++)
+    {
+        uint16_t p0 = (uint16_t) ((3u * oy) / 2u);
+        uint8_t  n  = (uint8_t) ((3u * (oy + 1u)) / 2u - p0);
+        for(uint8_t k = 0; k < n; k++)
+        {
+            uint16_t y = (uint16_t) (((uint32_t) (p0 + k) * SSTV_H) / 192u);
+            sstvimg_rowOf(&img, y, SSTV_W, SSTV_H, m->rgb[0], m->rgb[1], m->rgb[2]);
+            uint16_t *o = m->out + k * 240u;
+            for(uint16_t ox = 0; ox < 240; ox++)
+            {
+                /* four points give three: the middle one is the mean of two */
+                uint16_t x0 = (uint16_t) ((ox * 4u) / 3u), x1 = (uint16_t) (((ox + 1u) * 4u) / 3u);
+                uint16_t r = m->rgb[0][x0], g = m->rgb[1][x0], b = m->rgb[2][x0];
+                if(x1 - x0 > 1)
+                {
+                    r = (uint16_t) ((r + m->rgb[0][x0 + 1]) >> 1);
+                    g = (uint16_t) ((g + m->rgb[1][x0 + 1]) >> 1);
+                    b = (uint16_t) ((b + m->rgb[2][x0 + 1]) >> 1);
+                }
+                o[ox] = (uint16_t) (((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+            }
+        }
+        gfx_drawRowNative((int16_t) oy, m->out, n);
+    }
+    rt950_imgFast = 0;
+    free(m);
+    svStep = 2;
+}
+#endif
+
 static void sstvTxDraw(uint8_t mode, bool view)
 {
     static sstvimg_t img;
@@ -2647,9 +2728,16 @@ void v6_menuDraw(ui_state_t *ui)
     }
     if(sstvView)
     {
+#ifdef PLATFORM_RT950
+        sstvViewNative();
+#else
         sstvTxDraw(SSTV_SCOTTIE1, true);
+#endif
         return;
     }
+#ifdef PLATFORM_RT950
+    svStep = 0;
+#endif
     sstvShown = false;
     free(sstvDm);                       /* the picture is not shown */
     sstvDm = NULL;
@@ -2981,6 +3069,10 @@ void v6_menuDraw(ui_state_t *ui)
                      (long) cur, (unsigned long) rpt, (unsigned long) dup);
         }
     }
+#ifdef PLATFORM_RT950
+    else if(sid == V_APTXWAIT)
+        snprintf(pos, sizeof(pos), cur ? "frame waits for a free VFO" : "sent during a reception");
+#endif
     else if(sid == V_APKISS)
         snprintf(pos, sizeof(pos), cur ? "USB TNC, until power-off" : "KISS TNC on USB: off");
     else if(sid == V_TONEHZ)
@@ -3014,7 +3106,7 @@ void v6_menuDraw(ui_state_t *ui)
                     (sid == V_MICG) || (sid == V_AMBE) || (sid == V_MARGX) || (sid == V_MARGY) ||
                     (sid == V_APSEND) || (sid == V_APCALL) || (sid == V_APBCN) || (sid == V_APLVL) ||
                     (sid == V_APPATH) || (sid == V_M_APRS) || (sid == V_APRSRX) || (sid == V_APCAL) || isPwrItem(sid) ||
-                    (sid == V_APDIGI) || (sid == V_APKISS) || (sid == V_SSTVTX) || (sid == V_SSTVIMG) || (sid == V_BTPROBE) || (sid == V_BT) || (sid == V_M_SSTV) ||
+                    (sid == V_APDIGI) || (sid == V_APKISS) || (sid == V_APTXWAIT) || (sid == V_SSTVTX) || (sid == V_SSTVIMG) || (sid == V_BTPROBE) || (sid == V_BT) || (sid == V_M_SSTV) ||
                     (sid == V_SSTVRX) || (sid == V_SSTVVIEW) || (sid == V_SSTVBAND) ||
                     (isPosItem(sid) && ui->v6_edit);
     #ifdef PLATFORM_RT950

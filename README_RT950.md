@@ -37,6 +37,14 @@ ISM, Marine, ACARS) et historique, écran de démarrage. L'image SSTV reste en
 160 × 128 agrandie à 240 × 192 (65 536 couleurs), entourée de son état. Les
 sous-menus de réglage sont ceux du RD-55, agrandis 1,5 fois.
 
+Depuis le 30 décembre 2026, l'image à émettre (SSTV → View) et l'image reçue
+revue dans Histo sont tracées **directement en 240 × 192**, ligne par ligne,
+au lieu de passer par l'image 160 × 128 agrandie : plus nettes, et plus vite
+affichées grâce à la lecture rapide de la flash externe (voir « Mémoire »).
+
+S-mètre de l'écran principal : la **lecture en points S** est au bout du
+barre-graphe (S1 à S9, puis +10 à +60), le niveau en dBm reste à sa place.
+
 Barre d'état : le pavé « VFO A » a disparu (16 décembre 2026) — la lettre du
 VFO est déjà sur la plaque de chaque bloc. À sa place, de gauche à droite :
 le **GPS** (épingle verte avec le nombre de satellites quand le point est
@@ -142,19 +150,48 @@ sans la veille (elle reprend en sortant) ; **l'émission est coupée** tant que 
 |---|---|
 | molette, ↑ / ↓ | fréquence, d'un pas |
 | ← / → | pas plus fin / plus gros (AM 1-10 kHz, BLU 10 Hz-5 kHz, FM 10-100 kHz) |
-| 1 ou MENU | mode AM → LSB → USB → FM |
-| 2 | filtre (AM 6 à 1 kHz, BLU 0,5 à 4 kHz) |
+| MENU | fenêtre **MENU** : Mode, Filtre, Décodeur, CAG / gain, Bande (voir « Fenêtres de choix ») |
+| 1 | fenêtre des modes : AM, LSB, USB, FM |
+| 2 | fenêtre des filtres (AM 6 à 1 kHz, BLU 0,5 à 4 kHz ; rien en FM) |
 | 4 / 6 | bande précédente / suivante (20 bandes radiodiffusion et amateur ; les bandes amateur démarrent sur la fréquence FT8). Un passage AM / BLU / FM ne redémarre le SI4732 qu'après 0,7 s sans appui : on fait défiler les bandes sans charger le patch BLU à chacune |
 | 7 / 9 | volume du SI4732 |
 | 8 | recherche de station en AM / FM (maintenu : vers le bas) |
 | # | fréquence en kHz, MENU ou # pour valider |
-| 3 | décodeur : aucun → FT8 → FT4 → SSTV → CW → RTTY → APRS → aucun. Depuis la fréquence FT8 d'une bande, FT4 passe sur la fréquence FT4 (14,080 MHz, 7,0475 MHz...) et inversement |
+| 3 | fenêtre des décodeurs : aucun, FT8, FT4, SSTV, CW, RTTY, APRS. Depuis la fréquence FT8 d'une bande, FT4 passe sur la fréquence FT4 (14,080 MHz, 7,0475 MHz...) et inversement |
 | 0 | FT8, FT4 : horloge calée sur :00 / :15 / :30 / :45 ; CW : nouvel accrochage ; RTTY : marque et espace inversés ; APRS : texte effacé |
 | EXIT | sortie |
 
 La fréquence et le mode de chaque bande, la fréquence, le mode, les pas,
 les filtres et les volumes en cours sont gardés à l'arrêt (enregistrement
 de l'EEPROM émulée, `core/hfmem.h`).
+
+**Fenêtres de choix** (31 décembre 2026) : mode, filtre, décodeur, gain et
+bande ne se font plus défiler, ils se choisissent dans une fenêtre au centre
+de l'écran. Haut / bas déplace le curseur (il part du choix en cours), MENU
+valide ; le chiffre d'une ligne la prend tout de suite ; EXIT referme sans
+rien changer, comme 8 s sans touche. Les 20 bandes tiennent sur trois pages
+de huit lignes (« BANDE 1/3 »). Le reste de l'écran est figé pendant que la
+fenêtre est ouverte, la réception continue.
+
+**CAG et gain manuel** (MENU → ligne 4) : « Auto » laisse faire le circuit ;
+« Gain 7 » à « Gain 1 » coupent son CAG. En AM et en FM le niveau fixe le
+gain d'entrée (indice de `AM_AGC_OVERRIDE` / `FM_AGC_OVERRIDE`, du plus fort
+au plus faible). En BLU le circuit ignore cet indice : le niveau borne à la
+place le gain du volume automatique (propriété 0x3103, de 90 à 12 dB), ce qui
+fait redescendre le souffle entre les signaux. La ligne d'état affiche
+« gain manuel N/7 ». Ce réglage n'est pas gardé à l'arrêt du poste.
+
+**RDS** en FM : le nom de la station (8 caractères, chacun reçu deux fois à
+l'identique avant d'être affiché) remplace « SI4732 » en haut à droite, et
+son texte passe sur la ligne d'état, défilant au-delà de 36 caractères. Les
+lettres accentuées sont affichées sans accent. C'est le décodeur RDS du
+circuit (`FM_RDS_STATUS`), lu toutes les 80 ms par son fil.
+
+**Accord fin en BLU** : sous le kilohertz, la fréquence est rattrapée par le
+BFO du circuit, dont un décalage positif **abaisse** la fréquence reçue
+(`HF_BFO_SIGN` −1 depuis le 31 décembre 2026 ; avec +1 les petits pas
+partaient à l'envers et chaque passage de kilohertz sautait de près de
+2 kHz).
 
 **BLU** : le SI4732 a besoin d'un patch de Silicon Labs, qui n'est **ni dans
 ce dépôt ni dans le firmware publié** (sans lui, LSB / USB l'affichent et AM
@@ -254,7 +291,19 @@ Suivi des satellites amateurs avec correction de l'effet Doppler
 - **La liste** : chaque satellite avec son prochain passage, ceux en vue
   d'abord (« EN VUE »), puis par heure de lever (compte à rebours dans
   l'heure qui vient, heure locale du réglage Fuseau sinon), avec l'élévation
-  la plus haute du passage. Haut / Bas choisit, MENU suit, EXIT sort.
+  la plus haute du passage. Haut / Bas choisit, MENU suit, EXIT sort. Le
+  curseur reste sur la première ligne (le prochain satellite en vue) tant
+  qu'on ne l'a pas déplacé.
+- **Calcul des passages** (30 décembre 2026) : 55 ms par tour de l'interface
+  (12 ms pendant 0,8 s après une touche et pendant un suivi), les lignes
+  affichées d'abord. Sous l'horizon, le pas vient de l'angle au centre de la
+  Terre entre le poste et le satellite, qui ne peut pas se refermer plus vite
+  que le satellite ne tourne : mêmes passages qu'avant à 2 s près, avec trois
+  fois moins de positions calculées (banc PC, 1 393 passages). En vue, pas de
+  30 s, lever et coucher à 2 s. Mesuré sur le poste : 56 s pour 25 satellites
+  au lieu de 73 s. Les passages trouvés sont gardés quand on quitte l'écran
+  et reviennent à la réouverture (même table, poste à moins de 2 km), pas
+  après une extinction.
 - **Un satellite** : son passage sur le ciel (nord en haut, horizon au bord,
   zénith au centre, vert au lever, rouge au coucher, le satellite en orange),
   azimut, élévation et distance, et le poste le suit : réception sur la
@@ -382,8 +431,9 @@ fréquence surveillée l'est par la puce de sa bande (A en VHF, B en UHF) :
   change de fréquence jusqu'à 1 s après la fin du signal : il n'y a qu'un
   chemin audio, et une puce qui changeait de fréquence à côté de celle
   entendue faisait claquer le haut-parleur (sorties additionnées) ;
-- pas de veille pendant 4,2 s après une émission ; on émet toujours sur le
-  VFO en service ;
+- pas de veille pendant 4,2 s après une émission en phonie ; après une trame
+  APRS elle reprend au bout de 0,3 s (30 décembre 2026) ; on émet toujours
+  sur le VFO en service ;
 - un VFO laissé sur un canal mémoire (MR) est surveillé **sur ce canal**, avec
   son CTCSS / DCS (19 décembre 2026). Les VFO qui ne sont pas affichés gardent
   dans leur enregistrement la fréquence VFO qu'ils retrouvent en quittant MR ;
@@ -392,6 +442,18 @@ fréquence surveillée l'est par la puce de sa bande (A en VHF, B en UHF) :
   la veille qu'à l'écran. Avant, l'écran montrait la fréquence VFO sous le
   numéro de canal et la veille écoutait cette fréquence, avec les codes du
   VFO et non ceux du canal.
+
+**Envoi d'une trame APRS** (30 décembre 2026) : le canal doit être libre,
+puis rester libre pendant une attente tirée au hasard par tranches de
+300 ms, pour que deux postes qui attendaient la même fin de trame ne partent
+pas ensemble. Avec **Modes → APRS → TxWait** sur ON, la trame attend aussi
+que les autres VFO soient silencieux, sans aller regarder la fréquence APRS.
+GPS activé mais pas encore synchronisé : la balise n'est pas envoyée et le
+poste ne bascule pas sur le VFO APRS.
+
+**Fin de réception avec CTCSS** : le souffle de fin n'est plus tenu plus
+longtemps que sans tonalité (la tenue de la tonalité ne garde l'audio ouvert
+que si la porteuse est encore là).
 
 Pendant la veille, chaque VFO garde **son propre CTCSS / DCS** (16 décembre
 2026) : le code du VFO regardé est programmé sur la puce pendant qu'elle
@@ -615,6 +677,21 @@ Bascule validée sur un poste d'usine le 5 décembre 2026. La version
 `rt950-v2026.12.05`, antérieure, ne démarre pas sur un poste en 96 Ko.
 
 Le firmware d'usine continue de fonctionner sur un poste en mode 224 Ko.
+
+### Lecture rapide de la flash externe
+
+La flash SPI externe est sur les broches de SPI2 (PB13 / PB14 / PB15, CS
+PB12), pilotées bit à bit à environ 0,5 MHz (23 Ko/s). Pour les lectures
+longues, les mêmes broches passent le temps de la lecture au périphérique
+SPI2 (7,5 MHz, environ 300 Ko/s) puis sont rendues (`fastRead`,
+`nvmem_RT950.c`). Vérifié sur le poste : 1,15 Mo lus deux fois sans un octet
+de différence avec la lecture lente (commande console `ESC ! V`). S'en
+servent : l'image reçue et sa vignette, l'image à émettre pendant View,
+l'historique et la table des satellites. Les écritures et les réglages
+restent sur la lecture lente.
+
+La table des couleurs de l'écran 160 × 128 (`fbLut`, 8 Ko) est en RAM et non
+plus dans la flash rapide, pour y laisser de la place.
 
 ## Construire
 

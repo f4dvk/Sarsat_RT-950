@@ -350,11 +350,15 @@ uint32_t sat_dopplerTx(uint32_t hz, double rateKmS)
  * --------------------------------------------------------------------- */
 
 #define STEP_MIN    5.0
-#define STEP_MAX    600.0
-#define STEP_PASS   10.0
+#define STEP_MAX    2400.0
+#define STEP_PASS   30.0                /* in view: 30 s (was 10, 30/12/2026) */
+#define CROSS_S     2.0                 /* the horizon, to 2 s (was 0.5)     */
 #define BACK_STEP   20.0
 #define BACK_MAX    (30.0 * 60.0)
 #define PASS_MAX    (60.0 * 60.0)
+
+uint32_t sat_evalCount = 0;            /* bench                             */
+static double lastRange = 0.0;         /* km, of the last elev()            */
 
 static int elev(const sat_sgp4_t *s, const sat_obs_t *o, double t, float *el, float *az)
 {
@@ -363,6 +367,8 @@ static int elev(const sat_sgp4_t *s, const sat_obs_t *o, double t, float *el, fl
     if(err != SAT_OK) return err;
     *el = (float) l.elDeg;
     if(az != NULL) *az = (float) l.azDeg;
+    lastRange = l.rangeKm;
+    sat_evalCount++;
     return SAT_OK;
 }
 
@@ -370,7 +376,7 @@ static int elev(const sat_sgp4_t *s, const sat_obs_t *o, double t, float *el, fl
 static int crossing(const sat_sgp4_t *s, const sat_obs_t *o, double a, double b,
                     bool rising, double *t, float *az)
 {
-    while((b - a) > 0.5)
+    while((b - a) > CROSS_S)
     {
         double m = 0.5 * (a + b);
         float el;
@@ -390,7 +396,7 @@ static void highest(const sat_sgp4_t *s, const sat_obs_t *o, double a, double b,
     double c = a + g * (b - a), d = b - g * (b - a);
     float fc, fd;
     if((elev(s, o, c, &fc, NULL) != SAT_OK) || (elev(s, o, d, &fd, NULL) != SAT_OK)) return;
-    for(uint8_t i = 0; (i < 12) && ((b - a) > 0.5); i++)
+    for(uint8_t i = 0; (i < 12) && ((b - a) > CROSS_S); i++)
     {
         if(fc > fd) { b = d; d = c; fd = fc; c = a + g * (b - a);
                       if(elev(s, o, c, &fc, NULL) != SAT_OK) return; }
@@ -405,9 +411,37 @@ static void highest(const sat_sgp4_t *s, const sat_obs_t *o, double a, double b,
     }
 }
 
-static double stepBelow(float el)
+/*
+ * The step below the horizon (30/12/2026). The angle at the centre of the
+ * Earth between the station and the satellite cannot close faster than the
+ * satellite turns (at its perigee) plus the Earth: from that angle and the
+ * one of the horizon seen from the apogee, the time before which no rise is
+ * possible, with a margin of 20 %. Far from the horizon it is several times
+ * the old step (3.5 s a degree), which stays the least taken.
+ */
+static double stepBelow(float el, const sat_sgp4_t *s, const sat_obs_t *o)
 {
     double dt = -3.5 * (double) el;
+    if(dt > 600.0) dt = 600.0;
+    double e = s->ecco;
+    if((e >= 0.0) && (e < 0.5) && (lastRange > 0.0))
+    {
+        double R    = sqrt(o->rxy * o->rxy + o->z * o->z);
+        double sinE = sin((double) el * DEG);
+        double r    = sqrt(R * R + lastRange * lastRange + 2.0 * R * lastRange * sinE);
+        double cg   = (R + lastRange * sinE) / r;
+        double ch   = R * (1.0 - e) / (r * (1.0 + e));      /* horizon, apogee */
+        if(cg > 1.0) cg = 1.0;
+        if(cg < -1.0) cg = -1.0;
+        double gap  = acos(cg) - acos(ch);
+        double q    = 1.0 - e * e;
+        double w    = (s->no / 60.0) * (1.0 + e) * (1.0 + e) / (q * sqrt(q)) + 7.292115146706979e-5;
+        if(gap > 0.0)
+        {
+            double d2 = 0.8 * gap / w;
+            if(d2 > dt) dt = d2;
+        }
+    }
     if(dt < STEP_MIN) dt = STEP_MIN;
     if(dt > STEP_MAX) dt = STEP_MAX;
     return dt;
@@ -456,7 +490,7 @@ bool sat_passStep(sat_pass_t *p, const sat_sgp4_t *s, const sat_obs_t *o, uint16
                 else
                 {
                     p->state = SAT_PS_AOS;
-                    p->t     = p->from + stepBelow(el);
+                    p->t     = p->from + stepBelow(el, s, o);
                 }
                 break;
 
@@ -508,7 +542,7 @@ bool sat_passStep(sat_pass_t *p, const sat_sgp4_t *s, const sat_obs_t *o, uint16
                 {
                     p->prevT  = p->t;
                     p->prevEl = el;
-                    p->t     += stepBelow(el);
+                    p->t     += stepBelow(el, s, o);
                 }
                 break;
 
