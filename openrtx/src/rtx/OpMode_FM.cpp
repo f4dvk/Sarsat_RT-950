@@ -178,9 +178,27 @@ static bool sbLiveFix()
            (state.gps_data.fix_quality != FIX_QUALITY_ESTIMATED);
 }
 
+/*
+ * Speed used by SmartBeaconing. A receiver that does not move still reports
+ * a few km/h and any course now and then: taken as is, that noise shortens
+ * the rate and fires the corner pegging. The speed counts only once it has
+ * stayed above the low speed for SB_MOVE_MS; until then the radio is still.
+ */
+#define SB_MOVE_MS 8000
+static long long sbMoveAt = 0;              // since when above the low speed, 0 = not
+static uint32_t  sbV      = 0;              // speed in use, km/h
+
+static void sbSpeed(const uint16_t *p, long long now)
+{
+    uint32_t v = state.gps_data.speed;
+    if(v <= p[0]) { sbMoveAt = 0; sbV = 0; return; }
+    if(sbMoveAt == 0) sbMoveAt = now;
+    sbV = ((now - sbMoveAt) >= SB_MOVE_MS) ? v : 0;
+}
+
 static bool sbDue(const uint16_t *p, long long now)
 {
-    uint32_t v   = state.gps_data.speed;
+    uint32_t v   = sbV;
     uint32_t sec = (uint32_t) ((now - sbLast) / 1000);
     int16_t  crs = state.gps_data.tmg_true;
 
@@ -207,7 +225,7 @@ static bool sbDue(const uint16_t *p, long long now)
  */
 static uint32_t sbLeft(const uint16_t *p, long long now)
 {
-    uint32_t v   = state.gps_data.speed;
+    uint32_t v   = sbV;
     long long sec = (now - sbLast) / 1000;
 
     uint32_t rate = (v <= p[0]) ? p[2] : (v >= p[1]) ? p[3] : ((uint32_t) p[3] * p[1]) / v;
@@ -1789,6 +1807,7 @@ void OpMode_FM::update(rtxStatus_t *const status, const bool newCfg)
             sbLive = sbLiveFix();
             if(sbLive)
             {
+                sbSpeed(p, now);
                 if(!sbPending)
                 {
                     if((sbFirstAt != 0) && (now >= sbFirstAt))

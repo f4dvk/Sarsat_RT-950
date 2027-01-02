@@ -90,7 +90,7 @@ static void histLog(const sarsat_result_t *r, int16_t lvl)
 
 static void publish(enum sarsat_event ev)
 {
-    int16_t lvl = declog_rssiNow();
+    int16_t lvl = declog_rssiMain();
     pthread_mutex_lock(&reportMutex);
     report.level    = engine->lvl;
     report.nDecoded = engine->n_decoded;

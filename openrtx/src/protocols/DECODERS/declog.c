@@ -9,6 +9,7 @@
 #include <string.h>
 #include "interfaces/delays.h"
 #include "protocols/DECODERS/declog.h"
+#include "rtx/decoders.h"
 
 static pthread_mutex_t mtx = PTHREAD_MUTEX_INITIALIZER;
 static declog_t        log_;
@@ -168,6 +169,11 @@ __attribute__((weak)) int16_t declog_rssiNow(void)
     return 0;
 }
 
+__attribute__((weak)) int16_t declog_rssiMain(void)
+{
+    return declog_rssiNow();
+}
+
 void declog_begin(uint8_t kind)
 {
     pthread_mutex_lock(&mtx);
@@ -229,7 +235,9 @@ void declog_noMemory(void)
 
 void declog_push(const declog_entry_t *e)
 {
-    int16_t lvl = declog_rssiNow();         /* before the lock: reads the rtx state */
+    /* before the lock: reads the rtx state. APRS may come from the second
+     * receiver, any other decoder is on the frequency of the receiver */
+    int16_t lvl = (log_.kind == DEC_APRS) ? declog_rssiNow() : declog_rssiMain();
     pthread_mutex_lock(&mtx);
     int slot = -1;
     if(e->key != 0)

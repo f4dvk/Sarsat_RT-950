@@ -324,6 +324,16 @@ extern "C" int16_t declog_rssiNow(void)
     return (int16_t) rtx_getRssiPeak();
 }
 
+/* level of a frame of the decoder of the VFO the receiver is on. With the
+ * APRS frequency watched beside, declog_rssiNow() gave the level of that
+ * one to every frame: a SARSAT burst was stored with the noise of the APRS
+ * frequency (user, 2026-12-31: "weaker than the reception") */
+extern "C" int16_t declog_rssiMain(void)
+{
+    if(rtxStatus.opStatus != RX) return 0;
+    return (int16_t) rtx_getRssiPeak();
+}
+
 uint8_t rtx_getNoise()
 {
     return noise;

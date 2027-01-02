@@ -52,7 +52,10 @@ fait, grise pendant la recherche, rien quand le GPS est éteint), le symbole
 **Bluetooth** (cyan quand l'appli dialogue, gris quand le module est seulement
 allumé) et, quand la balise APRS est réglée sur un intervalle, une flèche et
 le **décompte avant la prochaine trame** (`m:ss`, ambre, magenta dans les dix
-dernières secondes). En SmartBeaconing, le décompte suit la règle : cadence
+dernières secondes). En SmartBeaconing, la vitesse du GPS ne compte qu'après
+8 s de suite au-dessus de la vitesse basse du profil (un GPS immobile
+annonce quelques km/h de temps en temps : la balise partait à l'arrêt), et
+le décompte suit la règle : cadence
 de la vitesse mesurée, recalculée à chaque passage, et il tombe d'un coup
 dès que le cap a assez tourné (corner pegging, au plus tard à la fin du
 temps minimum entre deux balises de virage) ; sans point GPS, c'est la
@@ -99,6 +102,11 @@ Décodeurs, 6 décembre 2026 (essais au LibreSDR sur 434,2 MHz, outils
   filtre FI 0x3028, 0x2B = 0x0700) et correcteur à un étage (300 Hz, arrêté
   sous 40 Hz) : 7 messages sur 9 contre 2 sur 9 vers −91 dBm ; messages
   numériques vérifiés ;
+- **sondes** : cap et distance depuis le poste sur la fiche, avec la
+  boussole (GPS synchronisé), comme l'APRS, l'ACARS et le SARSAT ;
+- **décodeur gardé sur un VFO** : le niveau en dBm de la fiche est celui de
+  sa fréquence (jusqu'au 31/12/2026 c'était celui de la fréquence APRS
+  surveillée à côté) ;
 - **sondes M10 / M20** : corrélateur d'en-tête normalisé, écrêtage de la
   capture, essai des bits les moins sûrs contre la somme de contrôle
   (« n bit(s) corrected » sur la fiche), et plus de relance de la capture

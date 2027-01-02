@@ -16,6 +16,7 @@
 #include "protocols/DECODERS/sonde_demod.h"
 #include "protocols/DECODERS/sonde_sync.h"
 #include "protocols/DECODERS/sonde_m10.h"
+#include "protocols/DECODERS/aprs_parse.h"
 
 typedef struct
 {
@@ -30,6 +31,21 @@ sonde_state_t;
 static sonde_state_t *st     = NULL;
 static int16_t       *m10buf = NULL;
 
+/* distance and bearing of the sonde from the radio (its GPS, else the
+ * position of the APRS menu): the compass of the card (user, 31/12/2026) */
+static void addGeo(declog_entry_t *e, int32_t lat_e5, int32_t lon_e5)
+{
+    int32_t  hla, hlo;
+    uint32_t dm;
+    uint16_t brg;
+    if(declog_herePos(&hla, &hlo) && aprs_geo(hla, hlo, lat_e5, lon_e5, &dm, &brg))
+    {
+        e->hasGeo = 1;
+        e->dist_m = dm;
+        e->brg    = brg;
+    }
+}
+
 static void pushRs41(const sonde_rs41_result_t *r)
 {
     declog_entry_t e;
@@ -42,6 +58,7 @@ static void pushRs41(const sonde_rs41_result_t *r)
         declog_fmtDeg(lo, sizeof(lo), r->lon_e5);
         declog_add(&e, DL_POS, "%s %s", la, lo);
         declog_add(&e, DL_ALT, "alt %ld m", (long) r->alt_m);
+        addGeo(&e, r->lat_e5, r->lon_e5);
     }
     else
         declog_add(&e, DL_DIM, "position unknown");
@@ -60,6 +77,7 @@ static void pushM10(const m10_gps_t *g)
     declog_fmtDeg(la, sizeof(la), g->lat_e5);
     declog_fmtDeg(lo, sizeof(lo), g->lon_e5);
     declog_add(&e, DL_POS, "%s %s", la, lo);
+    addGeo(&e, g->lat_e5, g->lon_e5);
 
     /* one category per line, each in its colour: altitude and climb,
      * horizontal movement, weather, GPS */

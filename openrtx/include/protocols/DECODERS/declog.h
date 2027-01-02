@@ -163,6 +163,9 @@ uint32_t declog_entryUtc(const declog_entry_t *e);
 /* Receiver level stored with a pushed entry, dBm, 0 = unknown. Weak default
  * (host bench) returns 0, the firmware gives rtx_getRssiPeak() (rtx.cpp). */
 int16_t  declog_rssiNow(void);
+/* The same for a decoder on the frequency of the receiver, never the level
+ * of the APRS frequency watched beside. */
+int16_t  declog_rssiMain(void);
 
 /* Where the radio is, in 1e-5 degrees, when its GPS has a fix: for the
  * distance and bearing of a received station. Weak default (host bench):

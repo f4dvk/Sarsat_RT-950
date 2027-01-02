@@ -997,7 +997,9 @@ static void drawDbm(void)
             if(over >= 10) snprintf(sp, sizeof(sp), "+%d", over);
             else           snprintf(sp, sizeof(sp), "S%d", sl);
         }
-        drawText(218, (uint16_t) (rowYm() + METER_Y + lowOff() - 1), 22, 9,
+        /* 21 wide, not 22: column 239 is the right side of the frame of the
+         * VFO in use, which the box wiped (user photo, 31/12/2026) */
+        drawText(218, (uint16_t) (rowYm() + METER_Y + lowOff() - 1), 21, 9,
                  &UbuntuRegular6pt7b, 8, sp, C_GREEN, bg);
     }
     if(!dbmOn)
