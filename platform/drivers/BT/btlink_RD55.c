@@ -190,6 +190,7 @@ static uint32_t          modeReqFreq = 0;
 static uint8_t           modeReqRx   = 0xFF;     /* 0xFF = keep */
 static uint32_t          modeReqMs   = 0;        /* when it was asked */
 static volatile uint8_t  vfoReq      = 0xFF;     /* VFO asked (BTL_VFOSEL), 0xFF = none */
+static volatile uint8_t  setReq      = 0xFF;     /* notch asked (BTL_VFOSET): what, b7 down; 0xFF = none */
 static volatile uint8_t  scanReq     = 0xFF;     /* scan asked (BTL_SCAN): b7 on, b0-1 VFO, 3 = in use */
 static volatile uint8_t  chSelArmed  = 0;        /* channel asked (BTL_CHSEL) */
 static uint16_t          chSelPos    = 0;
@@ -876,6 +877,12 @@ static void handle(uint8_t type, uint8_t seq, const uint8_t *p, uint8_t len)
             break;
         }
 
+        case BTL_VFOSET:
+            if((len < 2) || (p[0] > 2) || ((p[1] != 1) && (p[1] != 0xFF))) r[0] = BTL_BADREQ;
+            else { setReq = (uint8_t) (p[0] | ((p[1] == 0xFF) ? 0x80 : 0)); r[0] = BTL_OK; }
+            reply(type, seq, r, 1);
+            break;
+
         case BTL_VFOSEL:
             if((len < 1) || (p[0] > 2)) r[0] = BTL_BADREQ;
             else { vfoReq = p[0]; r[0] = BTL_OK; }
@@ -1013,6 +1020,16 @@ bool btlink_takeVfoDecRequest(uint8_t *vd)
     if(vfoDecReq == 0xFF) return false;
     *vd       = vfoDecReq;
     vfoDecReq = 0xFF;
+    return true;
+}
+
+bool btlink_takeSetRequest(uint8_t *what, int8_t *dir)
+{
+    uint8_t v = setReq;
+    if(v == 0xFF) return false;
+    setReq = 0xFF;
+    *what = (uint8_t) (v & 3);
+    *dir  = (v & 0x80) ? -1 : 1;
     return true;
 }
 

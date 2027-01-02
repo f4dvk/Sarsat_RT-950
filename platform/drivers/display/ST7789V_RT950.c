@@ -1487,15 +1487,27 @@ COLD static void drawCompass(int16_t cx, int16_t cy, int16_t r, uint16_t brg)
 /* bearing and distance from here, and the compass: rows 226 to 295 */
 /* drawn once: slow part of the flash, the fast one is full (2026-12-13) */
 __attribute__((section(".restext"), noinline))
-static void drawGeo(uint16_t brg, uint32_t dist_m)
+static void drawGeoPart(uint16_t brg, uint32_t dist_m, uint8_t what)
 {
+    /* what: 1 the bearing and the compass, 2 the distance, 4 the rest and
+     * nothing cleared first (the body was just painted) -- a frame of a
+     * sonde repaints what moved only (user, 2027-01-02) */
     char s[24];
-    fill(8, 226, 140, 1, C_LINE);
-    drawText(8, 240, 30, 12, &UbuntuRegular6pt7b, 9, "CAP", C_LABEL, C_BG);
-    snprintf(s, sizeof(s), "%03u\xB0", (unsigned) brg);
-    drawText(40, 234, 60, 24, &UbuntuRegular12pt7b, 18, s, C_MAGENTA, C_BG);
-    if(dist_m != 0xFFFFFFFFu)           /* a bearing alone: the report wizard */
-        drawText(8, 270, 30, 12, &UbuntuRegular6pt7b, 9, "DIST", C_LABEL, C_BG);
+    if(what & 4)
+    {
+        fill(8, 226, 140, 1, C_LINE);
+        drawText(8, 240, 30, 12, &UbuntuRegular6pt7b, 9, "CAP", C_LABEL, C_BG);
+        if(dist_m != 0xFFFFFFFFu)       /* a bearing alone: the report wizard */
+            drawText(8, 270, 30, 12, &UbuntuRegular6pt7b, 9, "DIST", C_LABEL, C_BG);
+    }
+    if(what & 1)
+    {
+        snprintf(s, sizeof(s), "%03u\xB0", (unsigned) brg);
+        drawText(40, 234, 60, 24, &UbuntuRegular12pt7b, 18, s, C_MAGENTA, C_BG);
+        if(!(what & 4)) fill(160, 229, 76, 67, C_BG);
+        drawCompass(196, 262, 32, brg);
+    }
+    if(!(what & 2)) return;
     if(dist_m == 0xFFFFFFFFu)
         s[0] = '\0';
     else if(dist_m >= 100000u)
@@ -1506,7 +1518,11 @@ static void drawGeo(uint16_t brg, uint32_t dist_m)
     else
         snprintf(s, sizeof(s), "%lu m", (unsigned long) dist_m);
     drawText(40, 264, 110, 24, &UbuntuRegular12pt7b, 18, s, C_CYAN, C_BG);
-    drawCompass(196, 262, 32, brg);
+}
+
+static void drawGeo(uint16_t brg, uint32_t dist_m)
+{
+    drawGeoPart(brg, dist_m, 7);
 }
 
 /*
@@ -2177,7 +2193,7 @@ static void decLine(uint16_t x, uint16_t y, uint16_t w, const char *text, uint16
 }
 
 /* text centred between x0 and x1, in the largest of two fonts that fits */
-static void decTitle(uint16_t x0, uint16_t x1, uint16_t y, uint16_t h, const char *t,
+COLD __attribute__((noinline)) static void decTitle(uint16_t x0, uint16_t x1, uint16_t y, uint16_t h, const char *t,
                      uint16_t fg, uint16_t bg)
 {
     const GFXfont *f = &UbuntuRegular12pt7b;
@@ -2375,6 +2391,101 @@ static void drawGps(void)
     }
 }
 
+/* title band in the colour of the mode */
+COLD static void decBand(void)
+{
+    uint16_t tb = dec.flash ? dec.accent : (uint16_t) ((dec.accent >> 2) & 0x39E7);
+    fill(0, 0, PANEL_W, 28, tb);
+    fill(0, 28, PANEL_W, 1, dec.accent);
+    drawText(6, 3, 228, 22, &UbuntuRegular12pt7b, 18, dec.title, dec.flash ? C_BG : C_TEXT, tb);
+}
+
+/* what the card alone (view 2) shows, to repaint what changed only: the
+ * shape (all that places the parts), then each line, the count, the flash,
+ * the bearing and the distance */
+static uint32_t cardShape = 0, cardLine[RT950_DEC_LINES], cardDist = 0;
+static uint16_t cardCount = 0, cardBrg = 0, cardPitch = 20;
+static uint8_t  cardFlash = 0;
+
+COLD static uint32_t decShape(void)
+{
+    uint32_t h = fnv(2166136261u, &dec.header, 1);
+    h = fnv(h, &dec.accent, sizeof(dec.accent));
+    h = fnv(h, dec.title, sizeof(dec.title));
+    h = fnv(h, dec.freq, sizeof(dec.freq));
+    h = fnv(h, &dec.nlines, 1);
+    h = fnv(h, &dec.warn, 1);
+    h = fnv(h, &dec.icon, 1);
+    h = fnv(h, &dec.hasGeo, 1);
+    h = fnv(h, dec.color, sizeof(dec.color));
+    h = fnv(h, dec.fmt, sizeof(dec.fmt));
+    return h | 1u;
+}
+
+/* record: the card was just painted whole, note it; else paint the parts
+ * that differ from the note. Same places as decCard(shade) and drawGeo */
+COLD static void decCardPart(uint16_t y0, uint16_t pitch, bool record)
+{
+    const uint16_t band = 30;
+    uint16_t h  = (uint16_t) ((dec.hasGeo ? 220 : DEC_BOT) - y0);
+    uint8_t  nl = dec.nlines;
+    if(nl > RT950_DEC_LINES) nl = RT950_DEC_LINES;
+
+    if(!record && (dec.flash != cardFlash))
+    {
+        uint16_t fc = dec.flash ? C_AMBER : C_LINE;
+        decBand();
+        fill(2, y0, PANEL_W - 4, 1, fc);
+        fill(2, (uint16_t) (y0 + h - 1), PANEL_W - 4, 1, fc);
+        fill(2, y0, 1, h, fc);
+        fill(PANEL_W - 3, y0, 1, h, fc);
+    }
+    cardFlash = dec.flash;
+
+    for(uint8_t i = 0; i < nl; i++)
+    {
+        uint32_t lh = fnv(2166136261u, dec.line[i], strlen(dec.line[i]));
+        bool     ch = (lh != cardLine[i]) || ((i == 0) && (dec.count != cardCount));
+        cardLine[i] = lh;
+        if(record || !ch) continue;
+        if(i == 0)
+        {
+            uint16_t tx = dec.icon ? 52 : 3;
+            uint16_t bc = dec.warn ? C_BANDW : C_BAND;
+            uint16_t xr = PANEL_W - 6;
+            fill(tx, (uint16_t) (y0 + 1), (uint16_t) (PANEL_W - 3 - tx), band, bc);
+            if(dec.count > 1)
+            {
+                char c[8];
+                snprintf(c, sizeof(c), "x%u", (unsigned) dec.count);
+                uint16_t w = textW(decFont, c);
+                xr = (uint16_t) (xr - w);
+                drawText(xr, (uint16_t) (y0 + 1 + (band - DEC_LH) / 2), w, DEC_LH, decFont, DEC_LB, c,
+                         C_AMBER, bc);
+                xr = (uint16_t) (xr - 4);
+            }
+            decTitle((uint16_t) (tx + 3), xr, (uint16_t) (y0 + 1), band, dec.line[0], C_TEXT, bc);
+            continue;
+        }
+        uint16_t ly = (uint16_t) (y0 + band + 4 + (i - 1) * pitch);
+        uint16_t lx = (dec.icon && (ly < y0 + 50)) ? 54 : 8;
+        uint16_t bg = ((i & 1) == 0) ? C_SHADE : C_ROW;
+        fill((uint16_t) (lx - 4), ly, (uint16_t) (PANEL_W - lx), pitch, bg);
+        decLine(lx, (uint16_t) (ly + (pitch - DEC_LH) / 2), (uint16_t) (PANEL_W - 8 - lx),
+                dec.line[i], dec.color[i], dec.fmt[i], bg);
+    }
+    cardCount = dec.count;
+
+    if(dec.hasGeo && !record)
+    {
+        uint8_t what = (uint8_t) (((dec.brg != cardBrg) ? 1 : 0) | ((dec.dist_m != cardDist) ? 2 : 0));
+        if(what) drawGeoPart(dec.brg, dec.dist_m, what);
+    }
+    cardBrg  = dec.brg;
+    cardDist = dec.dist_m;
+    if(record) { cardShape = decShape(); cardPitch = pitch; }
+}
+
 static void drawDecoder(bool full, const uint8_t *fb)
 {
     char s[48];
@@ -2389,6 +2500,15 @@ static void drawDecoder(bool full, const uint8_t *fb)
         shownDec = sig;
         drawChList(true);
     }
+    if(!full && (sig != shownDec) && (dec.view == 2) && (shownView == 2) &&
+       (decShape() == cardShape))
+    {
+        /* the same card with new values (a sonde, each second): the lines
+         * that changed, the compass when the bearing moved -- painting the
+         * whole body twice per frame made it blink (user, 2027-01-02) */
+        shownDec = sig;
+        decCardPart(top, cardPitch, false);
+    }
     if(full || (sig != shownDec))
     {
         shownDec     = sig;
@@ -2396,11 +2516,7 @@ static void drawDecoder(bool full, const uint8_t *fb)
         shownDecStat = shownDecHint = shownDecLive = 0xFFFFFFFFu;
         shownSweep   = 0xFF;
 
-        /* title band in the colour of the mode */
-        uint16_t tb = dec.flash ? dec.accent : (uint16_t) ((dec.accent >> 2) & 0x39E7);
-        fill(0, 0, PANEL_W, 28, tb);
-        fill(0, 28, PANEL_W, 1, dec.accent);
-        drawText(6, 3, 228, 22, &UbuntuRegular12pt7b, 18, dec.title, dec.flash ? C_BG : C_TEXT, tb);
+        decBand();
         fill(0, 29, PANEL_W, DEC_HINT_Y - 29, C_BG);
 
         if(dec.header)
@@ -2440,6 +2556,7 @@ static void drawDecoder(bool full, const uint8_t *fb)
             if(pitch < 20) pitch = 20;
             decCard(top, (uint16_t) (bot - top), pitch, true, fb);
             if(dec.hasGeo) drawGeo(dec.brg, dec.dist_m);
+            decCardPart(top, pitch, true);
         }
         else if(dec.view == 5) drawChList(false);
         else if(dec.view == 6) drawGps();

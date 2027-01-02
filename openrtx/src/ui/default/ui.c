@@ -3186,6 +3186,29 @@ void ui_updateFSM(bool *sync_rtx)
                 ui_vfoDecTune(rqVd, sync_rtx);
                 redraw_needed = true;
             }
+            /* one notch of the squelch, the step or the power, asked by the
+             * app (BTL_VFOSET): as the keys, on the main screen */
+            uint8_t rqWhat;
+            int8_t  rqDir;
+            if(btlink_takeSetRequest(&rqWhat, &rqDir) &&
+               ((state.ui_screen == MAIN_VFO) || (state.ui_screen == MAIN_MEM)))
+            {
+                if(rqWhat == 0)
+                {
+                    int l = (int) state.settings.sqlLevel + rqDir;
+                    state.settings.sqlLevel = (uint8_t) ((l < 0) ? 0 : ((l > 15) ? 15 : l));
+                }
+                else if(rqWhat == 1)
+                    state.step_index = (uint8_t) ((state.step_index + n_freq_steps + rqDir) % n_freq_steps);
+                else
+                {
+                    static const uint32_t lv[3] = { 1000, 2500, 5000 };
+                    int i = (state.channel.power >= 4000) ? 2 : ((state.channel.power >= 2000) ? 1 : 0);
+                    state.channel.power = lv[(i + 3 + rqDir) % 3];
+                }
+                *sync_rtx = true;
+                redraw_needed = true;
+            }
         }
         #endif
     }

@@ -115,7 +115,9 @@ static void pushM10(const m10_gps_t *g)
         if(g->sats != 255) snprintf(s2, sizeof(s2), "%u sats", g->sats);
         declog_add(&e, DL_TIME, "%s%s", t, s2);
     }
-    if(g->fixed) declog_add(&e, DL_DIM, "%u bit(s) corrected", (unsigned) g->fixed);
+    /* always there, 0 included: a line that comes and goes moved the whole
+     * card at each corrected frame (user, 2027-01-02) */
+    declog_add(&e, DL_DIM, "%u bit(s) corrected", (unsigned) g->fixed);
     declog_push(&e);
 }
 

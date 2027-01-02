@@ -150,7 +150,7 @@ enum btlinkType   { BTL_HELLO = 1, BTL_BEGIN, BTL_DATA, BTL_END, BTL_ABORT,
                      * picture commands take the numbers left free, the same
                      * on every radio */
                     BTL_SHOTINFO = 0x26, BTL_SHOTREAD = 0x28,
-                    BTL_SATSCR = 0x2A, BTL_VFODEC = 0x2B, BTL_CHSEL = 0x2C, BTL_SCAN = 0x2D };
+                    BTL_SATSCR = 0x2A, BTL_VFODEC = 0x2B, BTL_CHSEL = 0x2C, BTL_SCAN = 0x2D, BTL_VFOSET = 0x2E };
 /*
  * Memory channels (the list of the radio: positions 0..count-1, and 199, the
  * APRS channel, always there). A channel on the link, 34 bytes:
@@ -261,6 +261,12 @@ bool btlink_takeVfoRequest(uint8_t *vfo);
  * (settings.vfo_dec: 0 none, 1..6 and 13 on A, 7..12 and 14 on B), as
  * Display -> VfoDec on the radio: the screen stays the one of the VFOs. */
 bool btlink_takeVfoDecRequest(uint8_t *vd);
+
+/* BTL_VFOSET (0x2E): what(1: 0 squelch, 1 step, 2 power) dir(1: 1 up, FF
+ * down) -> status(1). One notch of that setting of the VFO in use, as the
+ * keys of the radio; the new value comes back in BTL_PANEL. From the main
+ * screen only. */
+bool btlink_takeSetRequest(uint8_t *what, int8_t *dir);
 
 /* BTL_CHSEL (0x2C), RT-950: pos(2) -> status(1). The VFO in use goes to the
  * memory channel at that position of the list (as BTL_CHREAD), FFFF = back
